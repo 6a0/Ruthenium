@@ -167,12 +167,7 @@ pub(crate) fn affine_from_basis(basis: &[[f32; 3]; 3], origin: [f32; 3]) -> Affi
 /// has `right` and `up` as its other axes; `scale` times the game's size, the foot of
 /// its line where the game's is (a larger name grows upwards, away from the head).
 #[cfg(test)]
-pub(crate) fn transform(
-    top: [f32; 3],
-    lift: f32,
-    axes: [[f32; 3]; 3],
-    scale: f32,
-) -> Affine {
+pub(crate) fn transform(top: [f32; 3], lift: f32, axes: [[f32; 3]; 3], scale: f32) -> Affine {
     let (rows, base_y) = basis(axes, scale);
     affine_from_basis(&rows, [top[0], top[1] + base_y + lift * scale, top[2]])
 }

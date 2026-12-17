@@ -245,7 +245,12 @@ fn cell_at(
 
 /// State-only permeability check for smooth-lighting diagonal gates (zero light reads).
 #[inline]
-fn is_permeable_at(n: &Neighbourhood, table: &BlockTable, blocks: &[u16; HALO], p: [i32; 3]) -> bool {
+fn is_permeable_at(
+    n: &Neighbourhood,
+    table: &BlockTable,
+    blocks: &[u16; HALO],
+    p: [i32; 3],
+) -> bool {
     let id = if in_halo(p) {
         blocks[halo_index(p[0], p[1], p[2])]
     } else {
@@ -340,14 +345,19 @@ impl Mesher {
             }
             Some(s) => {
                 let u = table.state(u32::from(s));
-                if u.flags & (StateInfo::ALL_FULL_OCCLUDER | StateInfo::SOLID_RENDER | StateInfo::BLOCK_ENTITY)
+                if u.flags
+                    & (StateInfo::ALL_FULL_OCCLUDER
+                        | StateInfo::SOLID_RENDER
+                        | StateInfo::BLOCK_ENTITY)
                     == (StateInfo::ALL_FULL_OCCLUDER | StateInfo::SOLID_RENDER)
                     && u.fluid == 0
                     && u.culled_only != 0xFF
                 {
                     UniformKind::FullOpaque
                 } else if u.fluid != 0
-                    && u.flags & (StateInfo::DRAWN | StateInfo::BLOCK_ENTITY | StateInfo::SOLID_RENDER) == 0
+                    && u.flags
+                        & (StateInfo::DRAWN | StateInfo::BLOCK_ENTITY | StateInfo::SOLID_RENDER)
+                        == 0
                 {
                     UniformKind::PlainFluid
                 } else {
@@ -471,7 +481,10 @@ impl Mesher {
                                         pack_fluid(&mut out.vertices, &quad.vertices);
                                         if quad.side != sort::SIDE_FRONT {
                                             let v = quad.vertices;
-                                            pack_fluid(&mut out.vertices, &[v[0], v[3], v[2], v[1]]);
+                                            pack_fluid(
+                                                &mut out.vertices,
+                                                &[v[0], v[3], v[2], v[1]],
+                                            );
                                         }
                                     }
                                     Layer::Cutout => {
@@ -1604,7 +1617,11 @@ mod tests {
         assert_eq!(mixed.translucent_quads, 6);
         assert_eq!(mixed.sides.len(), 6);
         assert_eq!(
-            mixed.sides.iter().filter(|&&s| s == sort::SIDE_FRONT).count(),
+            mixed
+                .sides
+                .iter()
+                .filter(|&&s| s == sort::SIDE_FRONT)
+                .count(),
             1
         );
     }

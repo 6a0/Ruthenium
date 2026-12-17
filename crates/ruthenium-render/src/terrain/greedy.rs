@@ -111,9 +111,7 @@ fn decode_quad(quad: &[u8; QUAD_BYTES], integer_plane: bool, side: u8) -> Option
     } else {
         return None;
     };
-    let dir = STEPS
-        .iter()
-        .position(|s| s[axis] == i32::from(sign))? as u8;
+    let dir = STEPS.iter().position(|s| s[axis] == i32::from(sign))? as u8;
 
     // Tangent coordinates must form an exact 1×1 integer block square inside [0..=16]^2.
     let mut ub = [0u16; 4];
@@ -355,9 +353,7 @@ impl MergeScratch {
                             continue;
                         };
                         let mut w = 1usize;
-                        while u0 + w < 16
-                            && grid[v0 * 16 + u0 + w].is_some_and(|(k, _)| k == key)
-                        {
+                        while u0 + w < 16 && grid[v0 * 16 + u0 + w].is_some_and(|(k, _)| k == key) {
                             w += 1;
                         }
                         let mut h = 1usize;
@@ -381,15 +377,8 @@ impl MergeScratch {
                                 }
                             }
                             emit_merged_quad(
-                                merged_out,
-                                axis,
-                                sign,
-                                plane_code,
-                                u0 as u16,
-                                v0 as u16,
-                                w as u16,
-                                h as u16,
-                                key,
+                                merged_out, axis, sign, plane_code, u0 as u16, v0 as u16, w as u16,
+                                h as u16, key,
                             );
                         } else {
                             let _ = first_idx;
@@ -621,7 +610,10 @@ mod tests {
         assert_eq!(merged.len(), QUAD_BYTES);
         assert_eq!(solid.len(), QUAD_BYTES);
         // Facing classification must agree: UP (1) at plane y = 5.0.
-        assert_eq!(facing::classify(&merged), Some((1, position_code(5.0).unwrap())));
+        assert_eq!(
+            facing::classify(&merged),
+            Some((1, position_code(5.0).unwrap()))
+        );
         // Check packed sprite origin (32 >> 1 = 16, 64 >> 1 = 32) and tile extents (4, 3).
         let mut max_tu = 0;
         let mut max_tv = 0;

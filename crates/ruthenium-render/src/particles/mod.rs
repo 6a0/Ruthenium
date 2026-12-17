@@ -112,15 +112,14 @@ impl CachedParticleBuf {
                 s.underused_frames = 0;
             }
         }
-        let needs_alloc = shrink || slot.as_ref().is_none_or(|s| s.buf.capacity() < needed_bytes);
+        let needs_alloc = shrink
+            || slot
+                .as_ref()
+                .is_none_or(|s| s.buf.capacity() < needed_bytes);
         if needs_alloc {
             let cap = needed_bytes.next_power_of_two().max(16 << 10);
-            let buf = DynamicBuffer::new(
-                Arc::clone(gpu),
-                cap,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            )
-            .ok()?;
+            let buf = DynamicBuffer::new(Arc::clone(gpu), cap, vk::BufferUsageFlags::VERTEX_BUFFER)
+                .ok()?;
             *slot = Some(ParticleBufSlot {
                 buf,
                 built: None,
@@ -578,9 +577,9 @@ impl ParticleRenderer {
         // Only allow idle buffer shrinking on the first particle draw of this frame so a
         // buffer bound in the opaque pass is never destroyed before the translucent pass.
         let allow_shrink = !translucent || opaque_len == 0;
-        let Some(slot) = self
-            .gpu_buf
-            .ensure(gpu, frame_data.slot(), total_bytes as u64, allow_shrink)
+        let Some(slot) =
+            self.gpu_buf
+                .ensure(gpu, frame_data.slot(), total_bytes as u64, allow_shrink)
         else {
             self.stats.left_out += (list.len() / RECORD_BYTES) as u32;
             return;
@@ -609,13 +608,12 @@ impl ParticleRenderer {
         } else {
             self.max_opaque_dist
         };
-        let draw_fog = if fog.colour[3] > 0.0
-            && max_dist < fog.environmental[0].min(fog.render_distance[0])
-        {
-            &Fog::NONE
-        } else {
-            fog
-        };
+        let draw_fog =
+            if fog.colour[3] > 0.0 && max_dist < fog.environmental[0].min(fog.render_distance[0]) {
+                &Fog::NONE
+            } else {
+                fog
+            };
         let mut push = particle_push(records, 0, draw_fog, camera, self.origin, 0);
         // SAFETY: `buf_raw` holds `[opaque, translucent]` 104-byte per-instance records for
         // this frame-in-flight slot, and the shared quad index buffer has >= 6 u16 indices.
@@ -833,7 +831,10 @@ mod tests {
         let mut out = [0u8; RECORD_BYTES];
         write_record(&mut out, &record(), &look, [10, 64, -4]);
         assert_eq!(RECORD_BYTES, 104);
-        assert_eq!(RECORD_BYTES as u32, crate::pipelines::PARTICLE_VERTEX.stride);
+        assert_eq!(
+            RECORD_BYTES as u32,
+            crate::pipelines::PARTICLE_VERTEX.stride
+        );
         // loc 0 (0..16): old_size
         assert_eq!(f32::from_bits(word_at(&out, 0)), 0.25);
         assert_eq!(f32::from_bits(word_at(&out, 12)), 0.15);

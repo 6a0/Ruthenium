@@ -429,7 +429,8 @@ impl Skins {
 
     /// What to draw `source` with now; `None` before the default skins are there.
     pub fn look(&mut self, source: &Arc<SkinSource>, textures: &TextureTable) -> Option<Look> {
-        self.look_by(source, |id| textures.is_ready(id)).map(|(l, _)| l)
+        self.look_by(source, |id| textures.is_ready(id))
+            .map(|(l, _)| l)
     }
 
     /// Like [`Self::look`], also reporting whether the returned `Look` is settled and

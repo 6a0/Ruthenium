@@ -535,9 +535,7 @@ impl View {
         {
             if std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: runtime AVX2 detection succeeded above.
-                return unsafe {
-                    self.sees_batch_8_avx2(kx, ky, kz, sx, sy, sz, ex, ey, ez)
-                };
+                return unsafe { self.sees_batch_8_avx2(kx, ky, kz, sx, sy, sz, ex, ey, ez) };
             }
             // SAFETY: SSE2 is guaranteed on all x86_64 targets.
             unsafe { self.sees_batch_8_sse2(kx, ky, kz, sx, sy, sz, ex, ey, ez) }
@@ -703,10 +701,7 @@ impl View {
                         _mm_mul_ps(vey, _mm_set1_ps(p.abs_n[1])),
                         _mm_mul_ps(vez, _mm_set1_ps(p.abs_n[2])),
                     );
-                    let sum = _mm_add_ps(
-                        _mm_add_ps(d0, d1),
-                        _mm_add_ps(d2, _mm_set1_ps(p.two_d)),
-                    );
+                    let sum = _mm_add_ps(_mm_add_ps(d0, d1), _mm_add_ps(d2, _mm_set1_ps(p.two_d)));
                     let outside = _mm_movemask_ps(_mm_cmplt_ps(sum, zero)) as u8;
                     alive &= !outside;
                     if alive == 0 {
@@ -730,9 +725,7 @@ impl View {
         let ey = max[1] - min[1];
         let ez = max[2] - min[2];
         for p in &self.planes {
-            if cx * p.n[0]
-                + cy * p.n[1]
-                + cz * p.n[2]
+            if cx * p.n[0] + cy * p.n[1] + cz * p.n[2]
                 - ex * p.abs_n[0]
                 - ey * p.abs_n[1]
                 - ez * p.abs_n[2]
@@ -820,8 +813,12 @@ mod tests {
             );
         }
         for (a, b) in eye.planes.iter().zip(camera.planes.iter()) {
-            let av = [a.n[0], a.n[1], a.n[2], a.abs_n[0], a.abs_n[1], a.abs_n[2], a.two_d];
-            let bv = [b.n[0], b.n[1], b.n[2], b.abs_n[0], b.abs_n[1], b.abs_n[2], b.two_d];
+            let av = [
+                a.n[0], a.n[1], a.n[2], a.abs_n[0], a.abs_n[1], a.abs_n[2], a.two_d,
+            ];
+            let bv = [
+                b.n[0], b.n[1], b.n[2], b.abs_n[0], b.abs_n[1], b.abs_n[2], b.two_d,
+            ];
             for (x, y) in av.into_iter().zip(bv) {
                 assert!(close(x, y), "{:?} vs {:?}", eye.planes, camera.planes);
             }

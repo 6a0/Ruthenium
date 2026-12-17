@@ -2455,9 +2455,14 @@ impl BlockEntityRenderer {
             let mut custom_path: Option<std::borrow::Cow<'static, str>> = None;
             match (spec.key, &mob.extra) {
                 ("minecraft:horse", MobExtra::Horse { coat, .. }) => {
-                    custom_path = Some(std::borrow::Cow::Borrowed(horse_coat_texture(*coat, e.baby)));
+                    custom_path = Some(std::borrow::Cow::Borrowed(horse_coat_texture(
+                        *coat, e.baby,
+                    )));
                 }
-                ("minecraft:llama" | "minecraft:trader_llama", MobExtra::Chested { variant, .. }) => {
+                (
+                    "minecraft:llama" | "minecraft:trader_llama",
+                    MobExtra::Chested { variant, .. },
+                ) => {
                     custom_path = Some(std::borrow::Cow::Borrowed(llama_texture(*variant, e.baby)));
                 }
                 ("minecraft:ghast", MobExtra::Ghast { charging: true }) => {
@@ -2487,13 +2492,14 @@ impl BlockEntityRenderer {
                 }
                 ("minecraft:wolf", MobExtra::Wolf { angry, tame, .. }) => {
                     if *angry || *tame {
-                        custom_path = Some(std::borrow::Cow::Borrowed(match (*angry, *tame, e.baby) {
-                            (true, _, false) => "wolf/wolf_angry",
-                            (true, _, true) => "wolf/wolf_angry_baby",
-                            (false, true, false) => "wolf/wolf_tame",
-                            (false, true, true) => "wolf/wolf_tame_baby",
-                            _ => unreachable!(),
-                        }));
+                        custom_path =
+                            Some(std::borrow::Cow::Borrowed(match (*angry, *tame, e.baby) {
+                                (true, _, false) => "wolf/wolf_angry",
+                                (true, _, true) => "wolf/wolf_angry_baby",
+                                (false, true, false) => "wolf/wolf_tame",
+                                (false, true, true) => "wolf/wolf_tame_baby",
+                                _ => unreachable!(),
+                            }));
                     }
                 }
                 (
@@ -3838,7 +3844,14 @@ impl BlockEntityRenderer {
                         .draw_layer_index_animated(layer_idx, &mut self.parts, moves);
                     parts_have_layer = true;
                 }
-                self.emit_mob_parts(at, (CUTOUT_FACES, t, WHITE, Glint::None), 0, light, hurt, away);
+                self.emit_mob_parts(
+                    at,
+                    (CUTOUT_FACES, t, WHITE, Glint::None),
+                    0,
+                    light,
+                    hurt,
+                    away,
+                );
             } else {
                 // If we already have `layer_idx` posed in `self.parts` and need overlays,
                 // emit overlays first while `self.parts` is still valid (`place = 1` sorts

@@ -415,11 +415,7 @@ fn build_tiled_mesh(
         let z1 = (tz * CLOUD_TILE_CELLS + CLOUD_TILE_CELLS - 1).min(radius);
         // Cap greedy span near the camera so per-vertex `v_distance = length(pos)` stays
         // indistinguishable from vanilla's per-cell fog interpolation.
-        let max_span = if tx.abs() <= 1 && tz.abs() <= 1 {
-            2
-        } else {
-            8
-        };
+        let max_span = if tx.abs() <= 1 && tz.abs() <= 1 { 2 } else { 8 };
         let first_face = out.len() as u32;
         let (mut min_x, mut max_x, mut min_z, mut max_z) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
         let mut note = |ax0: i32, ax1: i32, az0: i32, az1: i32| {
@@ -484,12 +480,7 @@ fn build_tiled_mesh(
                     let rx0 = x0 + lx0 as i32;
                     let rz0 = z0 + rect_lz0 as i32;
                     emit(rx0, rz0, run_x as u32, span_z as u32);
-                    note(
-                        rx0,
-                        rx0 + run_x as i32 - 1,
-                        rz0,
-                        rz0 + span_z as i32 - 1,
-                    );
+                    note(rx0, rx0 + run_x as i32 - 1, rz0, rz0 + span_z as i32 - 1);
                 }
             }
         };

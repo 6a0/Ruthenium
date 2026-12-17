@@ -1202,10 +1202,7 @@ impl SettingsScreen {
                     wait: 0.0,
                     tag,
                     pictures: pictures_of(&spec.control),
-                    tooltip: spec
-                        .tooltip
-                        .as_ref()
-                        .map(|t| RowTooltip::new(t, fonts, s)),
+                    tooltip: spec.tooltip.as_ref().map(|t| RowTooltip::new(t, fonts, s)),
                 });
                 self.wrap_detail(i, &spec.detail, fonts);
             }
@@ -1566,10 +1563,7 @@ impl SettingsScreen {
         r.value = spec.value.min(control.steps() - 1);
         r.control = control;
         r.pictures = pictures_of(&spec.control);
-        r.tooltip = spec
-            .tooltip
-            .as_ref()
-            .map(|t| RowTooltip::new(t, fonts, &s));
+        r.tooltip = spec.tooltip.as_ref().map(|t| RowTooltip::new(t, fonts, &s));
         // (A grid's line about it is the spec's now: a key's "Also used by".)
         if grid {
             if let Some(k) = self.flat_section(i) {
@@ -2544,9 +2538,10 @@ impl SettingsScreen {
             self.dragging.is_none()
                 && self.editing.is_none()
                 && self.capturing.is_none()
-                && self.rows.get(i).is_some_and(|r| {
-                    r.page == self.page && !r.hidden && r.tooltip.is_some()
-                })
+                && self
+                    .rows
+                    .get(i)
+                    .is_some_and(|r| r.page == self.page && !r.hidden && r.tooltip.is_some())
         });
         match active {
             Some(i) => {
@@ -2743,13 +2738,8 @@ impl SettingsScreen {
             return;
         }
         let s = &self.scale;
-        let badge_w =
-            TIP_BADGE_PAD + TIP_DOT + 6.0 + tip.badge.width(s) + TIP_BADGE_PAD;
-        let text_w = tip
-            .lines
-            .iter()
-            .map(|l| l.width(s))
-            .fold(0.0f32, f32::max);
+        let badge_w = TIP_BADGE_PAD + TIP_DOT + 6.0 + tip.badge.width(s) + TIP_BADGE_PAD;
+        let text_w = tip.lines.iter().map(|l| l.width(s)).fold(0.0f32, f32::max);
         let w = badge_w.max(text_w) + 2.0 * TIP_PAD;
         let body_h = if tip.lines.is_empty() {
             0.0

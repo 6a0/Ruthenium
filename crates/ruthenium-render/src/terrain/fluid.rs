@@ -468,9 +468,8 @@ pub(crate) fn tesselate(
     };
 
     let mut top_or_side_light: Option<(u8, u8)> = None;
-    let mut light_up = || {
-        *top_or_side_light.get_or_insert_with(|| brighter(light_at(p), light_at(at([0, 1, 0]))))
-    };
+    let mut light_up =
+        || *top_or_side_light.get_or_insert_with(|| brighter(light_at(p), light_at(at([0, 1, 0]))));
 
     let lowest = north_west.min(south_west).min(south_east.min(north_east));
     if render_up && !occluded(table, UP, lowest, &up) {

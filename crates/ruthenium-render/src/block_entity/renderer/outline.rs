@@ -129,7 +129,10 @@ impl BlockEntityRenderer {
                                 buffer,
                                 base_vertex,
                                 ..
-                            }) => Some((buffer, base_vertex as u64 * u64::from(super::MODEL_VERTEX.stride))),
+                            }) => Some((
+                                buffer,
+                                base_vertex as u64 * u64::from(super::MODEL_VERTEX.stride),
+                            )),
                             _ => None,
                         },
                     };

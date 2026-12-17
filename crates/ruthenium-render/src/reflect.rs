@@ -284,7 +284,10 @@ mod tests {
         let flat = interface(shaders::SKY_FLAT_VERT.words());
         let flat_inputs = Interface::located(&flat.inputs);
         assert_eq!(flat_inputs.len(), 1);
-        assert_eq!(flat_inputs[0], (0, &seen(crate::sky::SKY_VERTEX.attributes[0].format)));
+        assert_eq!(
+            flat_inputs[0],
+            (0, &seen(crate::sky::SKY_VERTEX.attributes[0].format))
+        );
     }
 
     #[test]
@@ -378,7 +381,10 @@ mod tests {
         assert_eq!(bg_nofog_outputs, vec![(0, &vec(4))]);
         let bg_nofog_frag = interface(shaders::NAMETAG_BG_NOFOG_FRAG.words());
         assert_eq!(Interface::located(&bg_nofog_frag.inputs), bg_nofog_outputs);
-        assert_eq!(Interface::located(&bg_nofog_frag.outputs), vec![(0, &vec(4))]);
+        assert_eq!(
+            Interface::located(&bg_nofog_frag.outputs),
+            vec![(0, &vec(4))]
+        );
         let shadow_vert = interface(shaders::SHADOW_VERT.words());
         let shadow_outputs = Interface::located(&shadow_vert.outputs);
         assert_eq!(shadow_outputs, vec![(0, &Type::Float), (1, &vec(3))]);
@@ -388,12 +394,18 @@ mod tests {
         // Lean model fast-path pipelines match vertex outputs to fragment inputs.
         for (vertex, fragment) in [
             (&shaders::MODEL_PLAIN_VERT, &shaders::MODEL_SOLID_PLAIN_FRAG),
-            (&shaders::MODEL_PLAIN_VERT, &shaders::MODEL_CUTOUT_PLAIN_FRAG),
+            (
+                &shaders::MODEL_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+            ),
             (
                 &shaders::MODEL_PLAIN_BACK_VERT,
                 &shaders::MODEL_CUTOUT_PLAIN_FRAG,
             ),
-            (&shaders::MODEL_GLINT_VERT, &shaders::MODEL_CUTOUT_GLINT_FRAG),
+            (
+                &shaders::MODEL_GLINT_VERT,
+                &shaders::MODEL_CUTOUT_GLINT_FRAG,
+            ),
             (
                 &shaders::MODEL_GLINT_BACK_VERT,
                 &shaders::MODEL_CUTOUT_GLINT_FRAG,

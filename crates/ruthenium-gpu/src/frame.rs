@@ -69,7 +69,11 @@ impl WallWaitEstimator {
         if n == 0 {
             return Duration::ZERO;
         }
-        self.recent[..n].iter().copied().min().unwrap_or(Duration::ZERO)
+        self.recent[..n]
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(Duration::ZERO)
     }
 
     /// 2nd-smallest of the last [`WALL_WAIT_WINDOW`] (4) frames (`sorted[(n / 2).saturating_sub(1)]`)
@@ -702,8 +706,7 @@ impl FrameLoop {
         if policy != self.policy {
             let old_default =
                 crate::swapchain::default_image_count(self.policy, self.frames_ahead_hint);
-            let new_default =
-                crate::swapchain::default_image_count(policy, self.frames_ahead_hint);
+            let new_default = crate::swapchain::default_image_count(policy, self.frames_ahead_hint);
             self.policy = policy;
             self.wait_wall.set(WallWaitEstimator::default());
             if self.present_mode_override.is_none()
@@ -730,7 +733,8 @@ impl FrameLoop {
     /// `NoVSync` so it can size the image ring to avoid `vkAcquireNextImageKHR` stalls.
     pub fn set_frames_ahead_hint(&mut self, frames_ahead: u64) {
         if frames_ahead != self.frames_ahead_hint {
-            let old_default = crate::swapchain::default_image_count(self.policy, self.frames_ahead_hint);
+            let old_default =
+                crate::swapchain::default_image_count(self.policy, self.frames_ahead_hint);
             let new_default = crate::swapchain::default_image_count(self.policy, frames_ahead);
             self.frames_ahead_hint = frames_ahead;
             self.wait_wall.set(WallWaitEstimator::default());
@@ -1195,7 +1199,8 @@ impl FrameLoop {
         // SAFETY: live timeline semaphore; every waited value has been submitted.
         match unsafe { self.gpu.device.wait_semaphores(&info, nanos) } {
             Ok(()) => {
-                self.known_completed.set(self.known_completed.get().max(value));
+                self.known_completed
+                    .set(self.known_completed.get().max(value));
                 Ok(true)
             }
             Err(vk::Result::TIMEOUT) => Ok(false),
@@ -1214,7 +1219,8 @@ impl FrameLoop {
             .values(&values);
         // SAFETY: live timeline semaphore; every waited value has been submitted.
         unsafe { self.gpu.device.wait_semaphores(&info, u64::MAX) }.ctx("vkWaitSemaphores")?;
-        self.known_completed.set(self.known_completed.get().max(value));
+        self.known_completed
+            .set(self.known_completed.get().max(value));
         Ok(())
     }
 
@@ -1598,9 +1604,7 @@ impl FrameLoop {
         // signalled by this frame's acquire.
         unsafe { gpu.queue_submit2(std::slice::from_ref(&submit))? };
         let after_submit = Instant::now();
-        self.timings.submit_ns = after_submit
-            .saturating_duration_since(started)
-            .as_nanos() as u64;
+        self.timings.submit_ns = after_submit.saturating_duration_since(started).as_nanos() as u64;
         self.submitted_frame = ctx.number;
         self.slots[ctx.slot].submitted = Some(after_submit);
 
@@ -1628,13 +1632,12 @@ impl FrameLoop {
         let pacing_feedback = (self.policy == PresentPolicy::VSync
             && active_mode == vk::PresentModeKHR::FIFO)
             || self.vrr_cap_active;
-        let next_present_id = if pacing_feedback
-            && (sc.present_id2 || gpu.present_wait_fn.is_some())
-        {
-            self.present_id + 1
-        } else {
-            0
-        };
+        let next_present_id =
+            if pacing_feedback && (sc.present_id2 || gpu.present_wait_fn.is_some()) {
+                self.present_id + 1
+            } else {
+                0
+            };
         let present_ids = [next_present_id];
         let mut present_id_info = vk::PresentIdKHR::default().present_ids(&present_ids);
         let mut present_id2_info = vk::PresentId2KHR::default().present_ids(&present_ids);
@@ -2403,8 +2406,14 @@ mod tests {
                 .time(4_000),
         ];
         assert_eq!(extract_stage_times(&stages), (Some(4_000), Some(1_000)));
-        assert_eq!(extract_stage_times(&stages[..2]), (Some(3_000), Some(1_000)));
-        assert_eq!(extract_stage_times(&stages[..1]), (Some(1_000), Some(1_000)));
+        assert_eq!(
+            extract_stage_times(&stages[..2]),
+            (Some(3_000), Some(1_000))
+        );
+        assert_eq!(
+            extract_stage_times(&stages[..1]),
+            (Some(1_000), Some(1_000))
+        );
         assert_eq!(extract_stage_times(&[]), (None, None));
         // UINT64_MAX signals an unavailable stage timestamp and must be ignored.
         let unavail = [

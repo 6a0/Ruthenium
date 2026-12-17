@@ -435,7 +435,8 @@ impl InGame {
         }
         let (dx, dy) = self.motion.take();
         // `isFirstPerson() && player.isScoping()`, as of the latest frame.
-        self.scope_turn = frame.is_some_and(|f| f.hud.first_person && f.player.first_person.scoping);
+        self.scope_turn =
+            frame.is_some_and(|f| f.hud.first_person && f.player.first_person.scoping);
         if self.focused && !self.scripted {
             // What turns the camera, for Mouse Movement's pad.
             self.trackpad_motion[0] += dx;

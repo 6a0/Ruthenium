@@ -167,9 +167,8 @@ fn build_vignette_quads(
     let ceil_even = |v: f32, max_v: f32| {
         (((v.ceil().max(0.0) as u32).saturating_add(1)) & !1).min(max_v as u32) as f32
     };
-    let round_even = |v: f32, max_v: f32| {
-        (((v * 0.5).round().max(0.0) as u32) * 2).min(max_v as u32) as f32
-    };
+    let round_even =
+        |v: f32, max_v: f32| (((v * 0.5).round().max(0.0) as u32) * 2).min(max_v as u32) as f32;
     let is_active = |gx: usize, gy: usize| {
         u32::from(tiles[gy * VIGNETTE_GRID + gx]) * darkness > VIGNETTE_DISCARD_PRODUCT
     };
@@ -1080,14 +1079,9 @@ enum HotbarSlotState {
     #[default]
     Empty,
     /// Static opaque/cutout item rendered into the atlas (or queued to bake this frame).
-    Cached {
-        key: HotbarSlotKey,
-        items: GuiItems,
-    },
+    Cached { key: HotbarSlotKey, items: GuiItems },
     /// Dynamic, translucent, glinting, or animated item drawn live while unchanged.
-    Uncacheable {
-        key: HotbarSlotKey,
-    },
+    Uncacheable { key: HotbarSlotKey },
 }
 
 /// Persistent off-screen atlas holding baked 2D snapshots of static hotbar item models
@@ -1276,9 +1270,8 @@ impl PackedQuads {
             let (texture, opaque) = if is_flat {
                 (None, split_opaque && flat_quad_opaque(q))
             } else {
-                let opaque = split_opaque
-                    && (q.color >> 24) == 0xFF
-                    && is_binary_alpha_tex(q.texture, q.uv);
+                let opaque =
+                    split_opaque && (q.color >> 24) == 0xFF && is_binary_alpha_tex(q.texture, q.uv);
                 (Some(q.texture), opaque)
             };
             let aabb = quad_aabb(q);
@@ -1329,7 +1322,10 @@ impl PackedQuads {
                 continue;
             }
             let len = b.quads.len();
-            gui::write_quads(&b.quads, &mut self.bytes[cursor * stride..(cursor + len) * stride]);
+            gui::write_quads(
+                &b.quads,
+                &mut self.bytes[cursor * stride..(cursor + len) * stride],
+            );
             self.runs.push(PackedQuadRun {
                 texture: b.texture,
                 opaque: b.opaque,
@@ -1405,8 +1401,7 @@ fn all_hud_glyphs_cacheable(
                 if f.glyph(c).picture.is_some() {
                     expected += copies * (1 + u32::from(style.bold));
                 }
-                expected +=
-                    copies * (u32::from(style.strikethrough) + u32::from(style.underlined));
+                expected += copies * (u32::from(style.strikethrough) + u32::from(style.underlined));
             }
             true
         };
@@ -2268,8 +2263,7 @@ impl Hud {
             }
             let is_binary_alpha = |tex: u32, uv: [f32; 4]| {
                 models.page_binary_alpha(tex)
-                    || atlas_info
-                        .is_some_and(|(at, s)| tex == at && s.is_atlas_uv_binary_alpha(uv))
+                    || atlas_info.is_some_and(|(at, s)| tex == at && s.is_atlas_uv_binary_alpha(uv))
             };
             piece.under_packed.pack(&piece.under, is_binary_alpha);
             piece.over_packed.pack(&piece.over, is_binary_alpha);
@@ -2376,7 +2370,8 @@ impl Hud {
                     .iter()
                     .all(|p| p[0] == p[1] && p[1] == p[2]);
                 let uploaded = if grayscale {
-                    let gray: Vec<u8> = image.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+                    let gray: Vec<u8> =
+                        image.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
                     let desc = TextureDesc {
                         width: image.width,
                         height: image.height,
@@ -2675,8 +2670,7 @@ impl Hud {
             .as_mut()
             .filter(|c| c.width == size[0] && c.height == size[1])
         else {
-            self.space_live_shapes
-                .extend_from_slice(&self.space.shapes);
+            self.space_live_shapes.extend_from_slice(&self.space.shapes);
             return;
         };
         if !has_space {
@@ -2705,8 +2699,12 @@ impl Hud {
                 continue;
             }
             let r = quad_aabb(q);
-            self.hud_middle_boxes
-                .push([r[0] * scale_f, r[1] * scale_f, r[2] * scale_f, r[3] * scale_f]);
+            self.hud_middle_boxes.push([
+                r[0] * scale_f,
+                r[1] * scale_f,
+                r[2] * scale_f,
+                r[3] * scale_f,
+            ]);
         }
         for item in &self.layout.items {
             let x0 = item.x as f32 * scale_f;
@@ -2738,9 +2736,9 @@ impl Hud {
                     continue;
                 }
                 let r = self.space.shapes[i].rect;
-                if (0..n_shapes)
-                    .any(|j| self.space_shape_live[j] && rects_overlap_f32(r, self.space.shapes[j].rect))
-                {
+                if (0..n_shapes).any(|j| {
+                    self.space_shape_live[j] && rects_overlap_f32(r, self.space.shapes[j].rect)
+                }) {
                     self.space_shape_live[i] = true;
                     propagated = true;
                 }
@@ -2783,7 +2781,9 @@ impl Hud {
 
         let n_clusters = cache.scratch_rects.len();
         cache.scratch_hashes.clear();
-        cache.scratch_hashes.resize(n_clusters, 0xcbf2_9ce4_8422_2325u64);
+        cache
+            .scratch_hashes
+            .resize(n_clusters, 0xcbf2_9ce4_8422_2325u64);
         let find_cluster = |rects: &[[i32; 4]], r: [i32; 4]| -> Option<usize> {
             rects
                 .iter()
@@ -3028,16 +3028,12 @@ impl Hud {
 
     /// Updates `vignette_quads`, `vignette_packed`, and `vignette_active` for the current
     /// frame's vignette darkness and GUI size.
-    fn update_vignette_quads(
-        &mut self,
-        scale: GuiScale,
-        enabled: bool,
-        textures: &TextureTable,
-    ) {
+    fn update_vignette_quads(&mut self, scale: GuiScale, enabled: bool, textures: &TextureTable) {
         let vignette_colour = self.vignette.colour();
-        if let Some(texture) = self.vignette_picture.filter(|t| {
-            enabled && vignette_colour & 0x00FF_FFFF != 0 && textures.is_ready(*t)
-        }) {
+        if let Some(texture) = self
+            .vignette_picture
+            .filter(|t| enabled && vignette_colour & 0x00FF_FFFF != 0 && textures.is_ready(*t))
+        {
             let key = (
                 vignette_colour,
                 scale.width,
@@ -3124,7 +3120,11 @@ impl Hud {
             && !frame.hud.spectator
             && frame.player.first_person.using.is_none()
             && frame.hud.pop.iter().all(|&p| p == 0)
-            && frame.hud.cooldowns.iter().all(|c| c.of == 0.0 && c.left == 0.0)
+            && frame
+                .hud
+                .cooldowns
+                .iter()
+                .all(|c| c.of == 0.0 && c.left == 0.0)
             && frame.hud.texts.overlay.is_none()
             && frame.hud.texts.title.is_none()
             && (!frame.hud.survival || params.options.saturation.is_none())
@@ -3241,7 +3241,11 @@ impl Hud {
         self.hotbar_atlas_quads.clear();
         self.live_hud_items.clear();
         let mut any_hotbar_pending = false;
-        if let Some(atlas) = self.hotbar_atlas.as_mut().filter(|a| a.scale == scale.scale) {
+        if let Some(atlas) = self
+            .hotbar_atlas
+            .as_mut()
+            .filter(|a| a.scale == scale.scale)
+        {
             if atlas.lightmap_max != lightmap_max
                 || atlas.skins_rev != skins_rev
                 || atlas.glint_visible != glint_visible
@@ -3361,12 +3365,7 @@ impl Hud {
                 let side = 16.0 * item.scale * sf;
                 self.extra_item_boxes.push([x0, y0, x0 + side, y0 + side]);
             }
-            models.gather_extra_items(
-                self.extras.items(),
-                sf,
-                block_atlas,
-                textures,
-            );
+            models.gather_extra_items(self.extras.items(), sf, block_atlas, textures);
         }
         // (Laid out for this frame alone.)
         self.extras.clear();
@@ -3531,10 +3530,8 @@ impl Hud {
         if container.is_none()
             && let Some(view) = &self.game_mode_switcher
         {
-            let background = self.container_texture(
-                ruthenium_ui::hud::GAME_MODE_SWITCHER_BACKGROUND,
-                textures,
-            );
+            let background =
+                self.container_texture(ruthenium_ui::hud::GAME_MODE_SWITCHER_BACKGROUND, textures);
             let nick = self.memory.nick();
             let s = self.screen.get_or_insert_with(|| {
                 let mut s = Screen::default();
@@ -3958,9 +3955,7 @@ impl Hud {
             {
                 packed_drawn += draw_packed(pass, frame_data, &self.hotbar_atlas_packed);
             }
-            if let Some((lightmap, indices)) =
-                shared.filter(|_| !self.items.is_empty())
-            {
+            if let Some((lightmap, indices)) = shared.filter(|_| !self.items.is_empty()) {
                 // Among themselves the items' faces hide each other; drawing in the
                 // [0.75, 0.875] depth slice puts them in front of both the world and
                 // the hand without a full-screen mid-pass depth clear.
@@ -3989,12 +3984,7 @@ impl Hud {
                     // SAFETY: `cache.target` was baked earlier this frame (or a prior one)
                     // and transitioned to `SHADER_READ_ONLY_OPTIMAL`.
                     unsafe {
-                        pass.draw(
-                            PipelineId::WorldGuiUniformPremul.index(),
-                            &push,
-                            6,
-                            count,
-                        );
+                        pass.draw(PipelineId::WorldGuiUniformPremul.index(), &push, 6, count);
                     }
                 }
             } else if !self.space.glyphs.is_empty() {

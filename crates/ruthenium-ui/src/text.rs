@@ -2909,7 +2909,14 @@ E000:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
         let fonts = Fonts::new(&[Weight::REGULAR]);
         let mut atlas = GlyphAtlas::growing(256, 512);
         let glyphs: Vec<(FaceId, u16)> = fonts
-            .shape("Hello 0123", TextStyle { size: 1.0, weight: Weight::REGULAR, tracking: 0.0 })
+            .shape(
+                "Hello 0123",
+                TextStyle {
+                    size: 1.0,
+                    weight: Weight::REGULAR,
+                    tracking: 0.0,
+                },
+            )
             .glyphs
             .into_iter()
             .map(|g| g.key())

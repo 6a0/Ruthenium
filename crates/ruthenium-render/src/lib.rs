@@ -1285,10 +1285,8 @@ impl Renderer {
         )?;
         let use_terrain_lightmap_lut =
             gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
-        let descs = pipelines::descs_for(
-            use_terrain_lightmap_lut,
-            gpu.caps().fragment_subgroup_vote,
-        );
+        let descs =
+            pipelines::descs_for(use_terrain_lightmap_lut, gpu.caps().fragment_subgroup_vote);
         let interface = ruthenium_gpu::interface_hash(&descs, &textures);
         let mut cache = PipelineCache::open(gpu.clone(), cache_dir, interface)?;
         let occlusion_ready = occlusion.usable();
@@ -1780,8 +1778,7 @@ impl Renderer {
         let hud_resources = assets.resources.clone();
         let old = self.hud.take();
         self.hud = assets.gui.take().map(|atlas| {
-            let mut hud =
-                hud::Hud::new(atlas, vignette, containers).with_resources(hud_resources);
+            let mut hud = hud::Hud::new(atlas, vignette, containers).with_resources(hud_resources);
             hud.map_decorations_set(map_decorations);
             if let Some(old) = &old {
                 hud.continue_from(old);
@@ -3202,10 +3199,8 @@ impl Renderer {
         let gpu = self.frames.gpu().clone();
         let use_terrain_lightmap_lut =
             gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
-        let descs = pipelines::descs_for(
-            use_terrain_lightmap_lut,
-            gpu.caps().fragment_subgroup_vote,
-        );
+        let descs =
+            pipelines::descs_for(use_terrain_lightmap_lut, gpu.caps().fragment_subgroup_vote);
         let (pipelines, built) = if self.pipelines.all_built() {
             (
                 Pipelines::build(gpu, &mut self.cache, &self.layout, &descs, format)?,
@@ -3492,10 +3487,9 @@ impl Renderer {
         };
         if let (Some(_), Some(s)) = (&view, surface) {
             self.ensure_depth(s.extent)?;
-            if let (Some(hud), Some(params)) = (
-                &mut self.hud,
-                world.as_ref().and_then(|w| w.hud.as_ref()),
-            ) {
+            if let (Some(hud), Some(params)) =
+                (&mut self.hud, world.as_ref().and_then(|w| w.hud.as_ref()))
+            {
                 hud.prepare_hotbar_atlas(
                     self.frames.gpu(),
                     self.pipelines.format(),
@@ -3820,9 +3814,7 @@ impl Renderer {
             )
         };
         // Release temporary warm-up scratch resources once their frame has completed.
-        if self.warm_up_frame != 0
-            && completed >= self.warm_up_frame
-            && self.pipelines.warmed_up()
+        if self.warm_up_frame != 0 && completed >= self.warm_up_frame && self.pipelines.warmed_up()
         {
             // SAFETY: `completed >= self.warm_up_frame` proves the GPU finished using them.
             unsafe { self.pipelines.release_warm_up() };
@@ -4067,7 +4059,9 @@ impl Renderer {
                             }
                         }
                         pass.finish();
-                        let glass = gui.as_ref().map(|g| backdrop::glass_bounds(g.shapes, s.extent));
+                        let glass = gui
+                            .as_ref()
+                            .map(|g| backdrop::glass_bounds(g.shapes, s.extent));
                         b.blur(&mut encoder, &self.pipelines, &self.textures, glass);
                         world_in_backdrop = true;
                     }
@@ -4476,22 +4470,27 @@ impl Renderer {
         let upload_bytes = self.uploads.stats().gpu_copy_bytes;
         let staged_bytes = upload_bytes.saturating_sub(self.prev_upload_copy_bytes);
         self.prev_upload_copy_bytes = upload_bytes;
-        let (meshes_accepted, direct_bytes, visibility_invalidations, translucent_resorts, pool_pages_added) =
-            if let Some(w) = &self.world {
-                let cur = w.diagnostic_counters();
-                let prev = self.prev_world_counters.unwrap_or((0, 0, 0, 0, 0));
-                self.prev_world_counters = Some(cur);
-                (
-                    cur.0.saturating_sub(prev.0) as u32,
-                    cur.1.saturating_sub(prev.1),
-                    cur.2.saturating_sub(prev.2) as u32,
-                    cur.3.saturating_sub(prev.3) as u32,
-                    cur.4.saturating_sub(prev.4) as u32,
-                )
-            } else {
-                self.prev_world_counters = None;
-                (0, 0, 0, 0, 0)
-            };
+        let (
+            meshes_accepted,
+            direct_bytes,
+            visibility_invalidations,
+            translucent_resorts,
+            pool_pages_added,
+        ) = if let Some(w) = &self.world {
+            let cur = w.diagnostic_counters();
+            let prev = self.prev_world_counters.unwrap_or((0, 0, 0, 0, 0));
+            self.prev_world_counters = Some(cur);
+            (
+                cur.0.saturating_sub(prev.0) as u32,
+                cur.1.saturating_sub(prev.1),
+                cur.2.saturating_sub(prev.2) as u32,
+                cur.3.saturating_sub(prev.3) as u32,
+                cur.4.saturating_sub(prev.4) as u32,
+            )
+        } else {
+            self.prev_world_counters = None;
+            (0, 0, 0, 0, 0)
+        };
         let model_instances = if view.is_some() || dialog_alone {
             self.block_entities.as_ref().map_or(0, |m| {
                 let s = m.stats();

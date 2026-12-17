@@ -365,8 +365,9 @@ impl AtlasAnimations {
         if active == 0 {
             return None;
         }
-        (from..self.sprites.len())
-            .find(|&i| self.sprites[i].stale && !self.sprites[i].disabled && anim_mask_contains(active, i))
+        (from..self.sprites.len()).find(|&i| {
+            self.sprites[i].stale && !self.sprites[i].disabled && anim_mask_contains(active, i)
+        })
     }
 
     /// Permanently disables a sprite whose upload failed for a non-transient reason.
@@ -781,7 +782,10 @@ mod tests {
         a.tick_in(active0);
         assert_eq!(a.stale_count_in(active0), 1);
         let w = a.write_stale_in(active0, 8, 1 << 20, 512, &mut piece, |_, _| Upload::Done);
-        assert_eq!((w.sprites, a.stale_count_in(active0), a.stale_count()), (1, 0, 1));
+        assert_eq!(
+            (w.sprites, a.stale_count_in(active0), a.stale_count()),
+            (1, 0, 1)
+        );
         a.tick_in(active0);
         let w = a.write_stale_in(active0, 8, 1 << 20, 512, &mut piece, |_, _| Upload::Done);
         assert_eq!((w.sprites, a.stale_count_in(active0)), (1, 0));

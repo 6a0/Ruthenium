@@ -105,7 +105,12 @@ fn blur_scissors(
         return None;
     }
     let vert = [qx0, qy0, qx1, qy1];
-    let horiz = [qx0, (qy0 - BLUR_HALO).max(0), qx1, (qy1 + BLUR_HALO).min(qh)];
+    let horiz = [
+        qx0,
+        (qy0 - BLUR_HALO).max(0),
+        qx1,
+        (qy1 + BLUR_HALO).min(qh),
+    ];
     let down = [
         (qx0 - BLUR_HALO).max(0),
         horiz[1],
@@ -455,20 +460,21 @@ impl Backdrop {
             }
             _ => None,
         };
-        let mut pass = |dst: &Target, pipeline: PipelineId, push: &[u8], scissor: Option<[i32; 4]>| {
-            let mut pass = encoder.texture_pass(pipelines, textures, dst.id);
-            if let Some(rect) = scissor
-                && !pass.set_scissor(rect)
-            {
+        let mut pass =
+            |dst: &Target, pipeline: PipelineId, push: &[u8], scissor: Option<[i32; 4]>| {
+                let mut pass = encoder.texture_pass(pipelines, textures, dst.id);
+                if let Some(rect) = scissor
+                    && !pass.set_scissor(rect)
+                {
+                    pass.finish();
+                    return;
+                }
+                // SAFETY: the push constants are blur.frag's, which reads no frame data; the
+                // textures they name are the backdrop's other images, never the one drawn
+                // into.
+                unsafe { pass.draw(pipeline.index(), push, 3, 1) };
                 pass.finish();
-                return;
-            }
-            // SAFETY: the push constants are blur.frag's, which reads no frame data; the
-            // textures they name are the backdrop's other images, never the one drawn
-            // into.
-            unsafe { pass.draw(pipeline.index(), push, 3, 1) };
-            pass.finish();
-        };
+            };
         let (s_down, s_h, s_v) = match scissors {
             Some((d, h, v)) => (Some(d), Some(h), Some(v)),
             None => (None, None, None),

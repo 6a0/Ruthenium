@@ -335,9 +335,10 @@ impl BufferPool {
         if let Some(index) = self.ranges.take_empty_page()
             && let Some(buffer) = self.pages[index as usize].take()
         {
-            let sent = self.ensure_worker().ok().and_then(|worker| {
-                worker.tx.as_ref()?.send(PageTask::Free(buffer)).err()
-            });
+            let sent = self
+                .ensure_worker()
+                .ok()
+                .and_then(|worker| worker.tx.as_ref()?.send(PageTask::Free(buffer)).err());
             // If the worker could not be started or disconnected, destroy directly as fallback.
             if let Some(mpsc::SendError(PageTask::Free(buffer))) = sent {
                 // SAFETY: the page has no live or retiring range, so every frame that drew

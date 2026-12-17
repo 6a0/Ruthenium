@@ -812,20 +812,13 @@ impl MeshRange {
             let elem = if t.indices.wide { 4u64 } else { 2u64 };
             (t.quads, u64::from(t.index_count) * elem)
         });
-        u64::from(self.solid_quads + self.cutout_quads + translucent)
-            * 4
-            * VERTEX_BYTES as u64
+        u64::from(self.solid_quads + self.cutout_quads + translucent) * 4 * VERTEX_BYTES as u64
             + index_bytes
     }
 }
 
 /// Lets go of a mesh's ranges once `users` are done with them.
-fn retire(
-    pool: &mut BufferPool,
-    sort_pool: &mut BufferPool,
-    mesh: &MeshRange,
-    users: Users,
-) {
+fn retire(pool: &mut BufferPool, sort_pool: &mut BufferPool, mesh: &MeshRange, users: Users) {
     pool.retire(mesh.handle, users);
     if let Some(own) = mesh.translucent.as_ref().and_then(|t| t.own) {
         sort_pool.retire(own, users);
@@ -1262,10 +1255,7 @@ fn fog_start_distance(fog: &Fog) -> f32 {
         return f32::INFINITY;
     }
     let line_start = |[start, end]: [f32; 2]| -> f32 {
-        if start.is_nan()
-            || start >= f32::MAX
-            || (end.is_infinite() && end.is_sign_positive())
-        {
+        if start.is_nan() || start >= f32::MAX || (end.is_infinite() && end.is_sign_positive()) {
             f32::INFINITY
         } else {
             start
@@ -1723,9 +1713,8 @@ fn cull_boxes_as_bytes(boxes: &[[u32; 7]]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(boxes.as_ptr().cast::<u8>(), boxes.len() * 28) }
 }
 
-const _: () = assert!(
-    std::mem::size_of::<vk::DrawIndexedIndirectCommand>() == DRAW_COMMAND_BYTES as usize
-);
+const _: () =
+    assert!(std::mem::size_of::<vk::DrawIndexedIndirectCommand>() == DRAW_COMMAND_BYTES as usize);
 
 #[inline]
 fn indirect_cmd(
@@ -2400,7 +2389,8 @@ impl WorldRenderer {
             self.direct_upload_bytes,
             self.visibility_invalidations,
             self.stats.sorts,
-            u64::from(self.pool.stats().pages_added) + u64::from(self.sort_pool.stats().pages_added),
+            u64::from(self.pool.stats().pages_added)
+                + u64::from(self.sort_pool.stats().pages_added),
         )
     }
 
@@ -2431,7 +2421,12 @@ impl WorldRenderer {
     pub fn clear(&mut self, uploads: &mut UploadRing, frame: u64) {
         self.tracker.clear(&mut self.removed);
         for m in self.removed.drain(..) {
-            retire(&mut self.pool, &mut self.sort_pool, &m, Users::until_frame(frame));
+            retire(
+                &mut self.pool,
+                &mut self.sort_pool,
+                &m,
+                Users::until_frame(frame),
+            );
         }
         self.reset_level_state(uploads);
         self.tracker = if self.visibility.is_some() {
@@ -2606,7 +2601,6 @@ fn lightmap_rgb_from(texels: &[u8]) -> [u32; 256] {
 }
 
 impl WorldRenderer {
-
     /// Drains stale worker results and maintains the terrain buffer pool while no world
     /// is drawn (e.g. after returning to the title screen) so retired 4 MiB pages release.
     pub fn maintain_idle(&mut self, uploads: &UploadRing) {
@@ -2699,7 +2693,12 @@ impl WorldRenderer {
             self.tracker
                 .evict_hidden(section, short, MeshRange::bytes, &mut self.removed);
             for m in self.removed.drain(..) {
-                retire(&mut self.pool, &mut self.sort_pool, &m, Users::until_frame(frame));
+                retire(
+                    &mut self.pool,
+                    &mut self.sort_pool,
+                    &m,
+                    Users::until_frame(frame),
+                );
             }
         }
         if !self.starved.is_empty()
@@ -2728,7 +2727,12 @@ impl WorldRenderer {
         }
         let epoch_changed = self.tracker.sync(scene, &mut self.removed);
         for m in self.removed.drain(..) {
-            retire(&mut self.pool, &mut self.sort_pool, &m, Users::until_frame(frame));
+            retire(
+                &mut self.pool,
+                &mut self.sort_pool,
+                &m,
+                Users::until_frame(frame),
+            );
         }
         if epoch_changed {
             self.reset_level_state(uploads);
@@ -2767,7 +2771,12 @@ impl WorldRenderer {
                 self.note_installed(&done.mesh, 0, Instant::now());
                 self.note_latency(done.urgent, done.first, done.since, frame);
                 if let Some(old) = self.tracker.install(done.stamp, None) {
-                    retire(&mut self.pool, &mut self.sort_pool, &old, Users::until_frame(frame));
+                    retire(
+                        &mut self.pool,
+                        &mut self.sort_pool,
+                        &old,
+                        Users::until_frame(frame),
+                    );
                 }
                 self.tracker.connect(key, done.mesh.connectivity, true);
                 continue;
@@ -2849,8 +2858,7 @@ impl WorldRenderer {
         } else {
             let mut disc_count = 0usize;
             let mut disc_bytes = 0u64;
-            while disc_count == 0
-                || (disc_count < DISCRETIONARY_MESH_CAP && disc_bytes < byte_cap)
+            while disc_count == 0 || (disc_count < DISCRETIONARY_MESH_CAP && disc_bytes < byte_cap)
             {
                 let best = self
                     .pending
@@ -2858,8 +2866,7 @@ impl WorldRenderer {
                     .enumerate()
                     .filter(|(_, p)| {
                         matches!(p.stage, Stage::Waiting(_))
-                            && (disc_count == 0
-                                || disc_bytes.saturating_add(p.bytes) <= byte_cap)
+                            && (disc_count == 0 || disc_bytes.saturating_add(p.bytes) <= byte_cap)
                     })
                     .max_by_key(|(idx, p)| {
                         (
@@ -3405,7 +3412,12 @@ impl WorldRenderer {
                 .install_with_bounds(p.stamp, Some(mesh), bounds)
             {
                 // Frames up to the one before this may have drawn it.
-                retire(&mut self.pool, &mut self.sort_pool, &old, Users::until_frame(frame));
+                retire(
+                    &mut self.pool,
+                    &mut self.sort_pool,
+                    &old,
+                    Users::until_frame(frame),
+                );
             }
             self.tracker.connect(key, p.connectivity, true);
         }
@@ -3593,9 +3605,7 @@ impl WorldRenderer {
                 }
             },
         );
-        self.animated_stale = self
-            .animated_stale
-            .saturating_sub(writes.sprites as usize);
+        self.animated_stale = self.animated_stale.saturating_sub(writes.sprites as usize);
         let worked = writes.worked;
         self.stats.animation_waits += writes.waits;
         self.stats.animation_writes += writes.sprites;
@@ -3827,14 +3837,7 @@ impl WorldRenderer {
         let fire_anim = self.table.fluids.screen_fire_anim;
         scene.with_terrain(|terrain| {
             renderer.gather_hand(
-                frame,
-                terrain,
-                seen,
-                textures,
-                self.atlas,
-                fire_uv,
-                fire_anim,
-                options,
+                frame, terrain, seen, textures, self.atlas, fire_uv, fire_anim, options,
             );
         });
     }
@@ -4119,141 +4122,142 @@ impl WorldRenderer {
             let visible_keys = &mut self.visible_keys;
             let unsorted = &mut self.unsorted;
             let occluding = &mut self.occluding;
-            let tested = self.tracker.for_each_shown_in_frustum(view, |key, mesh, since| {
-                let origin = [
-                    (key[0] << 4) - view.block[0],
-                    (key[1] << 4) - view.block[1],
-                    (key[2] << 4) - view.block[2],
-                ];
-                // From the camera to the section's middle, in blocks.
-                let dx = i64::from(origin[0] + 8);
-                let dy = i64::from(origin[1] + 8);
-                let dz = i64::from(origin[2] + 8);
-                let distance = (dx * dx + dy * dy + dz * dz).min(i64::from(u32::MAX)) as u32;
-                // The camera from the section's corner, in blocks.
-                let eye = [
-                    view.eye[0] - origin[0] as f32,
-                    view.eye[1] - origin[1] as f32,
-                    view.eye[2] - origin[2] as f32,
-                ];
-                let shown = if face_culling {
-                    facing::shown(&mesh.facings.planes, eye)
-                } else {
-                    0b11_1111
-                };
-                if can_sort
-                    && let Some(t) = &mesh.translucent
-                    && !t.sorting
-                    && sort::needs_sort_plane(
-                        camera,
-                        key,
-                        t.sorted_at,
-                        t.sorted_from,
-                        t.single_plane,
-                    )
-                {
-                    unsorted.push((distance, key));
-                }
-                // A section the camera is in or at is seen; compute whenever culling is
-                // possible so `Testing::No -> Testing::Look` transitions stay exact.
-                let near = may_cull
-                    && eye[0] >= mesh.bounds[0][0] - OCCLUSION_NEAR
-                    && eye[0] <= mesh.bounds[1][0] + OCCLUSION_NEAR
-                    && eye[1] >= mesh.bounds[0][1] - OCCLUSION_NEAR
-                    && eye[1] <= mesh.bounds[1][1] + OCCLUSION_NEAR
-                    && eye[2] >= mesh.bounds[0][2] - OCCLUSION_NEAR
-                    && eye[2] <= mesh.bounds[1][2] + OCCLUSION_NEAR;
-                let hidden = testing != Testing::No && !near && occluding.hidden(mesh.handle);
-                let opaque_quads = mesh.solid_quads + mesh.cutout_quads;
-                let quads = u64::from(opaque_quads);
-                all_quads += quads;
-                if hidden {
-                    hidden_quads += quads;
-                }
-                let first = testing != Testing::Hide || !hidden;
-                if first {
-                    visible_animated |= mesh.animated;
-                }
-                let vis = if fade_ms == 0 || settled_cutoff.is_some_and(|c| since <= c) {
-                    1.0
-                } else {
-                    visibility(now, since, fade_ms)
-                };
-                if vis < 1.0 {
-                    any_fading = true;
-                }
-                let (apart, boxed) = if testing == Testing::No || near {
-                    (0u16, false)
-                } else if hidden || testing == Testing::Look {
-                    // Hidden sections and inactive `Testing::Look` probes are always boxed
-                    // regardless of `rounds_apart`, so auto-occlusion discovers the scene's
-                    // true hidden-quad fraction in one probe instead of starving during flight.
-                    (0u16, true)
-                } else if occluding.base_turn(mesh.handle.slot()) {
-                    let a = rounds_apart(&mesh.bounds, eye);
-                    (a as u16, occluding.turn(mesh.handle.slot(), a))
-                } else {
-                    (0u16, false)
-                };
-                boxes_count += u32::from(boxed);
-                let vi = visible.len() as u32;
-                let page = mesh.page as u16;
-                max_page = max_page.max(usize::from(page) + 1);
-                if is_direct {
-                    const DIST_MASK: u32 = (1u32 << 28) - 1;
-                    visible_keys.push(
-                        (u64::from(distance.min(DIST_MASK)) << 36)
-                            | ((u64::from(page) & 0xFFFF) << 20)
-                            | (u64::from(vi) & 0xF_FFFF),
-                    );
-                } else {
-                    const DIST_MASK: u32 = (1u32 << 24) - 1;
-                    let band = bands.band(i64::from(distance));
-                    visible_keys.push(
-                        ((band as u64) << 56)
-                            | ((u64::from(page) & 0xFFF) << 44)
-                            | (u64::from(distance.min(DIST_MASK)) << 20)
-                            | (u64::from(vi) & 0xF_FFFF),
-                    );
-                }
-                visible_occlude.push(OccludeMeta {
-                    slot: mesh.handle.slot(),
-                    generation: mesh.handle.generation(),
-                    opaque_quads,
-                    apart,
-                    near,
-                    first,
-                    boxed,
+            let tested = self
+                .tracker
+                .for_each_shown_in_frustum(view, |key, mesh, since| {
+                    let origin = [
+                        (key[0] << 4) - view.block[0],
+                        (key[1] << 4) - view.block[1],
+                        (key[2] << 4) - view.block[2],
+                    ];
+                    // From the camera to the section's middle, in blocks.
+                    let dx = i64::from(origin[0] + 8);
+                    let dy = i64::from(origin[1] + 8);
+                    let dz = i64::from(origin[2] + 8);
+                    let distance = (dx * dx + dy * dy + dz * dz).min(i64::from(u32::MAX)) as u32;
+                    // The camera from the section's corner, in blocks.
+                    let eye = [
+                        view.eye[0] - origin[0] as f32,
+                        view.eye[1] - origin[1] as f32,
+                        view.eye[2] - origin[2] as f32,
+                    ];
+                    let shown = if face_culling {
+                        facing::shown(&mesh.facings.planes, eye)
+                    } else {
+                        0b11_1111
+                    };
+                    if can_sort
+                        && let Some(t) = &mesh.translucent
+                        && !t.sorting
+                        && sort::needs_sort_plane(
+                            camera,
+                            key,
+                            t.sorted_at,
+                            t.sorted_from,
+                            t.single_plane,
+                        )
+                    {
+                        unsorted.push((distance, key));
+                    }
+                    // A section the camera is in or at is seen; compute whenever culling is
+                    // possible so `Testing::No -> Testing::Look` transitions stay exact.
+                    let near = may_cull
+                        && eye[0] >= mesh.bounds[0][0] - OCCLUSION_NEAR
+                        && eye[0] <= mesh.bounds[1][0] + OCCLUSION_NEAR
+                        && eye[1] >= mesh.bounds[0][1] - OCCLUSION_NEAR
+                        && eye[1] <= mesh.bounds[1][1] + OCCLUSION_NEAR
+                        && eye[2] >= mesh.bounds[0][2] - OCCLUSION_NEAR
+                        && eye[2] <= mesh.bounds[1][2] + OCCLUSION_NEAR;
+                    let hidden = testing != Testing::No && !near && occluding.hidden(mesh.handle);
+                    let opaque_quads = mesh.solid_quads + mesh.cutout_quads;
+                    let quads = u64::from(opaque_quads);
+                    all_quads += quads;
+                    if hidden {
+                        hidden_quads += quads;
+                    }
+                    let first = testing != Testing::Hide || !hidden;
+                    if first {
+                        visible_animated |= mesh.animated;
+                    }
+                    let vis = if fade_ms == 0 || settled_cutoff.is_some_and(|c| since <= c) {
+                        1.0
+                    } else {
+                        visibility(now, since, fade_ms)
+                    };
+                    if vis < 1.0 {
+                        any_fading = true;
+                    }
+                    let (apart, boxed) = if testing == Testing::No || near {
+                        (0u16, false)
+                    } else if hidden || testing == Testing::Look {
+                        // Hidden sections and inactive `Testing::Look` probes are always boxed
+                        // regardless of `rounds_apart`, so auto-occlusion discovers the scene's
+                        // true hidden-quad fraction in one probe instead of starving during flight.
+                        (0u16, true)
+                    } else if occluding.base_turn(mesh.handle.slot()) {
+                        let a = rounds_apart(&mesh.bounds, eye);
+                        (a as u16, occluding.turn(mesh.handle.slot(), a))
+                    } else {
+                        (0u16, false)
+                    };
+                    boxes_count += u32::from(boxed);
+                    let vi = visible.len() as u32;
+                    let page = mesh.page as u16;
+                    max_page = max_page.max(usize::from(page) + 1);
+                    if is_direct {
+                        const DIST_MASK: u32 = (1u32 << 28) - 1;
+                        visible_keys.push(
+                            (u64::from(distance.min(DIST_MASK)) << 36)
+                                | ((u64::from(page) & 0xFFFF) << 20)
+                                | (u64::from(vi) & 0xF_FFFF),
+                        );
+                    } else {
+                        const DIST_MASK: u32 = (1u32 << 24) - 1;
+                        let band = bands.band(i64::from(distance));
+                        visible_keys.push(
+                            ((band as u64) << 56)
+                                | ((u64::from(page) & 0xFFF) << 44)
+                                | (u64::from(distance.min(DIST_MASK)) << 20)
+                                | (u64::from(vi) & 0xF_FFFF),
+                        );
+                    }
+                    visible_occlude.push(OccludeMeta {
+                        slot: mesh.handle.slot(),
+                        generation: mesh.handle.generation(),
+                        opaque_quads,
+                        apart,
+                        near,
+                        first,
+                        boxed,
+                    });
+                    visible.push(Visible {
+                        distance,
+                        origin,
+                        visibility: vis,
+                        bounds: mesh.bounds,
+                        buffer: mesh.buffer,
+                        first_vertex: mesh.first_vertex,
+                        solid_quads: mesh.solid_quads,
+                        cutout_quads: mesh.cutout_quads,
+                        solid: mesh.facings.solid,
+                        cutout: mesh.facings.cutout,
+                        translucent: mesh.translucent.as_ref().map(|t| VisibleTranslucent {
+                            index_count: t.index_count,
+                            indices: t.indices,
+                            merged: t.merged,
+                            plane: t.plane,
+                        }),
+                        page,
+                        shown,
+                    });
                 });
-                visible.push(Visible {
-                    distance,
-                    origin,
-                    visibility: vis,
-                    bounds: mesh.bounds,
-                    buffer: mesh.buffer,
-                    first_vertex: mesh.first_vertex,
-                    solid_quads: mesh.solid_quads,
-                    cutout_quads: mesh.cutout_quads,
-                    solid: mesh.facings.solid,
-                    cutout: mesh.facings.cutout,
-                    translucent: mesh.translucent.as_ref().map(|t| VisibleTranslucent {
-                        index_count: t.index_count,
-                        indices: t.indices,
-                        merged: t.merged,
-                        plane: t.plane,
-                    }),
-                    page,
-                    shown,
-                });
-            });
             self.visible_animated = visible_animated;
             self.has_drawn_terrain = true;
             // The sections in view whose translucent quads are in an order made for
             // another place: the nearest are sorted again first.
             let unsorted_empty = self.unsorted.is_empty();
             if !unsorted_empty {
-                let free =
-                    MAX_SORTS.saturating_sub(self.workers.sorts_out() + self.sorted.len());
+                let free = MAX_SORTS.saturating_sub(self.workers.sorts_out() + self.sorted.len());
                 if free > 0 {
                     if self.unsorted.len() > free {
                         self.unsorted.select_nth_unstable(free);
@@ -4354,8 +4358,11 @@ impl WorldRenderer {
                             self.visible_bucket_buf[s..e].sort_unstable();
                         }
                     }
-                    self.visible_order
-                        .extend(self.visible_bucket_buf.iter().map(|&k| (k & 0xF_FFFF) as u32));
+                    self.visible_order.extend(
+                        self.visible_bucket_buf
+                            .iter()
+                            .map(|&k| (k & 0xF_FFFF) as u32),
+                    );
                 } else {
                     let nearest = &mut self.page_order;
                     nearest.clear();
@@ -4447,8 +4454,8 @@ impl WorldRenderer {
         };
         let lut_bytes_len = lut_words as usize * 4;
         // As many section records as the frame's data has room for.
-        let avail_bytes = (frame_data.capacity() - frame_data.used())
-            .saturating_sub(lut_bytes_len as u64);
+        let avail_bytes =
+            (frame_data.capacity() - frame_data.used()).saturating_sub(lut_bytes_len as u64);
         let room = avail_bytes / u64::from(SECTION.bytes());
         let count = self.visible.len().min(room.saturating_sub(1) as usize);
         self.stats.overflowed += (self.visible.len() - count) as u64;
@@ -4510,8 +4517,11 @@ impl WorldRenderer {
                 write_section(record, v.origin, section_vis(v));
                 if collect_translucent && let Some(t) = v.translucent {
                     self.translucent_has_coplanar |= t.plane.is_some();
-                    self.translucent_keys
-                        .push((std::cmp::Reverse(v.distance), v.origin, instance as u32));
+                    self.translucent_keys.push((
+                        std::cmp::Reverse(v.distance),
+                        v.origin,
+                        instance as u32,
+                    ));
                 }
             }
             if collect_translucent {
@@ -4535,8 +4545,11 @@ impl WorldRenderer {
                 write_section(record, v.origin, section_vis(v));
                 if collect_translucent && let Some(t) = v.translucent {
                     self.translucent_has_coplanar |= t.plane.is_some();
-                    self.translucent_keys
-                        .push((std::cmp::Reverse(v.distance), v.origin, instance as u32));
+                    self.translucent_keys.push((
+                        std::cmp::Reverse(v.distance),
+                        v.origin,
+                        instance as u32,
+                    ));
                 }
             }
             if collect_translucent {
@@ -4611,19 +4624,16 @@ impl WorldRenderer {
                 c.draws_cached == Some(testing)
                     && nofog_bounds_valid(c.draws_nofog_bounds, can_nofog, nofog_dist_sq)
             });
-        let populate_cached_draws =
-            indirect && full_count && !use_cached_draws && cache_settled;
+        let populate_cached_draws = indirect && full_count && !use_cached_draws && cache_settled;
         unsafe {
             pass.bind_index_buffer(indices.buffer, indices.offset);
             let mut pushed = false;
             if use_cached_draws {
                 let buffer = frame_data.buffer();
-                for (slot_idx, (pipeline, nofog_pipeline)) in [
-                    (solid, solid_nofog),
-                    (with_holes, cutout_nofog),
-                ]
-                .into_iter()
-                .enumerate()
+                for (slot_idx, (pipeline, nofog_pipeline)) in
+                    [(solid, solid_nofog), (with_holes, cutout_nofog)]
+                        .into_iter()
+                        .enumerate()
                 {
                     let cached_cmds = &self.cached_cmds[slot_idx];
                     if cached_cmds.is_empty() {
@@ -4678,12 +4688,10 @@ impl WorldRenderer {
             if indirect {
                 self.cutout_items.clear();
             }
-            for (slot_idx, (pipeline, nofog_pipeline, layer)) in [
-                (solid, solid_nofog, 0u8),
-                (with_holes, cutout_nofog, 1u8),
-            ]
-            .into_iter()
-            .enumerate()
+            for (slot_idx, (pipeline, nofog_pipeline, layer)) in
+                [(solid, solid_nofog, 0u8), (with_holes, cutout_nofog, 1u8)]
+                    .into_iter()
+                    .enumerate()
             {
                 let mut bound_page = None;
                 let mut bound_call = None;
@@ -5107,8 +5115,12 @@ impl WorldRenderer {
                                 .push((group, v.page, instance as u32, boxed_idx));
                         }
                         if v.cutout_quads > 0 {
-                            self.rest_cutout_items
-                                .push((group, v.page, instance as u32, boxed_idx));
+                            self.rest_cutout_items.push((
+                                group,
+                                v.page,
+                                instance as u32,
+                                boxed_idx,
+                            ));
                         }
                     }
                 }
@@ -5116,7 +5128,11 @@ impl WorldRenderer {
             // Pass 1 (occluded solid, page-grouped so `draw_rest` issues <= 1 MDI call per
             // live page instead of `bands * pages`):
             if !self.rest_solid_items.is_empty() {
-                bin_rest_items(&mut self.rest_solid_items, &mut self.rest_order, rest_groups);
+                bin_rest_items(
+                    &mut self.rest_solid_items,
+                    &mut self.rest_order,
+                    rest_groups,
+                );
                 let tested = &mut self.occluding.tested[cull.slot];
                 let mut bound = None;
                 for &(instance, boxed_idx) in &self.rest_order {
@@ -5166,7 +5182,11 @@ impl WorldRenderer {
             }
             // Pass 2 (occluded cutout, page-grouped):
             if !self.rest_cutout_items.is_empty() {
-                bin_rest_items(&mut self.rest_cutout_items, &mut self.rest_order, rest_groups);
+                bin_rest_items(
+                    &mut self.rest_cutout_items,
+                    &mut self.rest_order,
+                    rest_groups,
+                );
                 let tested = &mut self.occluding.tested[cull.slot];
                 let mut bound = None;
                 for &(instance, boxed_idx) in &self.rest_order {
@@ -5256,7 +5276,8 @@ impl WorldRenderer {
                         .iter()
                         .map(|&(buf, idx, first, n)| (buf, idx, first + rest, n)),
                 );
-                self.commands.extend_from_slice(&self.cached_translucent_cmds);
+                self.commands
+                    .extend_from_slice(&self.cached_translucent_cmds);
                 let (sections, t_quads, t_draws, t_binds) = self.cached_translucent_stats;
                 self.stats.translucent_sections = sections;
                 self.stats.translucent_drawn += t_quads;
@@ -5309,8 +5330,13 @@ impl WorldRenderer {
                     self.cached_tested_translucent_calls
                         .extend_from_slice(&self.translucent_calls);
                 }
-                self.cached_tested_stats =
-                    (total_quads, total_draws, total_binds, t_sections, total_t_drawn);
+                self.cached_tested_stats = (
+                    total_quads,
+                    total_draws,
+                    total_binds,
+                    t_sections,
+                    total_t_drawn,
+                );
                 // Extract `!first` hidden `CULL_BOX`es and `Boxed` records directly from the
                 // already-built L1 buffers (zero re-packing or duplicate `facing::runs_with`).
                 self.cached_hidden_boxes.clear();
@@ -6143,7 +6169,8 @@ impl WorldRenderer {
                     self.translucent_commands(count);
                     if full_count && cache_settled {
                         self.cached_translucent_cmds.clear();
-                        self.cached_translucent_cmds.extend_from_slice(&self.commands);
+                        self.cached_translucent_cmds
+                            .extend_from_slice(&self.commands);
                         self.cached_translucent_calls.clear();
                         self.cached_translucent_calls
                             .extend_from_slice(&self.translucent_calls);
@@ -6700,11 +6727,17 @@ mod tests {
         let mut dst = vec![0xAAu8; 70_000];
         for &src_off in &[0usize, 1, 7, 16, 17, 31, 32] {
             for &dst_off in &[0usize, 3, 16, 32] {
-                for &len in &[0usize, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 127, 128, 4096, 65549] {
+                for &len in &[
+                    0usize, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 127, 128, 4096, 65549,
+                ] {
                     dst[dst_off..dst_off + len].fill(0x55);
                     // SAFETY: disjoint vectors with in-bounds offsets and lengths.
                     unsafe {
-                        copy_wc_to_wc(src.as_ptr().add(src_off), dst.as_mut_ptr().add(dst_off), len);
+                        copy_wc_to_wc(
+                            src.as_ptr().add(src_off),
+                            dst.as_mut_ptr().add(dst_off),
+                            len,
+                        );
                     }
                     assert_eq!(
                         &dst[dst_off..dst_off + len],
@@ -6818,7 +6851,10 @@ mod tests {
             ..Fog::NONE
         };
         assert_eq!(fog_start_distance(&nan_alpha), f32::NEG_INFINITY);
-        assert_eq!(nofog_threshold_sq(true, fog_start_distance(&nan_alpha)), 0.0);
+        assert_eq!(
+            nofog_threshold_sq(true, fog_start_distance(&nan_alpha)),
+            0.0
+        );
 
         // Steep step (`end <= start`) STILL enables fog immediately past `start`!
         let steep = Fog {

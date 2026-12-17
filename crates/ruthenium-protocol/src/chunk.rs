@@ -59,7 +59,10 @@ impl PartialEq for BlockPlane {
         match (self, other) {
             (BlockPlane::Uniform(a), BlockPlane::Uniform(b)) => a == b,
             (BlockPlane::Paletted4(a), BlockPlane::Paletted4(b)) => {
-                Arc::ptr_eq(a, b) || (a.len == b.len && a.palette[..a.len as usize] == b.palette[..b.len as usize] && a.data == b.data)
+                Arc::ptr_eq(a, b)
+                    || (a.len == b.len
+                        && a.palette[..a.len as usize] == b.palette[..b.len as usize]
+                        && a.data == b.data)
             }
             (BlockPlane::Paletted8(a), BlockPlane::Paletted8(b)) => {
                 Arc::ptr_eq(a, b) || (a.palette == b.palette && a.data == b.data)
@@ -131,7 +134,11 @@ impl BlockPlane {
 
     /// Calls `f(cell_index, state)` for every block whose state satisfies `pred`, skipping
     /// the entire 4,096-block scan in O(palette) when no palette entry matches.
-    pub fn for_each_matching(&self, mut pred: impl FnMut(u16) -> bool, mut f: impl FnMut(usize, u16)) {
+    pub fn for_each_matching(
+        &self,
+        mut pred: impl FnMut(u16) -> bool,
+        mut f: impl FnMut(usize, u16),
+    ) {
         match self {
             BlockPlane::Uniform(s) => {
                 if pred(*s) {

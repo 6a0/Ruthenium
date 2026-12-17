@@ -286,13 +286,8 @@ pub fn runs_with(counts: &[u32; 7], shown: u8, drawn_through: u32) -> Runs {
     let slot_mask = SHOWN_TO_SLOT_MASK[(shown & 0x3F) as usize];
     let mut items = [(0u32, 0u32); 4];
     if slot_mask == 0x7F {
-        let total = counts[0]
-            + counts[1]
-            + counts[2]
-            + counts[3]
-            + counts[4]
-            + counts[5]
-            + counts[6];
+        let total =
+            counts[0] + counts[1] + counts[2] + counts[3] + counts[4] + counts[5] + counts[6];
         let len = if total > 0 {
             items[0] = (0, total);
             1

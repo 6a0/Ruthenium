@@ -954,7 +954,11 @@ impl HudLayout {
             let progress = bar.progress(v.now);
             // `Mth.lerpDiscrete`.
             let full = mth::floor_f32(progress * 181.0) + i32::from(progress > 0.0);
-            let bg_covers = s.boss_progress_covers_bg.get(color).copied().unwrap_or(false);
+            let bg_covers = s
+                .boss_progress_covers_bg
+                .get(color)
+                .copied()
+                .unwrap_or(false);
             let bg_from = if bg_covers { full.clamp(0, 182) } else { 0 };
             for (filled, width) in [(0, 182), (1, full)] {
                 if width <= 0 {

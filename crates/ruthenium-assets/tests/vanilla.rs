@@ -417,7 +417,12 @@ fn block_models_bake_from_the_game() {
     // A bottom slab: its top is half way up and culled with nothing.
     let slab = parts(state("minecraft:oak_slab", &[("type", "bottom")]), 0);
     assert_eq!(slab[0].unculled().len(), 1);
-    assert!(slab[0].unculled()[0].positions().iter().all(|p| p[1] == 0.5));
+    assert!(
+        slab[0].unculled()[0]
+            .positions()
+            .iter()
+            .all(|p| p[1] == 0.5)
+    );
     assert_eq!(slab[0].unculled()[0].direction, 1);
 
     // A fence with two arms: the post and one part per arm.

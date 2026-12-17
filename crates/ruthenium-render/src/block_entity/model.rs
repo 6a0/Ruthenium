@@ -647,12 +647,15 @@ impl ModelSet {
                         c[1] = p[1] * 16.0;
                         c[2] = p[2] * 16.0;
                     }
-                    let nx =
-                        m[0][0] * face.normal[0] + m[0][1] * face.normal[1] + m[0][2] * face.normal[2];
-                    let ny =
-                        m[1][0] * face.normal[0] + m[1][1] * face.normal[1] + m[1][2] * face.normal[2];
-                    let nz =
-                        m[2][0] * face.normal[0] + m[2][1] * face.normal[1] + m[2][2] * face.normal[2];
+                    let nx = m[0][0] * face.normal[0]
+                        + m[0][1] * face.normal[1]
+                        + m[0][2] * face.normal[2];
+                    let ny = m[1][0] * face.normal[0]
+                        + m[1][1] * face.normal[1]
+                        + m[1][2] * face.normal[2];
+                    let nz = m[2][0] * face.normal[0]
+                        + m[2][1] * face.normal[1]
+                        + m[2][2] * face.normal[2];
                     let len = (nx * nx + ny * ny + nz * nz).sqrt();
                     let normal = if len > 1e-6 {
                         [nx / len, ny / len, nz / len]
@@ -688,9 +691,8 @@ impl ModelSet {
     }
 
     fn compute_humanoid_cache(&mut self) {
-        let is_identity = |p: &Part| {
-            p.position == [0.0; 3] && p.rotation == [0.0; 3] && p.scale == [1.0; 3]
-        };
+        let is_identity =
+            |p: &Part| p.position == [0.0; 3] && p.rotation == [0.0; 3] && p.scale == [1.0; 3];
         for slim in [false, true] {
             let player_model = if slim {
                 Model::PlayerSlim
@@ -777,8 +779,7 @@ impl ModelSet {
                     player_limbs[4].expect("left_arm checked").0,
                 ];
                 let non_arm_ok = [1usize, 2, 5, 6].into_iter().all(|l| {
-                    player_limbs[l]
-                        .is_some_and(|(_, rot, sc)| rot == [0.0; 3] && sc == [1.0; 3])
+                    player_limbs[l].is_some_and(|(_, rot, sc)| rot == [0.0; 3] && sc == [1.0; 3])
                 });
                 if non_arm_ok {
                     self.player_non_arm_rest[v] = Some([
@@ -885,7 +886,10 @@ impl ModelSet {
             }
             self.armour_matches_player[v] = armour_ok;
         }
-        for (slot, model) in [Model::StandingFlag, Model::WallFlag].into_iter().enumerate() {
+        for (slot, model) in [Model::StandingFlag, Model::WallFlag]
+            .into_iter()
+            .enumerate()
+        {
             let parts = &self.models[model.index()];
             let mut found: Option<(u32, u32, [f32; 3])> = None;
             let mut ok = true;

@@ -578,7 +578,12 @@ fn build_indices(
     if workers == 1 {
         return indices
             .iter()
-            .map(|&i| (i, build_one(gpu, cache_raw, layout, &descs[i], format, depth_format)))
+            .map(|&i| {
+                (
+                    i,
+                    build_one(gpu, cache_raw, layout, &descs[i], format, depth_format),
+                )
+            })
             .collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -824,36 +829,22 @@ impl Pipelines {
             width: 1,
             height: 1,
         };
-        let needs_depth = self
-            .pipelines
-            .iter()
-            .enumerate()
-            .any(|(i, &p)| {
-                p != vk::Pipeline::null()
-                    && !self.warmed[i]
-                    && !matches!(self.descs[i].depth, Depth::None | Depth::NoAttachments)
-            });
-        let needs_no_depth = self
-            .pipelines
-            .iter()
-            .enumerate()
-            .any(|(i, &p)| {
-                p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].depth == Depth::None
-            });
-        let needs_no_attachments = self
-            .pipelines
-            .iter()
-            .enumerate()
-            .any(|(i, &p)| {
-                p != vk::Pipeline::null()
-                    && !self.warmed[i]
-                    && self.descs[i].depth == Depth::NoAttachments
-            });
-        let needs_vertices = self
-            .pipelines
-            .iter()
-            .enumerate()
-            .any(|(i, &p)| p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].vertex_input.is_some());
+        let needs_depth = self.pipelines.iter().enumerate().any(|(i, &p)| {
+            p != vk::Pipeline::null()
+                && !self.warmed[i]
+                && !matches!(self.descs[i].depth, Depth::None | Depth::NoAttachments)
+        });
+        let needs_no_depth = self.pipelines.iter().enumerate().any(|(i, &p)| {
+            p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].depth == Depth::None
+        });
+        let needs_no_attachments = self.pipelines.iter().enumerate().any(|(i, &p)| {
+            p != vk::Pipeline::null()
+                && !self.warmed[i]
+                && self.descs[i].depth == Depth::NoAttachments
+        });
+        let needs_vertices = self.pipelines.iter().enumerate().any(|(i, &p)| {
+            p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].vertex_input.is_some()
+        });
         if self.warm_up.is_none() {
             let colour = Image::new_2d(
                 &self.gpu,
@@ -1275,8 +1266,7 @@ fn build_one(
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let formats = [format];
     let mut rendering = if no_attachments {
-        vk::PipelineRenderingCreateInfo::default()
-            .depth_attachment_format(vk::Format::UNDEFINED)
+        vk::PipelineRenderingCreateInfo::default().depth_attachment_format(vk::Format::UNDEFINED)
     } else {
         vk::PipelineRenderingCreateInfo::default()
             .color_attachment_formats(&formats)

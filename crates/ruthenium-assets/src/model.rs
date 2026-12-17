@@ -306,8 +306,7 @@ impl QuadPrebaked {
 
     #[inline]
     pub fn is_cubic(self, collision_full: bool) -> bool {
-        self.flags & Self::FLAT_ON_AXIS != 0
-            && (collision_full || self.flags & Self::OUTSIDE != 0)
+        self.flags & Self::FLAT_ON_AXIS != 0 && (collision_full || self.flags & Self::OUTSIDE != 0)
     }
 
     #[inline]
@@ -368,9 +367,9 @@ impl BakedQuad {
         let exact_fast = prebaked.pos_fast()
             && prebaked.uv_fast()
             && (0..4).all(|i| {
-                (0..3)
-                    .all(|a| f32::from(prebaked.pos_codes[i][a]) * (1.0 / 2048.0) == positions[i][a])
-                    && (0..2).all(|a| f32::from(prebaked.uv_codes[i][a]) * (1.0 / 8.0) == uvs[i][a])
+                (0..3).all(|a| {
+                    f32::from(prebaked.pos_codes[i][a]) * (1.0 / 2048.0) == positions[i][a]
+                }) && (0..2).all(|a| f32::from(prebaked.uv_codes[i][a]) * (1.0 / 8.0) == uvs[i][a])
             });
         BakedQuad {
             slow_geom: (!exact_fast).then(|| Box::new((positions, uvs))),
@@ -2463,7 +2462,10 @@ mod tests {
             assert_eq!(q.layer, Layer::Solid);
             assert_eq!(q.tint_index, if d == 1 { 2 } else { -1 });
             for (i, &pick) in FACE_VERTICES[d].iter().enumerate() {
-                assert_eq!(q.positions()[i], pick.map(|max| if max { 1.0 } else { 0.0 }));
+                assert_eq!(
+                    q.positions()[i],
+                    pick.map(|max| if max { 1.0 } else { 0.0 })
+                );
                 assert!(close(sprite_uv(q, i), world_uv(d as u8, q.positions()[i])));
             }
             // Counter-clockwise seen from outside: the normal of the corners is the
@@ -2551,9 +2553,7 @@ mod tests {
                         for i in 0..4 {
                             let p = add(apply(&back, sub(q_pos[i], [0.5; 3])), [0.5; 3]);
                             let j = (0..4)
-                                .find(|j| {
-                                    (0..3).all(|a| (orig_pos[*j][a] - p[a]).abs() < 1e-5)
-                                })
+                                .find(|j| (0..3).all(|a| (orig_pos[*j][a] - p[a]).abs() < 1e-5))
                                 .unwrap_or_else(|| panic!("{rotation:?}: no corner at {p:?}"));
                             assert!(
                                 close(q_uv[i], orig_uv[j]),

@@ -401,7 +401,8 @@ impl Pack {
         asset_index: &Path,
         objects: &Path,
     ) -> Result<Pack, PackError> {
-        let zip = Arc::new(Zip::open_with_prefix(client_jar, "assets/").map_err(io_err(client_jar))?);
+        let zip =
+            Arc::new(Zip::open_with_prefix(client_jar, "assets/").map_err(io_err(client_jar))?);
         let text = std::fs::read_to_string(asset_index).map_err(io_err(asset_index))?;
         let json: Value = serde_json::from_str(&text)
             .map_err(|e| PackError::BadMetadata(asset_index.to_owned(), e.to_string()))?;

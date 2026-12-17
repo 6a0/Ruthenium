@@ -228,8 +228,8 @@ impl Instance {
             };
             eprintln!("[gpu] Vulkan validation layer enabled{sync}");
         }
-        let surface_caps2_fn =
-            surface_caps2.then(|| ash::khr::get_surface_capabilities2::Instance::load(&entry, &raw));
+        let surface_caps2_fn = surface_caps2
+            .then(|| ash::khr::get_surface_capabilities2::Instance::load(&entry, &raw));
         Ok(Instance {
             _entry: entry,
             raw,

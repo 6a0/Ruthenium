@@ -264,7 +264,9 @@ impl TintScratch {
     /// biome grid in L1 (`self.quart`) so per-column lookups avoid `Neighbourhood::biome`
     /// and skip `zoomed_cell` whenever all 8 corners agree.
     fn spread(&mut self, n: &Neighbourhood, radius: i32) -> Spread {
-        if self.spread == Spread::Unknown || (self.spread == Spread::Mixed && self.quart_radius < radius) {
+        if self.spread == Spread::Unknown
+            || (self.spread == Spread::Mixed && self.quart_radius < radius)
+        {
             if self.spread == Spread::Unknown
                 && let Some(b) = n.uniform_biome(radius)
             {
@@ -524,8 +526,7 @@ impl TintScratch {
                     sg += s[1];
                     sb += s[2];
                 }
-                l.colours[bx] =
-                    0xFF00_0000 | (sr / count) << 16 | (sg / count) << 8 | (sb / count);
+                l.colours[bx] = 0xFF00_0000 | (sr / count) << 16 | (sg / count) << 8 | (sb / count);
                 for bz in 1..16 {
                     let add = row_sums[(bz + span - 1) * 16 + bx];
                     let sub = row_sums[(bz - 1) * 16 + bx];

@@ -2069,8 +2069,18 @@ fn flat_layer(
             let fy1 = 16.0 - y0 as f32 * y_scale;
             let (u0, v0) = (x0 as f32 * x_scale, y0 as f32 * y_scale);
             let (u1, v1) = (x1 as f32 * x_scale, y1 as f32 * y_scale);
-            out.push(quad([fx0, fy0, 7.5], [fx1, fy1, 8.5], [u0, v0, u1, v1], SOUTH));
-            out.push(quad([fx0, fy0, 7.5], [fx1, fy1, 8.5], [u1, v0, u0, v1], NORTH));
+            out.push(quad(
+                [fx0, fy0, 7.5],
+                [fx1, fy1, 8.5],
+                [u0, v0, u1, v1],
+                SOUTH,
+            ));
+            out.push(quad(
+                [fx0, fy0, 7.5],
+                [fx1, fy1, 8.5],
+                [u1, v0, u0, v1],
+                NORTH,
+            ));
         }
         (out, true)
     } else {
@@ -2255,9 +2265,7 @@ impl ItemModels {
 
     /// Whether the item definition `id` depends on wall-clock `local_time`.
     pub fn uses_local_time(&self, id: &str) -> bool {
-        self.definitions
-            .get(id)
-            .is_some_and(Node::uses_local_time)
+        self.definitions.get(id).is_some_and(Node::uses_local_time)
     }
 
     pub fn mesh(&self, index: u32) -> Option<&ItemMesh> {

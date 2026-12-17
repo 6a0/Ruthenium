@@ -250,8 +250,7 @@ pub struct SlowFrame {
 
 impl SlowFrame {
     pub fn from_sample(s: &FrameSample, e: FrameEvents) -> SlowFrame {
-        let cpu_prep_ns =
-            s.phases[EVENTS] + s.phases[GAME] + s.phases[GUI] + s.phases[WORLD_STAGE];
+        let cpu_prep_ns = s.phases[EVENTS] + s.phases[GAME] + s.phases[GUI] + s.phases[WORLD_STAGE];
         let cpu_record_ns = s.phases[RECORD].saturating_sub(s.phases[WORLD_STAGE]);
         SlowFrame {
             frame: s.frame,
@@ -412,9 +411,7 @@ impl SlowFrameCapture {
                 self.recompute_min();
             }
         }
-        if !patched_in_entries
-            && let Some(sf) = recent_hit
-        {
+        if !patched_in_entries && let Some(sf) = recent_hit {
             let rank = sf.rank_ns();
             if rank == 0 {
                 return;
@@ -642,8 +639,8 @@ impl Telemetry {
 
     /// Writes the captured slow frames as pretty JSON to `path`.
     pub fn write_slow_frames(&self, path: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(&self.slow.to_json())
-            .expect("a JSON value serialises");
+        let text =
+            serde_json::to_string_pretty(&self.slow.to_json()).expect("a JSON value serialises");
         std::fs::write(path, format!("{text}\n"))
     }
 
@@ -1428,7 +1425,13 @@ mod tests {
         // Warm-up frame should not be captured.
         let mut warm_t = timings();
         warm_t.frame = 1;
-        let warm = FrameSample::new(&marks(started), &warm_t, WorldTimes::default(), true, 99_000_000);
+        let warm = FrameSample::new(
+            &marks(started),
+            &warm_t,
+            WorldTimes::default(),
+            true,
+            99_000_000,
+        );
         t.frame_with_events(&warm, FrameEvents::default(), false);
         assert!(t.slow_frames().is_empty());
 

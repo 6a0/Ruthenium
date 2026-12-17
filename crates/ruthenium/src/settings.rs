@@ -4661,8 +4661,8 @@ vsync = true
 
     #[test]
     fn quality_tier_detects_gpu_classes() {
-        use ruthenium_gpu::vk::PhysicalDeviceType;
         use ruthenium_gpu::DeviceCaps;
+        use ruthenium_gpu::vk::PhysicalDeviceType;
         const GIB: u64 = 1 << 30;
 
         let rtx = DeviceCaps {
@@ -4754,13 +4754,19 @@ vsync = true
                 .find(|r| r.label == label)
                 .and_then(|r| r.tooltip.as_ref())
         };
-        assert_eq!(find("Render Distance").map(|t| t.impact), Some(Impact::High));
+        assert_eq!(
+            find("Render Distance").map(|t| t.impact),
+            Some(Impact::High)
+        );
         assert_eq!(find("Quality Preset").map(|t| t.impact), Some(Impact::High));
         assert_eq!(
             find("Show Vignette").map(|t| t.impact),
             Some(Impact::Moderate)
         );
-        assert_eq!(find("Biome Blend").map(|t| t.impact), Some(Impact::Moderate));
+        assert_eq!(
+            find("Biome Blend").map(|t| t.impact),
+            Some(Impact::Moderate)
+        );
         assert_eq!(find("Clouds").map(|t| t.impact), Some(Impact::Low));
         assert_eq!(find("Smooth Lighting").map(|t| t.impact), Some(Impact::Low));
     }

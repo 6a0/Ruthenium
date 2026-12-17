@@ -1489,9 +1489,7 @@ mod tests {
             };
             let v = vertices(&bytes, piece);
             let rim_pos = v[1].0;
-            let rim_len = rim_pos[0]
-                .hypot(rim_pos[2])
-                .hypot(rim_pos[1]);
+            let rim_len = rim_pos[0].hypot(rim_pos[2]).hypot(rim_pos[1]);
             assert!(rim_len / fog_end >= 1.0, "rim must saturate fog");
             let screen_rim = apply(&model, rim_pos);
             let r_screen = screen_rim[0].hypot(screen_rim[2]);
@@ -1499,8 +1497,7 @@ mod tests {
             for frac in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
                 let r = r_screen * frac;
                 let t_clamped = (DOME_HEIGHT + frac * (rim_len - DOME_HEIGHT)) / fog_end;
-                let t_full =
-                    (DOME_HEIGHT + (r / DOME_RADIUS) * (l_full - DOME_HEIGHT)) / fog_end;
+                let t_full = (DOME_HEIGHT + (r / DOME_RADIUS) * (l_full - DOME_HEIGHT)) / fog_end;
                 assert!(
                     (t_clamped - t_full).abs() < 1e-6,
                     "fog_end={fog_end} r={r}: clamped={t_clamped} vs full={t_full}"

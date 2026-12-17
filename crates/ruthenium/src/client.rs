@@ -1664,10 +1664,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     );
     renderer.frames_mut().set_vrr_cap_active(vrr_capped);
     if vrr_capped && let Some(p) = period {
-        eprintln!(
-            "[ruthenium] VRR auto-cap: {:.1} fps",
-            1.0 / p.as_secs_f64()
-        );
+        eprintln!("[ruthenium] VRR auto-cap: {:.1} fps", 1.0 / p.as_secs_f64());
     }
     if opts.frames_ahead.is_none() {
         let p = renderer.frames().policy();
@@ -1773,11 +1770,11 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 refresh_hz,
             );
             if new_vrr != vrr_capped || new_period != period {
-                if new_vrr && !vrr_capped && let Some(p) = new_period {
-                    eprintln!(
-                        "[ruthenium] VRR auto-cap: {:.1} fps",
-                        1.0 / p.as_secs_f64()
-                    );
+                if new_vrr
+                    && !vrr_capped
+                    && let Some(p) = new_period
+                {
+                    eprintln!("[ruthenium] VRR auto-cap: {:.1} fps", 1.0 / p.as_secs_f64());
                 }
                 period = new_period;
                 vrr_capped = new_vrr;

@@ -207,7 +207,12 @@ pub(crate) struct ImageSlabPool {
 }
 
 impl ImageSlabPool {
-    fn try_alloc(&mut self, type_bits: u32, size: u64, align: u64) -> Option<(u32, vk::DeviceMemory, u64)> {
+    fn try_alloc(
+        &mut self,
+        type_bits: u32,
+        size: u64,
+        align: u64,
+    ) -> Option<(u32, vk::DeviceMemory, u64)> {
         for (i, slot) in self.slabs.iter_mut().enumerate() {
             let Some(slab) = slot.as_mut() else {
                 continue;
@@ -533,7 +538,9 @@ impl Gpu {
                 .image_slabs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((slab_id, memory, offset)) = pool.try_alloc(req.memory_type_bits, req.size, align) {
+            if let Some((slab_id, memory, offset)) =
+                pool.try_alloc(req.memory_type_bits, req.size, align)
+            {
                 return Ok(Allocation {
                     memory,
                     offset,
@@ -550,8 +557,11 @@ impl Gpu {
             self.allocations.fetch_sub(1, Ordering::Relaxed);
             return self.allocate(req, MemoryUse::GpuOnly, Dedicated::Image(image));
         }
-        let (types, n) =
-            ranked_types(&self.memory_properties, req.memory_type_bits, MemoryUse::GpuOnly);
+        let (types, n) = ranked_types(
+            &self.memory_properties,
+            req.memory_type_bits,
+            MemoryUse::GpuOnly,
+        );
         let mut created = None;
         for &type_index in &types[..n] {
             let info = vk::MemoryAllocateInfo::default()
@@ -563,7 +573,9 @@ impl Gpu {
                     created = Some((memory, type_index));
                     break;
                 }
-                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY) => {
+                Err(
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                ) => {
                     continue;
                 }
                 Err(e) => {

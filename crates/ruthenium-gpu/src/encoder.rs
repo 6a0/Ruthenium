@@ -70,11 +70,7 @@ impl<'f> Encoder<'f> {
         frame_data: &FrameData,
         occlusion: &Occlusion,
     ) -> Encoder<'f> {
-        let sets = [
-            textures.set(ctx.slot()),
-            frame_data.set(),
-            occlusion.set(),
-        ];
+        let sets = [textures.set(ctx.slot()), frame_data.set(), occlusion.set()];
         let offsets = [frame_data.dynamic_offset()];
         // SAFETY: ctx is a frame being recorded (only FrameLoop::begin makes one, and
         // submitting consumes it); sets 0, 1 and 2 match the shared pipeline layout.
@@ -646,7 +642,9 @@ impl Pass<'_> {
         // SAFETY: inside the pass this value began; dynamic viewport state is enabled on
         // every pipeline and `min_depth`/`max_depth` lie in `[0.0, 1.0]`.
         unsafe {
-            self.gpu.device.cmd_set_viewport(self.ctx.cmd, 0, &[viewport]);
+            self.gpu
+                .device
+                .cmd_set_viewport(self.ctx.cmd, 0, &[viewport]);
         }
     }
 
@@ -765,9 +763,7 @@ impl Pass<'_> {
                 height: 1,
             },
         };
-        let cull_rendering = vk::RenderingInfo::default()
-            .render_area(one)
-            .layer_count(1);
+        let cull_rendering = vk::RenderingInfo::default().render_area(one).layer_count(1);
         type S = vk::PipelineStageFlags2;
         type A = vk::AccessFlags2;
         // 1. Box fragments' SSBO writes -> CullWrite vertex shader SSBO reads.
@@ -950,11 +946,9 @@ impl Pass<'_> {
         // SAFETY: inside an active dynamic rendering pass with colour attachment 0 and
         // `clear_rect` clamped inside `self.extent`.
         unsafe {
-            self.gpu.device.cmd_clear_attachments(
-                self.ctx.cmd,
-                &[attachment],
-                &[clear_rect],
-            );
+            self.gpu
+                .device
+                .cmd_clear_attachments(self.ctx.cmd, &[attachment], &[clear_rect]);
         }
     }
 

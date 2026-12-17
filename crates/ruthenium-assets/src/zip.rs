@@ -106,7 +106,11 @@ const DEFLATE_RATIO: u64 = 1032;
 impl Zip {
     /// Maps `path` and reads its central directory.
     pub fn open(path: &Path) -> io::Result<Zip> {
-        Zip::parse(Bytes::Mapped(crate::map::MappedFile::open(path)?), None, None)
+        Zip::parse(
+            Bytes::Mapped(crate::map::MappedFile::open(path)?),
+            None,
+            None,
+        )
     }
 
     /// Maps `path` and indexes only entries whose name starts with `prefix` (e.g.
@@ -246,12 +250,11 @@ impl Zip {
         type ParsedEntry = ((usize, usize), Entry, Option<(u64, u64)>);
         // Temporary index into `b` (name slice range in the central directory) so zero
         // per-entry heap strings are allocated during parsing!
-        let mut list: Vec<ParsedEntry> =
-            Vec::with_capacity(if prefix.is_some() {
-                (room as usize) / 3
-            } else {
-                room as usize
-            });
+        let mut list: Vec<ParsedEntry> = Vec::with_capacity(if prefix.is_some() {
+            (room as usize) / 3
+        } else {
+            room as usize
+        });
         let mut seen = 0usize;
         let mut at = start;
         while at < end {

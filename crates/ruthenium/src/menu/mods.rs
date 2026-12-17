@@ -2467,9 +2467,7 @@ impl Menu {
                     crystal_colour: h.crystal_colour,
                     item_colour: h.item_colour,
                 })
-                .or_else(|| {
-                    super::debug_keys::debug_hitboxes(debug_hitboxes, reduced_debug_info)
-                });
+                .or_else(|| super::debug_keys::debug_hitboxes(debug_hitboxes, reduced_debug_info));
             renderer.set_hitbox_style(hitbox_style);
             renderer.view_set_fluid_fov_share(
                 view_mods::fov_change(profile, &world_gate).map_or(1.0, |c| c.shares.fluid),
@@ -2555,10 +2553,9 @@ impl Menu {
         // `PlaytimeBook` map lookups (ticking periodic playtime saves at 1 Hz instead).
         if !view.editing && !self.mods.sync_cache.any_custom_hud {
             if !self.leaving
-                && self
-                    .mods
-                    .playtime_poll_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(1))
+                && self.mods.playtime_poll_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= std::time::Duration::from_secs(1)
+                })
             {
                 self.mods.playtime_poll_at = Some(now);
                 let number = self.packs.session_number;
@@ -2573,12 +2570,8 @@ impl Menu {
                     reduced_debug_info,
                     server: &self.mods.server,
                 };
-                let parts = ruthenium_mods::interface_parts(
-                    &self.mods.profile,
-                    &gate,
-                    view.px,
-                    utc_offset,
-                );
+                let parts =
+                    ruthenium_mods::interface_parts(&self.mods.profile, &gate, view.px, utc_offset);
                 self.mods.sync_cache.interface_parts = parts;
                 self.mods.sync_cache.parts_key = Some(parts_key);
             }
@@ -2689,17 +2682,16 @@ impl Menu {
                 second: t.second,
             });
         // The client's memory, now and then while the Memory module is on.
-        let memory = self.mods.readouts.memory(
-            now,
-            self.mods.sync_cache.want_memory,
-            |gpu| {
+        let memory = self
+            .mods
+            .readouts
+            .memory(now, self.mods.sync_cache.want_memory, |gpu| {
                 Some(ruthenium_mods::MemoryUse {
                     resident: ruthenium_platform::resident_bytes()?,
                     system: ruthenium_platform::system_ram_bytes(),
                     gpu: gpu.then(|| renderer.gpu().memory_report().allocated()),
                 })
-            },
-        );
+            });
         // The server list's entry, as the player typed its address.
         let joined = (!self.leaving).then_some(JoinedServer {
             name: &self.server_name,

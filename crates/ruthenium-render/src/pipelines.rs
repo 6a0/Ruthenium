@@ -724,36 +724,39 @@ impl PipelineId {
             };
             return terrain(name, vertex, fragment, blend);
         }
-        let model_with = |name,
-                          vertex: &shaders::Spirv,
-                          fragment: &shaders::Spirv,
-                          blend,
-                          depth,
-                          cull_back| GraphicsDesc {
-            name,
-            vertex: vertex.words(),
-            fragment: fragment.words(),
-            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-            blend,
-            vertex_input: Some(crate::block_entity::renderer::MODEL_INSTANCED_VERTEX),
-            depth,
-            cull_back,
-            cull_front: false,
-            vertex_spec0: None,
-        };
+        let model_with =
+            |name, vertex: &shaders::Spirv, fragment: &shaders::Spirv, blend, depth, cull_back| {
+                GraphicsDesc {
+                    name,
+                    vertex: vertex.words(),
+                    fragment: fragment.words(),
+                    topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                    blend,
+                    vertex_input: Some(crate::block_entity::renderer::MODEL_INSTANCED_VERTEX),
+                    depth,
+                    cull_back,
+                    cull_front: false,
+                    vertex_spec0: None,
+                }
+            };
         let model = |name, fragment: &shaders::Spirv, blend, depth, cull_back| GraphicsDesc {
             vertex_input: Some(crate::block_entity::renderer::MODEL_VERTEX),
-            ..model_with(name, &shaders::MODEL_VERT, fragment, blend, depth, cull_back)
+            ..model_with(
+                name,
+                &shaders::MODEL_VERT,
+                fragment,
+                blend,
+                depth,
+                cull_back,
+            )
         };
-        let model_plan = |name,
-                          vertex: &shaders::Spirv,
-                          fragment: &shaders::Spirv,
-                          blend,
-                          depth,
-                          cull_back| GraphicsDesc {
-            vertex_input: Some(MODEL_PLAN_VERTEX),
-            ..model_with(name, vertex, fragment, blend, depth, cull_back)
-        };
+        let model_plan =
+            |name, vertex: &shaders::Spirv, fragment: &shaders::Spirv, blend, depth, cull_back| {
+                GraphicsDesc {
+                    vertex_input: Some(MODEL_PLAN_VERTEX),
+                    ..model_with(name, vertex, fragment, blend, depth, cull_back)
+                }
+            };
         let sign = |name, vertex: &shaders::Spirv, depth| GraphicsDesc {
             name,
             vertex: vertex.words(),

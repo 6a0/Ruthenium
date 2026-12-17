@@ -95,8 +95,7 @@ fn build_shaped(
         .map(|l| l.width)
         .fold(0.0, f32::max)
         / gui;
-    let height =
-        20.0 + (title.len().max(1) - 1) as f32 * LINE + message.len().max(1) as f32 * LINE;
+    let height = 20.0 + (title.len().max(1) - 1) as f32 * LINE + message.len().max(1) as f32 * LINE;
     let layout = SystemToastLayout {
         title,
         message,

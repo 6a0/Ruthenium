@@ -35,6 +35,7 @@ use ruthenium_ui::NO_TEXTURE;
 use ruthenium_ui::Quad;
 use ruthenium_ui::hud::{ExtraItem, HudFace, HudItem, HudLayout, HudText};
 
+use super::FastMap;
 use super::affine::Affine;
 use super::avatar::{self, Figure, InventoryPreview, Moment};
 use super::book::{self, BookState};
@@ -46,7 +47,6 @@ use super::place::{self, Chest, DYES, Kind};
 use super::shadow::{self, Ground, Piece};
 use super::sign::{self, GLYPH_WORDS, GlyphPages, SignText};
 use super::skins::{LoadedSkin, Look, SkinAlpha, Skins, default_path};
-use super::FastMap;
 use super::trims::{Colouring, TRIM_TEXELS_PER_FRAME, TrimCache, trim_allowed};
 use super::tumble;
 use crate::Made;
@@ -1220,9 +1220,7 @@ fn coalesce_batch_runs(runs: &mut [BatchRun], split_textures: bool) {
             let slice = &mut runs[start..end];
             if !split_textures {
                 let first_tex = slice[0].first_tex;
-                let all_same = slice
-                    .iter()
-                    .all(|r| r.same_tex && r.first_tex == first_tex);
+                let all_same = slice.iter().all(|r| r.same_tex && r.first_tex == first_tex);
                 if !all_same {
                     for r in slice {
                         r.same_tex = false;
@@ -1489,9 +1487,8 @@ fn draw_order(instances: &[Instance], work: &mut DrawOrder, split_textures: bool
         work.next[n_idx] += 1;
         let m = &mut work.meta[n_idx];
         m.tex_diff |= tex ^ m.first_tex;
-        m.special_bits |= u32::from(i.hurt)
-            | (i.light & LIGHT_FLASH)
-            | (i.glint.0 & Glint::SCROLL_TAG);
+        m.special_bits |=
+            u32::from(i.hurt) | (i.light & LIGHT_FLASH) | (i.glint.0 & Glint::SCROLL_TAG);
         m.glint_mask |= glint_bit;
         work.of.push(number);
     }
@@ -2552,12 +2549,8 @@ impl CachedGlyphBuf {
         let needs_alloc = shrink || slot.as_ref().is_none_or(|s| s.buf.capacity() < needed);
         if needs_alloc {
             let cap = needed.next_power_of_two().max(16 << 10);
-            let buf = DynamicBuffer::new(
-                Arc::clone(gpu),
-                cap,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            )
-            .ok()?;
+            let buf = DynamicBuffer::new(Arc::clone(gpu), cap, vk::BufferUsageFlags::VERTEX_BUFFER)
+                .ok()?;
             *slot = Some(GlyphBufSlot {
                 buf,
                 key: (0, 0, 0),
@@ -2624,12 +2617,8 @@ impl CachedPlanBuf {
         let needs_alloc = shrink || slot.as_ref().is_none_or(|s| s.buf.capacity() < needed);
         if needs_alloc {
             let cap = needed.next_power_of_two().max(16 << 10);
-            let buf = DynamicBuffer::new(
-                Arc::clone(gpu),
-                cap,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            )
-            .ok()?;
+            let buf = DynamicBuffer::new(Arc::clone(gpu), cap, vk::BufferUsageFlags::VERTEX_BUFFER)
+                .ok()?;
             *slot = Some(PlanBufSlot {
                 buf,
                 key: (0, 0),
@@ -2858,10 +2847,7 @@ impl ArmourTextureAlpha {
     };
 
     fn analyze(models: &ModelSet, width: u32, height: u32, rgba: &[u8]) -> Self {
-        if width == 0
-            || height == 0
-            || rgba.len() != (width as usize) * (height as usize) * 4
-        {
+        if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
             return Self::CONSERVATIVE;
         }
         let w = width as i32;
@@ -2985,13 +2971,8 @@ impl ArmourTextureAlpha {
                 piece_opaque[slot] = face_opaque;
 
                 if part.cached_limb == 2 && piece == 1 {
-                    let top_ok = rect_alpha(
-                        bounds[0].0,
-                        bounds[0].1,
-                        bounds[0].2,
-                        bounds[0].3,
-                    )
-                    .0 == 255;
+                    let top_ok =
+                        rect_alpha(bounds[0].0, bounds[0].1, bounds[0].2, bounds[0].3).0 == 255;
                     if top_ok {
                         let mut rows = 12u8;
                         for &(x0, x1, y0, y1, upright_v) in &bounds[1..5] {
@@ -3013,13 +2994,8 @@ impl ArmourTextureAlpha {
                         body_top_rows = rows;
                     }
                 } else if part.cached_limb == 2 && piece == 2 {
-                    let bot_ok = rect_alpha(
-                        bounds[5].0,
-                        bounds[5].1,
-                        bounds[5].2,
-                        bounds[5].3,
-                    )
-                    .0 == 255;
+                    let bot_ok =
+                        rect_alpha(bounds[5].0, bounds[5].1, bounds[5].2, bounds[5].3).0 == 255;
                     if bot_ok {
                         let mut start = 0u8;
                         for &(x0, x1, y0, y1, upright_v) in &bounds[1..5] {
@@ -3046,13 +3022,8 @@ impl ArmourTextureAlpha {
                 if (part.cached_limb == 5 || part.cached_limb == 6) && (piece == 2 || piece == 3) {
                     if piece == 2 {
                         leg_top_seen |= 1u8 << part.cached_limb;
-                        let top_ok = rect_alpha(
-                            bounds[0].0,
-                            bounds[0].1,
-                            bounds[0].2,
-                            bounds[0].3,
-                        )
-                        .0 == 255;
+                        let top_ok =
+                            rect_alpha(bounds[0].0, bounds[0].1, bounds[0].2, bounds[0].3).0 == 255;
                         if !top_ok {
                             leg_top_min = 0;
                         } else {
@@ -3076,13 +3047,8 @@ impl ArmourTextureAlpha {
                         }
                     } else {
                         leg_bot_seen |= 1u8 << part.cached_limb;
-                        let bot_ok = rect_alpha(
-                            bounds[5].0,
-                            bounds[5].1,
-                            bounds[5].2,
-                            bounds[5].3,
-                        )
-                        .0 == 255;
+                        let bot_ok =
+                            rect_alpha(bounds[5].0, bounds[5].1, bounds[5].2, bounds[5].3).0 == 255;
                         if !bot_ok {
                             leg_bot_max = 12;
                         } else {
@@ -3255,12 +3221,7 @@ fn affine_bits_eq(a: &Affine, b: &Affine) -> bool {
 }
 
 #[inline]
-fn held_arm_world(
-    world_stand: Affine,
-    arm: Affine,
-    slim: bool,
-    left: bool,
-) -> Affine {
+fn held_arm_world(world_stand: Affine, arm: Affine, slim: bool, left: bool) -> Affine {
     let mut world_arm = arm;
     if slim {
         let dx = if left { -0.5 / 16.0 } else { 0.5 / 16.0 };
@@ -3801,7 +3762,11 @@ fn compute_player_arms(
             r_turn[2] += bob_z;
         }
         let r_moved = Moved {
-            position: [arm_rest[0][0], arm_rest[0][1] + pose.arm_add_y, arm_rest[0][2]],
+            position: [
+                arm_rest[0][0],
+                arm_rest[0][1] + pose.arm_add_y,
+                arm_rest[0][2],
+            ],
             rotation: r_turn,
             scale: [1.0; 3],
             skip_draw: false,
@@ -3839,7 +3804,11 @@ fn compute_player_arms(
             l_turn[2] -= bob_z;
         }
         let l_moved = Moved {
-            position: [arm_rest[1][0], arm_rest[1][1] + pose.arm_add_y, arm_rest[1][2]],
+            position: [
+                arm_rest[1][0],
+                arm_rest[1][1] + pose.arm_add_y,
+                arm_rest[1][2],
+            ],
             rotation: l_turn,
             scale: [1.0; 3],
             skip_draw: false,
@@ -4280,9 +4249,9 @@ pub(crate) fn make_pictures(
                 let name = place::chest_texture(chest, christmas);
                 let key = format!("chest/{name}{half}");
                 if let Some(&id) = ids.get(&key) {
-                    let opaque = images_by_path
-                        .get(key.as_str())
-                        .is_some_and(|img| model_texture_opaque(&assets.models, CHEST_MODELS[i], img));
+                    let opaque = images_by_path.get(key.as_str()).is_some_and(|img| {
+                        model_texture_opaque(&assets.models, CHEST_MODELS[i], img)
+                    });
                     chests[chest_index(chest)][usize::from(christmas)][i] = Some((id, opaque));
                 }
             }
@@ -4964,14 +4933,17 @@ impl BlockEntityRenderer {
             ) {
                 Ok(id) => {
                     if path == "banner/base" {
-                        self.banner_base_opaque =
-                            model_texture_alpha_at_least(&self.models, Model::StandingFlag, &i, 255)
-                                && model_texture_alpha_at_least(
-                                    &self.models,
-                                    Model::WallFlag,
-                                    &i,
-                                    255,
-                                );
+                        self.banner_base_opaque = model_texture_alpha_at_least(
+                            &self.models,
+                            Model::StandingFlag,
+                            &i,
+                            255,
+                        ) && model_texture_alpha_at_least(
+                            &self.models,
+                            Model::WallFlag,
+                            &i,
+                            255,
+                        );
                     } else if path.contains("equipment/humanoid") {
                         self.armour_alphas.insert(
                             id,
@@ -5353,7 +5325,10 @@ impl BlockEntityRenderer {
             let bx = (pos[0] - view.block[0]) as f32;
             let by = (pos[1] - view.block[1]) as f32;
             let bz = (pos[2] - view.block[2]) as f32;
-            if !view.sees([bx - 1.0, by - 1.0, bz - 1.0], [bx + 3.0, by + 3.0, bz + 3.0]) {
+            if !view.sees(
+                [bx - 1.0, by - 1.0, bz - 1.0],
+                [bx + 3.0, by + 3.0, bz + 3.0],
+            ) {
                 continue;
             }
             let state = u32::from(state);
@@ -5407,7 +5382,11 @@ impl BlockEntityRenderer {
                     open = open.max(lid(other));
                 }
             }
-            let origin = [bx + view.offset[0], by + view.offset[1], bz + view.offset[2]];
+            let origin = [
+                bx + view.offset[0],
+                by + view.offset[1],
+                bz + view.offset[2],
+            ];
             let place = Placed {
                 origin,
                 light: record_light(block, sky),
@@ -5424,8 +5403,7 @@ impl BlockEntityRenderer {
                     let (model, half) = place::chest_half(state);
                     let Some((texture, opaque)) = self.chests[chest_index(chest)][chest_row]
                         [half_index(half)]
-                        .filter(|(t, _)| textures.is_ready(*t))
-                    else {
+                    .filter(|(t, _)| textures.is_ready(*t)) else {
                         continue;
                     };
                     let pose = if open > 0.0 {
@@ -5666,8 +5644,7 @@ impl BlockEntityRenderer {
                     let (model, half) = place::chest_half(state);
                     let Some((texture, opaque)) = self.chests[chest_index(chest)][chest_row]
                         [half_index(half)]
-                        .filter(|(t, _)| textures.is_ready(*t))
-                    else {
+                    .filter(|(t, _)| textures.is_ready(*t)) else {
                         incomplete = true;
                         continue;
                     };
@@ -5974,9 +5951,7 @@ impl BlockEntityRenderer {
             self.block_plan.frame_camera = camera;
             self.block_plan.frame_view = Some(*view);
         }
-        if cached.signs.is_empty()
-            && cached.enchants.is_empty()
-            && cached.player_skulls.is_empty()
+        if cached.signs.is_empty() && cached.enchants.is_empty() && cached.player_skulls.is_empty()
         {
             return;
         }
@@ -6004,7 +5979,10 @@ impl BlockEntityRenderer {
                 let bx = (pos[0] - view.block[0]) as f32;
                 let by = (pos[1] - view.block[1]) as f32;
                 let bz = (pos[2] - view.block[2]) as f32;
-                if !view.sees([bx - 1.0, by - 1.0, bz - 1.0], [bx + 3.0, by + 3.0, bz + 3.0]) {
+                if !view.sees(
+                    [bx - 1.0, by - 1.0, bz - 1.0],
+                    [bx + 3.0, by + 3.0, bz + 3.0],
+                ) {
                     return None;
                 }
             }
@@ -6177,9 +6155,12 @@ impl BlockEntityRenderer {
             // `cache_idx` in O(1) without 400 `FastMap` hash probes when entity order holds.
             player_tick.prev_cull.clear();
             if player_tick.player_cache_rev == self.player_cache_rev {
-                player_tick
-                    .prev_cull
-                    .extend(player_tick.avatars.iter().map(|a| (a.entity_id, a.cache_idx)));
+                player_tick.prev_cull.extend(
+                    player_tick
+                        .avatars
+                        .iter()
+                        .map(|a| (a.entity_id, a.cache_idx)),
+                );
             }
             player_tick.cull.clear();
             player_tick.avatars.clear();
@@ -6195,22 +6176,21 @@ impl BlockEntityRenderer {
                     }
                     continue;
                 };
-                let cache_idx = if prev_cursor < prev_len
-                    && player_tick.prev_cull[prev_cursor].0 == e.id
-                {
-                    let ci = player_tick.prev_cull[prev_cursor].1;
-                    prev_cursor += 1;
-                    ci
-                } else {
-                    if prev_cursor < prev_len {
+                let cache_idx =
+                    if prev_cursor < prev_len && player_tick.prev_cull[prev_cursor].0 == e.id {
+                        let ci = player_tick.prev_cull[prev_cursor].1;
                         prev_cursor += 1;
-                    }
-                    *player_cache_by_id.entry(e.id).or_insert_with(|| {
-                        let slot = player_cache_arena.len() as u32;
-                        player_cache_arena.push(PlayerCacheEntry::default());
-                        slot
-                    })
-                };
+                        ci
+                    } else {
+                        if prev_cursor < prev_len {
+                            prev_cursor += 1;
+                        }
+                        *player_cache_by_id.entry(e.id).or_insert_with(|| {
+                            let slot = player_cache_arena.len() as u32;
+                            player_cache_arena.push(PlayerCacheEntry::default());
+                            slot
+                        })
+                    };
                 let [width, height] = r.size;
                 let reach_base = (width + height + width) / 3.0 * 640.0;
                 let pos_stationary = e.position == e.old_position;
@@ -6269,9 +6249,7 @@ impl BlockEntityRenderer {
                 {
                     ta_flags |= TA_ARM_DEFAULT;
                 }
-                if e.name.is_some()
-                    && (e.id != frame.player.entity_id || self.nametag_style.own)
-                {
+                if e.name.is_some() && (e.id != frame.player.entity_id || self.nametag_style.own) {
                     ta_flags |= TA_HAS_NAME;
                 }
                 let avatar_slot = player_tick.avatars.len() as u32;
@@ -6433,34 +6411,33 @@ impl BlockEntityRenderer {
                             && look.cape.is_none()
                             && entry.appearance_key == Some(app_key);
                         if no_extra {
-                            let pose_ok = if angles_stationary
-                                && let Some(pose) = entry.pose.as_ref()
-                            {
-                                let (body, y_rot, x_rot, walk_pos, walk_speed) =
-                                    Figure::standing_angles(e, r, 0.0);
-                                let pk = PlayerPoseKey {
-                                    slim: look.slim,
-                                    crouching: e.pose == ruthenium_sim::entity::pose::CROUCHING,
-                                    passenger: false,
-                                    spectator: false,
-                                    left_handed: r.left_handed,
-                                    left_arm: r.left_arm as u8,
-                                    right_arm: r.right_arm as u8,
-                                    scale: r.scale.to_bits(),
-                                    body: body.to_bits(),
-                                    x_rot: x_rot.to_bits(),
-                                    y_rot: y_rot.to_bits(),
-                                    walk_pos: walk_pos.to_bits(),
-                                    walk_speed: walk_speed.to_bits(),
+                            let pose_ok =
+                                if angles_stationary && let Some(pose) = entry.pose.as_ref() {
+                                    let (body, y_rot, x_rot, walk_pos, walk_speed) =
+                                        Figure::standing_angles(e, r, 0.0);
+                                    let pk = PlayerPoseKey {
+                                        slim: look.slim,
+                                        crouching: e.pose == ruthenium_sim::entity::pose::CROUCHING,
+                                        passenger: false,
+                                        spectator: false,
+                                        left_handed: r.left_handed,
+                                        left_arm: r.left_arm as u8,
+                                        right_arm: r.right_arm as u8,
+                                        scale: r.scale.to_bits(),
+                                        body: body.to_bits(),
+                                        x_rot: x_rot.to_bits(),
+                                        y_rot: y_rot.to_bits(),
+                                        walk_pos: walk_pos.to_bits(),
+                                        walk_speed: walk_speed.to_bits(),
+                                    };
+                                    pose.key == pk
+                                        && pose.arm_base_turn[0][1] == 0.0
+                                        && pose.arm_base_turn[0][2] == 0.0
+                                        && pose.arm_base_turn[1][1] == 0.0
+                                        && pose.arm_base_turn[1][2] == 0.0
+                                } else {
+                                    false
                                 };
-                                pose.key == pk
-                                    && pose.arm_base_turn[0][1] == 0.0
-                                    && pose.arm_base_turn[0][2] == 0.0
-                                    && pose.arm_base_turn[1][1] == 0.0
-                                    && pose.arm_base_turn[1][2] == 0.0
-                            } else {
-                                false
-                            };
                             let arm_no_yz = pose_ok || can_direct_stand;
                             if arm_no_yz {
                                 ta_flags |= TA_NO_EXTRA;
@@ -6708,7 +6685,8 @@ impl BlockEntityRenderer {
                 non_arm_limbs: [Affine::IDENTITY; 4],
                 arm_x: [0.0; 2],
             },
-        ); 8];
+        );
+            8];
         let mut standing_pose_cursor = 0usize;
         #[derive(Clone, Copy, PartialEq, Eq)]
         struct PosedArmCacheKey {
@@ -6884,8 +6862,12 @@ impl BlockEntityRenderer {
                         None
                     };
                     if let Some(slot_u32) = matched_slot
-                        && let Some((local_stand, non_arm_limbs, [r_arm_x, l_arm_x], is_static_pose)) =
-                            direct_pose
+                        && let Some((
+                            local_stand,
+                            non_arm_limbs,
+                            [r_arm_x, l_arm_x],
+                            is_static_pose,
+                        )) = direct_pose
                     {
                         let slot = slot_u32 as usize;
                         self.outline_from(None);
@@ -6910,12 +6892,8 @@ impl BlockEntityRenderer {
                                 let lv = probes
                                     .probe(eye_block)
                                     .map_or((0, 15), |p| (p.block_light, p.sky_light));
-                                entry.light_cache = Some((
-                                    terrain_epoch,
-                                    terrain_stamp,
-                                    eye_block,
-                                    lv,
-                                ));
+                                entry.light_cache =
+                                    Some((terrain_epoch, terrain_stamp, eye_block, lv));
                                 lv
                             }
                         };
@@ -7046,8 +7024,7 @@ impl BlockEntityRenderer {
                                 };
                                 let held_r =
                                     held_arm_world(local_stand, lr_world, look.slim, false);
-                                let held_l =
-                                    held_arm_world(local_stand, ll_world, look.slim, true);
+                                let held_l = held_arm_world(local_stand, ll_world, look.slim, true);
                                 let v = PosedArmCacheVal {
                                     r_arm: lr_world,
                                     l_arm: ll_world,
@@ -7136,19 +7113,17 @@ impl BlockEntityRenderer {
                             let room = MAX_SHADOW_PIECES.saturating_sub(self.shadows.len());
                             self.stats.overflowed += pieces.len().saturating_sub(room) as u64;
                             let clamped_radius = radius.min(32.0);
-                            self.shadows.extend(pieces.iter().take(room).map(|&piece| {
-                                ShadowRun {
+                            self.shadows
+                                .extend(pieces.iter().take(room).map(|&piece| ShadowRun {
                                     origin: from,
                                     radius: clamped_radius,
                                     piece,
-                                }
-                            }));
+                                }));
                         }
                         if has_name
                             && away < ta.name_distance_sq
                             && (!ta.name_discrete
-                                || away
-                                    < nametag::DISCRETE_DISTANCE * nametag::DISCRETE_DISTANCE)
+                                || away < nametag::DISCRETE_DISTANCE * nametag::DISCRETE_DISTANCE)
                         {
                             let mut top = from;
                             top[1] += ta.height;
@@ -7165,11 +7140,7 @@ impl BlockEntityRenderer {
                             self.name_runs.push(NameRun {
                                 id: ta.entity_id,
                                 slot: ta.name_slot,
-                                origin: [
-                                    top[0],
-                                    top[1] + name_base_y + lift0 * name_scale,
-                                    top[2],
-                                ],
+                                origin: [top[0], top[1] + name_base_y + lift0 * name_scale, top[2]],
                                 away: away as f32,
                                 solid_len: ta.name_solid_len[0],
                                 sheer_len: ta.name_sheer_len[0],
@@ -7423,9 +7394,7 @@ impl BlockEntityRenderer {
                 let age = r.age as f32 + partial;
                 let age_bits = age.to_bits();
                 let bob = match last_bob {
-                    Some((b, bx, bz, sx, cx, sz, cz)) if b == age_bits => {
-                        (bx, bz, sx, cx, sz, cz)
-                    }
+                    Some((b, bx, bz, sx, cx, sz, cz)) if b == age_bits => (bx, bz, sx, cx, sz, cz),
                     _ => {
                         let (bx, bz) = avatar::Limbs::arm_bob(age);
                         let (sx, cx) = bx.sin_cos();
@@ -7463,9 +7432,7 @@ impl BlockEntityRenderer {
                                         && ch.assets_rev == held_assets_rev
                                         && ch.skins_rev.is_none_or(|rev| rev == skins_rev)
                                         && ch.atlases == atlas_pair
-                                        && ch
-                                            .local_time
-                                            .is_none_or(|lt| lt == self.local_time)
+                                        && ch.local_time.is_none_or(|lt| lt == self.local_time)
                                         && ch.slot.matches(stack)
                                 });
                                 if hit {
@@ -7585,26 +7552,24 @@ impl BlockEntityRenderer {
                         (Affine::IDENTITY, Affine::IDENTITY)
                     };
                     let mut world_limbs = [None; 7];
-                    let matched_slot = if plan_ok {
-                        let cached_s = if entry.plan_slot.0 == self.player_plan.plan_gen {
-                            Some(entry.plan_slot.1)
-                        } else if let Some(&s) = self.player_plan.player_slots.get(&e.id) {
-                            entry.plan_slot = (self.player_plan.plan_gen, s);
-                            Some(s)
+                    let matched_slot =
+                        if plan_ok {
+                            let cached_s = if entry.plan_slot.0 == self.player_plan.plan_gen {
+                                Some(entry.plan_slot.1)
+                            } else if let Some(&s) = self.player_plan.player_slots.get(&e.id) {
+                                entry.plan_slot = (self.player_plan.plan_gen, s);
+                                Some(s)
+                            } else {
+                                None
+                            };
+                            cached_s.filter(|&s| {
+                                self.player_plan.players.get(s as usize).is_some_and(
+                                    |&(pid, rev)| pid == e.id && rev == entry.appearance_rev,
+                                )
+                            })
                         } else {
                             None
                         };
-                        cached_s.filter(|&s| {
-                            self.player_plan
-                                .players
-                                .get(s as usize)
-                                .is_some_and(|&(pid, rev)| {
-                                    pid == e.id && rev == entry.appearance_rev
-                                })
-                        })
-                    } else {
-                        None
-                    };
                     if let Some(slot_u32) = matched_slot {
                         let slot = slot_u32 as usize;
                         plan_matched += 1;
@@ -7641,7 +7606,8 @@ impl BlockEntityRenderer {
                                 {
                                     let left = off_hand != r.left_handed;
                                     let arm = if left { l_arm } else { r_arm };
-                                    let world_arm = held_arm_world(world_stand, arm, look.slim, left);
+                                    let world_arm =
+                                        held_arm_world(world_stand, arm, look.slim, left);
                                     self.player_plan.limbs[hl as usize] =
                                         world_arm.then_inner(local);
                                     self.active_block_animated |= ch.block_animated;
@@ -7662,7 +7628,9 @@ impl BlockEntityRenderer {
                     }
                     if !r.spectator {
                         if any_worn && let Some(w) = entry.worn.as_ref() {
-                            if w.custom_head && let Some(head_world) = world_limbs[1] {
+                            if w.custom_head
+                                && let Some(head_world) = world_limbs[1]
+                            {
                                 let anim_pos = if r.alive {
                                     r.walk_position - r.walk_speed.1 * (1.0 - partial)
                                 } else {
@@ -7714,7 +7682,11 @@ impl BlockEntityRenderer {
                         }
                     }
                 } else {
-                    let worn_ref = if worn_valid { entry.worn.as_ref() } else { None };
+                    let worn_ref = if worn_valid {
+                        entry.worn.as_ref()
+                    } else {
+                        None
+                    };
                     if let Some(w) = self.add_player_parts_fast(
                         cached_pose,
                         worn_ref,
@@ -7914,13 +7886,11 @@ impl BlockEntityRenderer {
                                 ];
                                 let solid_page = [
                                     l0.solid_page.map_or(u16::MAX, |p| p as u16),
-                                    l1.and_then(|g| g.solid_page)
-                                        .map_or(u16::MAX, |p| p as u16),
+                                    l1.and_then(|g| g.solid_page).map_or(u16::MAX, |p| p as u16),
                                 ];
                                 let sheer_page = [
                                     l0.sheer_page.map_or(u16::MAX, |p| p as u16),
-                                    l1.and_then(|g| g.sheer_page)
-                                        .map_or(u16::MAX, |p| p as u16),
+                                    l1.and_then(|g| g.sheer_page).map_or(u16::MAX, |p| p as u16),
                                 ];
                                 entry.cached_name = Some(CachedPlayerName {
                                     text: Arc::clone(&name.text),
@@ -8087,7 +8057,10 @@ impl BlockEntityRenderer {
                     && w.slots[3].matches(&r.worn[3])
             });
             // Match exact eligibility predicate from the main loop.
-            let need_cape = entry.skin.as_ref().is_some_and(|(_, _, l)| l.cape.is_some());
+            let need_cape = entry
+                .skin
+                .as_ref()
+                .is_some_and(|(_, _, l)| l.cape.is_some());
             let can_fast_pose = !need_cape
                 && self.models.player_overlays_direct(app_key.slim)
                 && self.models.armour_matches_player(app_key.slim)
@@ -8344,7 +8317,8 @@ impl BlockEntityRenderer {
             for &(limb_slot, player_idx) in &temp_meta {
                 if limb_slot >= 6 {
                     let h = usize::from(limb_slot - 6);
-                    let slot_ref = &mut self.player_plan.held_limb_slots[usize::from(player_idx)][h];
+                    let slot_ref =
+                        &mut self.player_plan.held_limb_slots[usize::from(player_idx)][h];
                     if *slot_ref == u32::MAX {
                         *slot_ref = (6 * stride + held_limb_count) as u32;
                         held_limb_count += 1;
@@ -8538,7 +8512,11 @@ impl BlockEntityRenderer {
                     r_turn[2] += bob_z;
                 }
                 let r_moved = Moved {
-                    position: [arm_rest[0][0], arm_rest[0][1] + pose.arm_add_y, arm_rest[0][2]],
+                    position: [
+                        arm_rest[0][0],
+                        arm_rest[0][1] + pose.arm_add_y,
+                        arm_rest[0][2],
+                    ],
                     rotation: r_turn,
                     scale: [1.0; 3],
                     skip_draw: false,
@@ -8572,7 +8550,11 @@ impl BlockEntityRenderer {
                     l_turn[2] -= bob_z;
                 }
                 let l_moved = Moved {
-                    position: [arm_rest[1][0], arm_rest[1][1] + pose.arm_add_y, arm_rest[1][2]],
+                    position: [
+                        arm_rest[1][0],
+                        arm_rest[1][1] + pose.arm_add_y,
+                        arm_rest[1][2],
+                    ],
                     rotation: l_turn,
                     scale: [1.0; 3],
                     skip_draw: false,
@@ -8705,8 +8687,9 @@ impl BlockEntityRenderer {
                     custom_head = !is_head_armour;
                 }
                 if all_cacheable && self.trims.is_under_cap() {
-                    let legs_occluded =
-                        leg_top_opaque > 0 && leg_bot_opaque < 12 && leg_top_opaque >= leg_bot_opaque;
+                    let legs_occluded = leg_top_opaque > 0
+                        && leg_bot_opaque < 12
+                        && leg_top_opaque >= leg_bot_opaque;
                     let torso_occluded = body_top_opaque > 0
                         && body_bot_opaque < 12
                         && body_top_opaque >= body_bot_opaque;
@@ -8969,30 +8952,34 @@ impl BlockEntityRenderer {
             } else if place == 3 {
                 leg_cov = leg_cov.min(alpha.leg_bot_opaque_start);
             }
-            for (slot, part) in self.models.direct_armour_parts(slim, place).iter().enumerate() {
-                let (first_quad, quads, layer) =
-                    if part.standard_box && slot < 7 {
-                        let limb = slot;
-                        let (off, cnt) = alpha.face_range[place][limb];
-                        if cnt == 0 {
-                            continue;
-                        }
-                        // Closed opaque base cubes draw in single-sided `SOLID` (even with
-                        // glint, using `ModelSolidGlint`, no `discard`, full Early-Z).
-                        // Overlays/trims (`n > 0`) on an opaque base cube cannot show any
-                        // interior back face through the base, so they use single-sided
-                        // `CUTOUT` instead of two-pass `ARMOUR`.
-                        let layer = if n == 0 && alpha.all_opaque[place][limb] {
-                            SOLID
-                        } else if n > 0 && base_all_opaque[limb] {
-                            CUTOUT
-                        } else {
-                            ARMOUR
-                        };
-                        (part.first_quad + u32::from(off), u32::from(cnt), layer)
+            for (slot, part) in self
+                .models
+                .direct_armour_parts(slim, place)
+                .iter()
+                .enumerate()
+            {
+                let (first_quad, quads, layer) = if part.standard_box && slot < 7 {
+                    let limb = slot;
+                    let (off, cnt) = alpha.face_range[place][limb];
+                    if cnt == 0 {
+                        continue;
+                    }
+                    // Closed opaque base cubes draw in single-sided `SOLID` (even with
+                    // glint, using `ModelSolidGlint`, no `discard`, full Early-Z).
+                    // Overlays/trims (`n > 0`) on an opaque base cube cannot show any
+                    // interior back face through the base, so they use single-sided
+                    // `CUTOUT` instead of two-pass `ARMOUR`.
+                    let layer = if n == 0 && alpha.all_opaque[place][limb] {
+                        SOLID
+                    } else if n > 0 && base_all_opaque[limb] {
+                        CUTOUT
                     } else {
-                        (part.first_quad, part.quads, ARMOUR)
+                        ARMOUR
                     };
+                    (part.first_quad + u32::from(off), u32::from(cnt), layer)
+                } else {
+                    (part.first_quad, part.quads, ARMOUR)
+                };
                 out_parts.push(CachedArmourPart {
                     piece: place as u8,
                     layer_n: n as u8,
@@ -9048,7 +9035,11 @@ impl BlockEntityRenderer {
         atlases: Atlases,
         textures: &TextureTable,
     ) -> Option<CachedHeldHand> {
-        let id = stack.c.item_model.as_deref().filter(|_| !stack.is_empty())?;
+        let id = stack
+            .c
+            .item_model
+            .as_deref()
+            .filter(|_| !stack.is_empty())?;
         let uses_time = self.items.as_ref().is_some_and(|i| i.uses_local_time(id));
         let side = if left { -1.0 } else { 1.0 };
         let hand_local = Affine::IDENTITY
@@ -9291,8 +9282,7 @@ impl BlockEntityRenderer {
             if !r.worn[0].is_empty() {
                 let c = &r.worn[0].c;
                 let is_head_armour = Self::skull_of_item(c.name).is_none()
-                    && c.equippable
-                        .is_some_and(|e| e.slot == EquipmentSlot::Head)
+                    && c.equippable.is_some_and(|e| e.slot == EquipmentSlot::Head)
                     && c.equipment_asset.is_some();
                 if !is_head_armour
                     && let Some(head_world) = world_limbs[1]
@@ -9310,14 +9300,7 @@ impl BlockEntityRenderer {
                     } else {
                         0.0
                     };
-                    self.add_head_item(
-                        head_world,
-                        &r.worn[0],
-                        anim_pos,
-                        light,
-                        atlases,
-                        textures,
-                    );
+                    self.add_head_item(head_world, &r.worn[0], anim_pos, light, atlases, textures);
                 }
             }
             // `WingsLayer`: elytra (or any chest equipment with `wings` layers).
@@ -9921,7 +9904,8 @@ impl BlockEntityRenderer {
             && {
                 let n = &self.named_arena[slot as usize];
                 Arc::ptr_eq(&n.text, &name.text) && n.offset == name.offset
-            } {
+            }
+        {
             slot
         } else {
             let (lang, nick) = (&*self.lang, &self.nick);
@@ -10300,7 +10284,8 @@ impl BlockEntityRenderer {
                     .filter_map(|(id, dye)| {
                         let path = pattern_texture(id);
                         let Some(&texture) = textures.get(&path) else {
-                            if waiting.contains_key(&path) || (has_res && !missing.contains(&path)) {
+                            if waiting.contains_key(&path) || (has_res && !missing.contains(&path))
+                            {
                                 let mut w = wanted.borrow_mut();
                                 if !w.iter().any(|p| p == &path) {
                                     w.push(path);
@@ -12569,7 +12554,10 @@ impl BlockEntityRenderer {
             let bx = (pos[0] - view.block[0]) as f32;
             let by = (pos[1] - view.block[1]) as f32;
             let bz = (pos[2] - view.block[2]) as f32;
-            view.sees([bx - 1.0, by - 1.0, bz - 1.0], [bx + 3.0, by + 3.0, bz + 3.0])
+            view.sees(
+                [bx - 1.0, by - 1.0, bz - 1.0],
+                [bx + 3.0, by + 3.0, bz + 3.0],
+            )
         };
         let ptrs_match = self.block_plan.valid
             && self.block_plan.split_textures == self.split_model_textures
@@ -12830,26 +12818,27 @@ impl BlockEntityRenderer {
                         }
                         p.transform = transform;
                     }
-                    let mut emit_flag = |layer: u8, pat_place: u32, texture: TextureId, colour: u32| {
-                        for p in &self.parts {
-                            let batch_place = if layer == PATTERN {
-                                pat_place * 2 + u32::from(p.over)
-                            } else {
-                                u32::from(p.over)
-                            };
-                            self.instances.push(Instance {
-                                batch: (layer, batch_place, p.first_quad),
-                                quads: p.quads,
-                                transform: p.transform,
-                                light: b.light,
-                                colour,
-                                texture,
-                                hurt: false,
-                                glint: Glint::None,
-                                source: 0,
-                            });
-                        }
-                    };
+                    let mut emit_flag =
+                        |layer: u8, pat_place: u32, texture: TextureId, colour: u32| {
+                            for p in &self.parts {
+                                let batch_place = if layer == PATTERN {
+                                    pat_place * 2 + u32::from(p.over)
+                                } else {
+                                    u32::from(p.over)
+                                };
+                                self.instances.push(Instance {
+                                    batch: (layer, batch_place, p.first_quad),
+                                    quads: p.quads,
+                                    transform: p.transform,
+                                    light: b.light,
+                                    colour,
+                                    texture,
+                                    hurt: false,
+                                    glint: Glint::None,
+                                    source: 0,
+                                });
+                            }
+                        };
                     emit_flag(SOLID, 0, b.cloth, WHITE);
                     let mut pat_place = 0u32;
                     if let Some(base) = b.base {
@@ -12927,11 +12916,13 @@ impl BlockEntityRenderer {
         plan.vis_bits_scratch = std::mem::replace(&mut plan.vis_bits, vis_bits);
         plan.static_xforms = static_xforms;
         plan.banners = banners;
-        plan.banner_xforms.resize(plan.banners.len(), Affine::IDENTITY);
+        plan.banner_xforms
+            .resize(plan.banners.len(), Affine::IDENTITY);
         plan.parts = parts;
         plan.packed_lightmap_rev = 0;
         plan.runs = runs;
-        plan.static_packed.resize(static_count as usize, [0u8; PART_BYTES]);
+        plan.static_packed
+            .resize(static_count as usize, [0u8; PART_BYTES]);
         plan.packed_stamp = None;
         plan.static_valid = false;
         plan.used_glints = used_glints;
@@ -12964,7 +12955,8 @@ impl BlockEntityRenderer {
         vertices: (vk::Buffer, u64),
     ) {
         let has_block_plan = self.prepare_block_plan();
-        let has_player_plan = self.player_plan.active_this_frame && !self.player_plan.parts.is_empty();
+        let has_player_plan =
+            self.player_plan.active_this_frame && !self.player_plan.parts.is_empty();
         if !has_player_plan && !has_block_plan {
             // SAFETY: caller's.
             unsafe {
@@ -13152,7 +13144,10 @@ impl BlockEntityRenderer {
         let inst_base = block_base + block_count;
         let inst_count = inst_total.min(fd_count - inst_base);
         let total_drawn = if plan_binding.is_some() {
-            (player_total - fallback_player_total) + fallback_player_count + block_count + inst_count
+            (player_total - fallback_player_total)
+                + fallback_player_count
+                + block_count
+                + inst_count
         } else {
             player_count + block_count + inst_count
         };
@@ -13366,11 +13361,7 @@ impl BlockEntityRenderer {
                 view.offset[1] - view.block[1] as f32,
                 view.offset[2] - view.block[2] as f32,
             ];
-            let pack_stamp = (
-                view.block,
-                view.offset.map(f32::to_bits),
-                self.lightmap_rev,
-            );
+            let pack_stamp = (view.block, view.offset.map(f32::to_bits), self.lightmap_rev);
             let packed_lights = plan.packed_lights.as_slice();
             let use_static = if plan.packed_stamp != Some(pack_stamp) {
                 // Camera or lightmap changed this frame: stream directly to WC `FrameData`
@@ -14160,14 +14151,14 @@ impl BlockEntityRenderer {
         }
         let mut active_group: Option<IndirectGroup> = None;
         let flush = |pass: &mut Pass<'_>,
-                         frame_data: &mut FrameData,
-                         group: &mut Option<IndirectGroup>,
-                         cmds: &mut Vec<[u32; 5]>,
-                         last_push: &mut Option<(bool, [u32; 4])>,
-                         bound_inst: &mut Option<(vk::Buffer, u64)>,
-                         fast_push: &mut [u8; MODEL_PUSH_BYTES],
-                         plan_push: &mut [u8; PLAN_PUSH_BYTES],
-                         draws: &mut u32| {
+                     frame_data: &mut FrameData,
+                     group: &mut Option<IndirectGroup>,
+                     cmds: &mut Vec<[u32; 5]>,
+                     last_push: &mut Option<(bool, [u32; 4])>,
+                     bound_inst: &mut Option<(vk::Buffer, u64)>,
+                     fast_push: &mut [u8; MODEL_PUSH_BYTES],
+                     plan_push: &mut [u8; PLAN_PUSH_BYTES],
+                     draws: &mut u32| {
             let Some(g) = group.take() else {
                 return;
             };
@@ -14208,7 +14199,8 @@ impl BlockEntityRenderer {
                 };
                 if indirect
                     && cmds.len() >= 2
-                    && let Some((cmd_offset, dst)) = frame_data.alloc_draw_commands(cmds.len() as u32)
+                    && let Some((cmd_offset, dst)) =
+                        frame_data.alloc_draw_commands(cmds.len() as u32)
                 {
                     for (slot, cmd) in dst.as_chunks_mut::<20>().0.iter_mut().zip(cmds.iter()) {
                         for (w_dst, &w) in slot.as_chunks_mut::<4>().0.iter_mut().zip(cmd) {
@@ -14244,8 +14236,7 @@ impl BlockEntityRenderer {
             pass.bind_index_buffer(indices.0, indices.1);
             for (stretch, side) in stretches {
                 for run_idx in stretch {
-                    if let Some((_, (shadow_push, pieces))) =
-                        shadows_at.take_if(|s| s.0 == run_idx)
+                    if let Some((_, (shadow_push, pieces))) = shadows_at.take_if(|s| s.0 == run_idx)
                     {
                         flush(
                             pass,
@@ -14278,26 +14269,23 @@ impl BlockEntityRenderer {
                                 PipelineId::ModelSolidPlain,
                                 [0, r.first_tex, first, lights_lm],
                             ),
-                            (PipelineId::ModelSolid, false, None, _) => (
-                                PipelineId::ModelSolidMixedPlain,
-                                [0, 0, first, lights_lm],
-                            ),
+                            (PipelineId::ModelSolid, false, None, _) => {
+                                (PipelineId::ModelSolidMixedPlain, [0, 0, first, lights_lm])
+                            }
                             (PipelineId::ModelSolid, true, Some(gt), false) => (
                                 PipelineId::ModelSolidGlint,
                                 [gt, r.first_tex, first, lights_lm],
                             ),
-                            (PipelineId::ModelSolid, false, Some(gt), false) => (
-                                PipelineId::ModelSolidMixedGlint,
-                                [gt, 0, first, lights_lm],
-                            ),
+                            (PipelineId::ModelSolid, false, Some(gt), false) => {
+                                (PipelineId::ModelSolidMixedGlint, [gt, 0, first, lights_lm])
+                            }
                             (PipelineId::ModelCutout, true, None, _) => (
                                 PipelineId::ModelCutoutPlain,
                                 [0, r.first_tex, first, lights_lm],
                             ),
-                            (PipelineId::ModelCutout, false, None, _) => (
-                                PipelineId::ModelCutoutMixedPlain,
-                                [0, 0, first, lights_lm],
-                            ),
+                            (PipelineId::ModelCutout, false, None, _) => {
+                                (PipelineId::ModelCutoutMixedPlain, [0, 0, first, lights_lm])
+                            }
                             (PipelineId::ModelCutoutBacks, true, None, _) => (
                                 PipelineId::ModelCutoutBacksPlain,
                                 [0, r.first_tex, first, lights_lm],
@@ -14310,10 +14298,9 @@ impl BlockEntityRenderer {
                                 PipelineId::ModelCutoutGlint,
                                 [gt, r.first_tex, first, lights_lm],
                             ),
-                            (PipelineId::ModelCutout, false, Some(gt), false) => (
-                                PipelineId::ModelCutoutMixedGlint,
-                                [gt, 0, first, lights_lm],
-                            ),
+                            (PipelineId::ModelCutout, false, Some(gt), false) => {
+                                (PipelineId::ModelCutoutMixedGlint, [gt, 0, first, lights_lm])
+                            }
                             (PipelineId::ModelCutoutBacks, true, Some(gt), false) => (
                                 PipelineId::ModelCutoutBacksGlint,
                                 [gt, r.first_tex, first, lights_lm],
@@ -14334,18 +14321,16 @@ impl BlockEntityRenderer {
                                 PipelineId::ModelPatternPlain,
                                 [0, r.first_tex, first, lights_lm],
                             ),
-                            (PipelineId::ModelPattern, false, None, _) => (
-                                PipelineId::ModelPatternMixedPlain,
-                                [0, 0, first, lights_lm],
-                            ),
+                            (PipelineId::ModelPattern, false, None, _) => {
+                                (PipelineId::ModelPatternMixedPlain, [0, 0, first, lights_lm])
+                            }
                             (PipelineId::ModelTranslucent, true, None, _) => (
                                 PipelineId::ModelTranslucentUniformPlain,
                                 [0, r.first_tex, first, lights_lm],
                             ),
-                            (PipelineId::ModelTranslucent, false, None, _) => (
-                                PipelineId::ModelTranslucentPlain,
-                                [0, 0, first, lights_lm],
-                            ),
+                            (PipelineId::ModelTranslucent, false, None, _) => {
+                                (PipelineId::ModelTranslucentPlain, [0, 0, first, lights_lm])
+                            }
                             (PipelineId::ModelTranslucentFront, true, None, _) => (
                                 PipelineId::ModelTranslucentFrontPlain,
                                 [0, r.first_tex, first, lights_lm],
@@ -14786,11 +14771,7 @@ impl BlockEntityRenderer {
                 if here_len > 1 {
                     let scratch = &mut self.display_bg_scratch;
                     scratch.clear();
-                    scratch.extend(
-                        self.display_bg_perm
-                            .iter()
-                            .map(|&pos| runs[pos as usize]),
-                    );
+                    scratch.extend(self.display_bg_perm.iter().map(|&pos| runs[pos as usize]));
                     runs[..here_len].copy_from_slice(scratch);
                 }
             } else {
@@ -14881,7 +14862,9 @@ impl BlockEntityRenderer {
                 h2 = mix_u64(h2, len ^ (u64::from(r.entity_id as u32) << 32));
             }
             let key = (h1 | 1, h2, total_glyphs as u32);
-            let Some(slot) = self.display_glyph_buf.ensure(&self.gpu, slot_idx, total_glyphs)
+            let Some(slot) = self
+                .display_glyph_buf
+                .ensure(&self.gpu, slot_idx, total_glyphs)
             else {
                 self.display_run_indices = runs;
                 return;
@@ -14951,8 +14934,7 @@ impl BlockEntityRenderer {
             let mut draw_order = std::mem::take(&mut self.glyph_draw_order);
             let mut tex_runs = std::mem::take(&mut self.glyph_tex_runs);
             let mut groups = std::mem::take(&mut self.glyph_groups);
-            let mut push =
-                model_push([lightmap, 0, 0, signs], display_fog, &view.view_projection);
+            let mut push = model_push([lightmap, 0, 0, signs], display_fog, &view.view_projection);
             let mut full_pushed = false;
             // SAFETY: shared quad index buffer covers 1 quad (6 indices); slot buffer holds
             // cached 48-byte glyph records; any indirect commands are in `FrameData`.
@@ -14975,15 +14957,7 @@ impl BlockEntityRenderer {
                             pass.push_constants_at(4, &tex.to_ne_bytes());
                             &[]
                         };
-                        pass.draw_indexed_instances(
-                            text_pipe.index(),
-                            p,
-                            6,
-                            0,
-                            0,
-                            start,
-                            count,
-                        );
+                        pass.draw_indexed_instances(text_pipe.index(), p, 6, 0, 0, start, count);
                         self.stats.draws += 1;
                     }
                 }
@@ -14996,15 +14970,7 @@ impl BlockEntityRenderer {
                     };
                     let bg_push: &[u8] = if !full_pushed { &push } else { &[] };
                     if bg_already_ordered {
-                        pass.draw_indexed_instances(
-                            bg_pipe,
-                            bg_push,
-                            6,
-                            0,
-                            0,
-                            bg_start,
-                            bg_count,
-                        );
+                        pass.draw_indexed_instances(bg_pipe, bg_push, 6, 0, 0, bg_start, bg_count);
                         self.stats.draws += 1;
                     } else {
                         draw_order.clear();
@@ -15060,9 +15026,8 @@ impl BlockEntityRenderer {
                     (r.away, r.entity_id, stable_i)
                 }));
                 if draw_order.len() > 1 {
-                    draw_order.sort_unstable_by(|a, b| {
-                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                    });
+                    draw_order
+                        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 }
                 let spans = &slot.over_entity_spans;
                 if Self::pack_indirect_glyph_groups(
@@ -15139,7 +15104,9 @@ impl BlockEntityRenderer {
                 h2 = mix_u64(h2, len ^ (u64::from(r.entity_id as u32) << 32));
             }
             let key = (h1 | 1, h2, total_glyphs as u32);
-            let Some(slot) = self.display_glyph_buf.ensure(&self.gpu, slot_idx, total_glyphs)
+            let Some(slot) = self
+                .display_glyph_buf
+                .ensure(&self.gpu, slot_idx, total_glyphs)
             else {
                 self.display_run_indices = runs;
                 return;
@@ -15194,9 +15161,8 @@ impl BlockEntityRenderer {
                     (r.away, r.entity_id, stable_i)
                 }));
                 if draw_order.len() > 1 {
-                    draw_order.sort_unstable_by(|a, b| {
-                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                    });
+                    draw_order
+                        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 }
                 let spans = &slot.entity_spans;
                 if Self::pack_indirect_glyph_groups(
@@ -15240,9 +15206,8 @@ impl BlockEntityRenderer {
                     (r.away, r.entity_id, stable_i)
                 }));
                 if draw_order.len() > 1 {
-                    draw_order.sort_unstable_by(|a, b| {
-                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                    });
+                    draw_order
+                        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 }
                 let spans = &slot.over_entity_spans;
                 if Self::pack_indirect_glyph_groups(
@@ -15325,7 +15290,10 @@ impl BlockEntityRenderer {
             h2 = mix_u64(h2, len);
         }
         let key = (h1 | 1, h2, total_glyphs as u32);
-        let Some(slot) = self.display_glyph_buf.ensure(&self.gpu, slot_idx, total_glyphs) else {
+        let Some(slot) = self
+            .display_glyph_buf
+            .ensure(&self.gpu, slot_idx, total_glyphs)
+        else {
             self.display_run_indices = runs;
             return;
         };
@@ -15452,7 +15420,11 @@ impl BlockEntityRenderer {
             write_shadow(record, s);
         }
         self.stats.shadows = count as u32;
-        let push = model_push([world, matrix, first, picture.index()], fog, view_projection);
+        let push = model_push(
+            [world, matrix, first, picture.index()],
+            fog,
+            view_projection,
+        );
         Some((push, count as u32))
     }
 
@@ -15653,9 +15625,8 @@ impl BlockEntityRenderer {
                 stable_pos[ri] = si;
                 let run = &self.name_runs[ri];
                 let discrete = run.discrete();
-                let tag = u64::from(run.slot)
-                    | (u64::from(run.line) << 32)
-                    | (u64::from(discrete) << 40);
+                let tag =
+                    u64::from(run.slot) | (u64::from(run.line) << 32) | (u64::from(discrete) << 40);
                 let lens = u64::from(run.solid_len) | (u64::from(run.sheer_len) << 16);
                 h1 = mix_u64(h1, tag);
                 h2 = mix_u64(h2, lens);
@@ -15683,7 +15654,10 @@ impl BlockEntityRenderer {
                 }
             }
             let key = (h1 | 1, h2, total_glyphs as u32);
-            let Some(slot) = self.name_glyph_buf.ensure(&self.gpu, slot_idx, total_glyphs) else {
+            let Some(slot) = self
+                .name_glyph_buf
+                .ensure(&self.gpu, slot_idx, total_glyphs)
+            else {
                 self.glyph_stable = stable;
                 self.glyph_stable_pos = stable_pos;
                 self.glyph_over_pos = over_stable_pos;
@@ -15759,8 +15733,7 @@ impl BlockEntityRenderer {
                     // `Blend::Opaque` on binary-alpha pages.
                     // SAFETY: shared quad index buffer covers 1 quad (6 indices); slot buffer
                     // holds cached 48-byte glyph records.
-                    let name_fog_free =
-                        fog.colour[3] <= 0.0 || std::ptr::eq(name_fog, &Fog::NONE);
+                    let name_fog_free = fog.colour[3] <= 0.0 || std::ptr::eq(name_fog, &Fog::NONE);
                     unsafe {
                         pass.bind_index_buffer(indices.0, indices.1);
                         pass.bind_vertex_buffer(slot.buf.raw(), 0);
@@ -15783,15 +15756,7 @@ impl BlockEntityRenderer {
                                 pass.push_constants_at(4, &tex.to_ne_bytes());
                                 &[]
                             };
-                            pass.draw_indexed_instances(
-                                pipeline.index(),
-                                p,
-                                6,
-                                0,
-                                0,
-                                start,
-                                count,
-                            );
+                            pass.draw_indexed_instances(pipeline.index(), p, 6, 0, 0, start, count);
                             self.stats.draws += 1;
                         }
                     }
@@ -15932,7 +15897,10 @@ impl BlockEntityRenderer {
         } else {
             (h1 | 1, h2, total_glyphs as u32)
         };
-        let Some(slot) = self.name_glyph_buf.ensure(&self.gpu, slot_idx, total_glyphs) else {
+        let Some(slot) = self
+            .name_glyph_buf
+            .ensure(&self.gpu, slot_idx, total_glyphs)
+        else {
             return;
         };
         if any_obfuscated || slot.key != key {
@@ -16068,10 +16036,9 @@ impl BlockEntityRenderer {
             // All signs fit: sort in a camera-invariant order (`outlined` first, then arena
             // slot & side) so the persistent instanced glyph buffer hits 100% across frames.
             if self.runs.len() > 1
-                && !self
-                    .runs
-                    .windows(2)
-                    .all(|w| (!w[0].outlined, w[0].slot, w[0].back) <= (!w[1].outlined, w[1].slot, w[1].back))
+                && !self.runs.windows(2).all(|w| {
+                    (!w[0].outlined, w[0].slot, w[0].back) <= (!w[1].outlined, w[1].slot, w[1].back)
+                })
             {
                 self.runs
                     .sort_unstable_by_key(|r| (!r.outlined, r.slot, r.back));
@@ -16147,7 +16114,10 @@ impl BlockEntityRenderer {
             (h1 | 1, h2, glyphs as u32)
         };
         let total_glyphs = glyphs as usize;
-        let Some(slot) = self.sign_glyph_buf.ensure(&self.gpu, slot_idx, total_glyphs) else {
+        let Some(slot) = self
+            .sign_glyph_buf
+            .ensure(&self.gpu, slot_idx, total_glyphs)
+        else {
             return;
         };
         if any_obfuscated || slot.key != key {
@@ -16219,15 +16189,7 @@ impl BlockEntityRenderer {
                             &[]
                         }
                     };
-                    pass.draw_indexed_instances(
-                        pipeline.index(),
-                        p,
-                        48,
-                        0,
-                        0,
-                        start,
-                        take,
-                    );
+                    pass.draw_indexed_instances(pipeline.index(), p, 48, 0, 0, start, take);
                     self.stats.draws += 1;
                 }
             }
@@ -16251,15 +16213,7 @@ impl BlockEntityRenderer {
                         &[]
                     }
                 };
-                pass.draw_indexed_instances(
-                    pipeline.index(),
-                    p,
-                    6,
-                    0,
-                    0,
-                    start,
-                    count,
-                );
+                pass.draw_indexed_instances(pipeline.index(), p, 6, 0, 0, start, count);
                 self.stats.draws += 1;
             }
         }
@@ -16291,7 +16245,10 @@ fn push_glyph_tex_span(runs: &mut Vec<(u32, u32, u32)>, tex: u32, index: u32, co
 /// Returns `Some(page)` if `glyphs` is non-empty and every glyph uses the same font page.
 fn single_glyph_page(glyphs: &[[u32; GLYPH_WORDS]]) -> Option<u32> {
     let first = glyphs.first()?[GLYPH_PAGE];
-    glyphs.iter().all(|g| g[GLYPH_PAGE] == first).then_some(first)
+    glyphs
+        .iter()
+        .all(|g| g[GLYPH_PAGE] == first)
+        .then_some(first)
 }
 
 /// Builds vanilla's two angled first-person fire overlay quads
@@ -16513,7 +16470,11 @@ fn write_shadow(bytes: &mut [u8; SHADOW_BYTES], s: &ShadowRun) {
     #[cfg(target_endian = "little")]
     // SAFETY: `[u32; 10]` and `[u8; 40]` have identical size and native byte order.
     unsafe {
-        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), SHADOW_BYTES);
+        std::ptr::copy_nonoverlapping(
+            words.as_ptr().cast::<u8>(),
+            bytes.as_mut_ptr(),
+            SHADOW_BYTES,
+        );
     }
     #[cfg(not(target_endian = "little"))]
     {
@@ -16753,12 +16714,7 @@ fn write_part_raw(
 
 /// Specialization of [`write_part`] when no instance in the frame uses a glint record.
 #[inline]
-fn write_part_prepacked(
-    bytes: &mut [u8; PART_BYTES],
-    i: &Instance,
-    light: u32,
-    overlay_hi: u32,
-) {
+fn write_part_prepacked(bytes: &mut [u8; PART_BYTES], i: &Instance, light: u32, overlay_hi: u32) {
     write_part_raw(
         bytes,
         &i.transform.0,
@@ -17160,7 +17116,10 @@ mod tests {
         for n in 0..12 {
             assert_eq!(f32::from_bits(word(&bytes, n)), n as f32);
         }
-        assert_eq!((word(&bytes, 12), word(&bytes, 13)), (0x0011_2233, 0xFF01_0203));
+        assert_eq!(
+            (word(&bytes, 12), word(&bytes, 13)),
+            (0x0011_2233, 0xFF01_0203)
+        );
         // The sign's number replaces the staged page index in word 11.
         let record: [u32; GLYPH_WORDS] = std::array::from_fn(|i| i as u32);
         let mut out = [0xAAu8; GLYPH_RECORD_BYTES];
@@ -17517,7 +17476,10 @@ mod tests {
         // (Twice: what the first left in its working room does not show in the second.)
         scatter(&instances[..4], &mut work, &mut drawn);
         scatter(&instances, &mut work, &mut drawn);
-        let order: Vec<u32> = drawn.iter().map(|&p| instances[p as usize].colour).collect();
+        let order: Vec<u32> = drawn
+            .iter()
+            .map(|&p| instances[p as usize].colour)
+            .collect();
         assert_eq!(order, [7, 4, 2, 1, 3, 8, 0, 6, 5]);
         // The same order as a stable sort of the parts by what they are batched by.
         let mut sorted: Vec<&Instance> = instances.iter().collect();
@@ -18207,7 +18169,9 @@ mod tests {
             let floats: [f32; 12] = unsafe { std::mem::transmute(a) };
             assert_eq!(
                 floats,
-                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+                [
+                    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0
+                ]
             );
         }
     }

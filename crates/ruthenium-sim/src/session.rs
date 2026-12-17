@@ -2394,8 +2394,7 @@ impl Game {
         self.frames_counter
             .store(self.frames, std::sync::atomic::Ordering::Release);
         let held = input.held();
-        let non_turn_input_active =
-            input.has_non_turn_transient_input() || held != self.last_held;
+        let non_turn_input_active = input.has_non_turn_transient_input() || held != self.last_held;
         let input_active = !input.turns.is_empty() || non_turn_input_active;
         self.last_held = held;
         let mut pack_changed = false;
@@ -3016,9 +3015,12 @@ impl Game {
                             mob: w
                                 .entities
                                 .mob_record(e, &self.teams, p.spectator, &self.name),
-                            avatar: w
-                                .entities
-                                .avatar_record(e, &self.teams, p.spectator, &self.name),
+                            avatar: w.entities.avatar_record(
+                                e,
+                                &self.teams,
+                                p.spectator,
+                                &self.name,
+                            ),
                             name: w.entities.name_record(
                                 e,
                                 &self.teams,
@@ -4802,7 +4804,11 @@ impl Game {
                         self.hud_dirty = true;
                     } else {
                         w.entities.update_attributes(entity_id, &attributes);
-                        if w.player.riding.as_ref().is_some_and(|r| r.vehicle == entity_id) {
+                        if w.player
+                            .riding
+                            .as_ref()
+                            .is_some_and(|r| r.vehicle == entity_id)
+                        {
                             self.hud_dirty = true;
                         }
                     }
@@ -4997,7 +5003,11 @@ impl Game {
                         w.entities
                             .set_data(entity_id, &values, &physics.entity_types);
                         w.entities.set_look_data(entity_id, &values, &physics.items);
-                        if w.player.riding.as_ref().is_some_and(|r| r.vehicle == entity_id) {
+                        if w.player
+                            .riding
+                            .as_ref()
+                            .is_some_and(|r| r.vehicle == entity_id)
+                        {
                             self.hud_dirty = true;
                         }
                     }
@@ -10437,16 +10447,18 @@ mod tests {
             entity_id: 999,
             y_head_rot: 64,
         });
-        r.packet(play::Clientbound::LevelParticles(Box::new(LevelParticles {
-            particle: Particle::simple(ParticleType::TotemOfUndying),
-            override_limiter: false,
-            always_show: false,
-            position: [8.5, 3.0, 8.5],
-            dist: [0.0; 3],
-            max_speed: [0.0; 3],
-            count: 4,
-            randomization: Randomization::Default,
-        })));
+        r.packet(play::Clientbound::LevelParticles(Box::new(
+            LevelParticles {
+                particle: Particle::simple(ParticleType::TotemOfUndying),
+                override_limiter: false,
+                always_show: false,
+                position: [8.5, 3.0, 8.5],
+                dist: [0.0; 3],
+                max_speed: [0.0; 3],
+                count: 4,
+                randomization: Randomization::Default,
+            },
+        )));
         r.packet(play::Clientbound::Sound {
             event: play::SoundEventRef::Registry(SoundEvent::EntityCowAmbient as i32),
             source: 6,

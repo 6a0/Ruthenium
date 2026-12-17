@@ -1173,24 +1173,20 @@ fn evaluate(
     } else {
         (present_id_ext, present_wait_ext)
     };
-    let present_id2 = instance.surface_caps2_fn.is_some()
-        && has(ash::khr::present_id2::NAME)
-        && {
-            let mut pid2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut pid2);
-            // SAFETY: `VK_KHR_present_id2` is supported by `pd`.
-            unsafe { raw.get_physical_device_features2(pd, &mut f2) };
-            pid2.present_id2 == vk::TRUE
-        };
-    let present_wait2 = present_id2
-        && has(ash::khr::present_wait2::NAME)
-        && {
-            let mut pw2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut pw2);
-            // SAFETY: `VK_KHR_present_wait2` is supported by `pd`.
-            unsafe { raw.get_physical_device_features2(pd, &mut f2) };
-            pw2.present_wait2 == vk::TRUE
-        };
+    let present_id2 = instance.surface_caps2_fn.is_some() && has(ash::khr::present_id2::NAME) && {
+        let mut pid2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut pid2);
+        // SAFETY: `VK_KHR_present_id2` is supported by `pd`.
+        unsafe { raw.get_physical_device_features2(pd, &mut f2) };
+        pid2.present_id2 == vk::TRUE
+    };
+    let present_wait2 = present_id2 && has(ash::khr::present_wait2::NAME) && {
+        let mut pw2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut pw2);
+        // SAFETY: `VK_KHR_present_wait2` is supported by `pd`.
+        unsafe { raw.get_physical_device_features2(pd, &mut f2) };
+        pw2.present_wait2 == vk::TRUE
+    };
     let present_timing = present_id2
         && has(ash::khr::calibrated_timestamps::NAME)
         && has(ash::ext::present_timing::NAME)
@@ -1207,16 +1203,13 @@ fn evaluate(
     // timestamp queues (such as 36-bit Intel UHD) but skips them during `CreateDevice`,
     // then dereferences a null queue pointer in `QueuePresentKHR`. Also skip enabling
     // Anti-Lag alongside `VK_NV_low_latency2` so two vendor latency pacers never fight.
-    let anti_lag = !low_latency2
-        && timestamp_bits == 64
-        && has(ash::amd::anti_lag::NAME)
-        && {
-            let mut al = vk::PhysicalDeviceAntiLagFeaturesAMD::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut al);
-            // SAFETY: `VK_AMD_anti_lag` is supported by `pd`.
-            unsafe { raw.get_physical_device_features2(pd, &mut f2) };
-            al.anti_lag == vk::TRUE
-        };
+    let anti_lag = !low_latency2 && timestamp_bits == 64 && has(ash::amd::anti_lag::NAME) && {
+        let mut al = vk::PhysicalDeviceAntiLagFeaturesAMD::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut al);
+        // SAFETY: `VK_AMD_anti_lag` is supported by `pd`.
+        unsafe { raw.get_physical_device_features2(pd, &mut f2) };
+        al.anti_lag == vk::TRUE
+    };
 
     let transfer_family = transfer_family(&families);
     // SAFETY: plain query.
@@ -1432,15 +1425,13 @@ fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Erro
     if c.caps.swapchain_maintenance != SwapchainMaintenance::None {
         f2 = f2.push(&mut maintenance);
     }
-    let mut present_id_feat =
-        vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+    let mut present_id_feat = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
     let mut present_wait_feat =
         vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
     if c.caps.present_id && c.caps.present_wait {
         f2 = f2.push(&mut present_id_feat).push(&mut present_wait_feat);
     }
-    let mut present_id2_feat =
-        vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
+    let mut present_id2_feat = vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
     if c.caps.present_id2 {
         f2 = f2.push(&mut present_id2_feat);
     }

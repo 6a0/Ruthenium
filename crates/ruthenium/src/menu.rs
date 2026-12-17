@@ -625,7 +625,11 @@ pub struct Menu {
     /// avoiding locking `Scene`'s mutex on frames where no new frame was published.
     frame_cache: Option<(usize, u64, std::sync::Arc<ruthenium_sim::scene::Frame>)>,
     /// Lock-free cached player view keyed by `(session_ptr, Session::view_sequence())`.
-    view_cache: Option<(usize, u64, std::sync::Arc<ruthenium_sim::session::PlayerView>)>,
+    view_cache: Option<(
+        usize,
+        u64,
+        std::sync::Arc<ruthenium_sim::session::PlayerView>,
+    )>,
     /// Cached `HudOptions` keyed by `(profile_rev, settings_rev, crosshair, debug_crosshair, server_ptr)`.
     hud_options_cache: Option<(HudOptionsKey, ruthenium_ui::hud::HudOptions)>,
     /// Whether non-empty overlays were last sent to renderer (avoids redundant clears).
@@ -4012,14 +4016,14 @@ impl Menu {
                     Ok(patches) => AtlasWork::Patching(patches),
                     Err(all_keys) => {
                         let next_size = (atlas.size * 2).min(atlas.max_size());
-                        match std::thread::Builder::new()
-                            .name("glyph-grow".into())
-                            .spawn(move || {
+                        match std::thread::Builder::new().name("glyph-grow".into()).spawn(
+                            move || {
                                 let fonts = Fonts::new(&WEIGHTS);
                                 let mut fresh = GlyphAtlas::new(next_size);
                                 fresh.add_many(&fonts, &all_keys);
                                 fresh
-                            }) {
+                            },
+                        ) {
                             Ok(h) => AtlasWork::Growing(h),
                             Err(_) => AtlasWork::Idle,
                         }
@@ -4110,9 +4114,9 @@ impl Menu {
         if let Some(rgba) = self.advance(renderer) {
             icon(&rgba);
         }
-        let dt = self
-            .last_frame
-            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(MAX_STEP));
+        let dt = self.last_frame.map_or(0.0, |t| {
+            now.saturating_duration_since(t).as_secs_f32().min(MAX_STEP)
+        });
         self.last_frame = Some(now);
         let language_pending = self.language_frame();
         let scale = self.layout(pixel_size);

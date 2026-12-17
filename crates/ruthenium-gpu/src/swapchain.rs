@@ -305,7 +305,8 @@ impl Swapchain {
                     .find(|m| modes.contains(m))
             })
             .unwrap_or(vk::PresentModeKHR::FIFO);
-        let target_images = min_images.unwrap_or_else(|| default_image_count(policy, frames_ahead_hint));
+        let target_images =
+            min_images.unwrap_or_else(|| default_image_count(policy, frames_ahead_hint));
         let mut image_count = caps.min_image_count.max(target_images);
         if caps.max_image_count != 0 {
             image_count = image_count.min(caps.max_image_count);
@@ -465,8 +466,10 @@ fn query_compatible_present_modes(
     let mut caps2 = vk::SurfaceCapabilities2KHR::default().push(&mut compat);
     // SAFETY: VK_KHR_get_surface_capabilities2 + surface_maintenance1 are enabled whenever
     // swapchain_maintenance != None.
-    if unsafe { caps2_fn.get_physical_device_surface_capabilities2(gpu.physical, &info, &mut caps2) }
-        .is_err()
+    if unsafe {
+        caps2_fn.get_physical_device_surface_capabilities2(gpu.physical, &info, &mut caps2)
+    }
+    .is_err()
         || compat.present_mode_count == 0
     {
         return Vec::new();
@@ -523,7 +526,8 @@ fn query_surface_present_caps(gpu: &Gpu, present_timing_enabled: bool) -> Surfac
     let dc = gpu.caps();
     let want_id2 = dc.present_id2;
     let want_wait2 = dc.present_wait2 && gpu.present_wait2_fn.is_some();
-    let want_timing = present_timing_enabled && dc.present_timing && gpu.present_timing_fn.is_some();
+    let want_timing =
+        present_timing_enabled && dc.present_timing && gpu.present_timing_fn.is_some();
     if !want_id2 && !want_wait2 && !want_timing {
         return SurfacePresentCaps::default();
     }
@@ -543,8 +547,10 @@ fn query_surface_present_caps(gpu: &Gpu, present_timing_enabled: bool) -> Surfac
     }
     // SAFETY: every chained capabilities struct corresponds to an enabled device extension
     // and `VK_KHR_get_surface_capabilities2` is enabled on the instance.
-    if unsafe { caps2_fn.get_physical_device_surface_capabilities2(gpu.physical, &info, &mut caps2) }
-        .is_err()
+    if unsafe {
+        caps2_fn.get_physical_device_surface_capabilities2(gpu.physical, &info, &mut caps2)
+    }
+    .is_err()
     {
         return SurfacePresentCaps::default();
     }

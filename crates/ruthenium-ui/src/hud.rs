@@ -2463,7 +2463,10 @@ mod tests {
         assert_eq!(
             exp,
             [
-                ("hud/experience_bar_background".into(), [122 + 91, 211, 91, 5]),
+                (
+                    "hud/experience_bar_background".into(),
+                    [122 + 91, 211, 91, 5]
+                ),
                 ("hud/experience_bar_progress".into(), [122, 211, 91, 5]),
             ]
         );

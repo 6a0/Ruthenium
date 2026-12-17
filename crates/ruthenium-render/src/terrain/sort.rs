@@ -187,11 +187,7 @@ impl Sorter {
         for (i, c) in centres.iter().enumerate() {
             let (dx, dy, dz) = (eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]);
             let d2 = dx * dx + (dy * dy + dz * dz);
-            let bits = if d2.is_nan() {
-                0u32
-            } else {
-                !d2.to_bits()
-            };
+            let bits = if d2.is_nan() { 0u32 } else { !d2.to_bits() };
             self.keys.push((u64::from(bits) << 32) | (i as u64));
         }
         self.keys.sort_unstable();
