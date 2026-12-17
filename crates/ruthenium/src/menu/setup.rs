@@ -17,8 +17,9 @@ use crate::account::{Stage as SignInStage, failure_lines};
 const SIGN_IN: f32 = 0.06;
 const SEARCHING: f32 = 0.14;
 const GAME_FILES: (f32, f32) = (0.14, 0.62);
-const REPORTS: (f32, f32) = (0.62, 0.84);
-const EXPORTS: (f32, f32) = (0.84, 0.98);
+const RUNTIME: (f32, f32) = (0.62, 0.68);
+const REPORTS: (f32, f32) = (0.68, 0.86);
+const EXPORTS: (f32, f32) = (0.86, 0.98);
 /// Seconds an uncounted stage is expected to take: its fill nears its end over this.
 const UNCOUNTED: f32 = 4.0;
 /// Seconds the full logo shows before the title comes in around it.
@@ -177,9 +178,12 @@ impl Setup {
                 let progress = job.progress();
                 if progress.stage != self.stage.0 {
                     self.stage = (progress.stage, now);
+                    self.speed = Speed::default();
                 }
                 self.progress = progress;
-                if progress.stage == Stage::Downloading && progress.total > 0 {
+                if matches!(progress.stage, Stage::Downloading | Stage::Runtime)
+                    && progress.total > 0
+                {
                     self.speed.see(now, progress.done);
                 }
                 self.fill = self.fill.max(working_fill(progress, now - self.stage.1));
@@ -314,7 +318,8 @@ impl Setup {
                         view.heading = format!("Looking for Minecraft {id}");
                         view.lines = vec!["In your launchers' folders".into()];
                     }
-                    Stage::Downloading => {
+                    // (Java is the game's to the player: its runtime is more game files.)
+                    Stage::Downloading | Stage::Runtime => {
                         view.heading = "Downloading the game files".into();
                         let p = self.progress;
                         view.lines = vec![if p.total > 0 {
@@ -374,7 +379,10 @@ impl Setup {
                 view.heading = "The download stopped".into();
                 view.lines = vec!["Ruthenium can't reach Mojang's servers.".into()];
                 let p = self.progress;
-                if p.stage == Stage::Downloading && p.done > 0 && p.total > 0 {
+                if matches!(p.stage, Stage::Downloading | Stage::Runtime)
+                    && p.done > 0
+                    && p.total > 0
+                {
                     view.lines.push(format!(
                         "{} of {} MB is here and kept.",
                         megabytes(p.done),
@@ -390,10 +398,22 @@ impl Setup {
             }
             State::NoJava => {
                 view.heading = "Couldn't prepare the game".into();
-                view.lines = vec![
-                    format!("Open Minecraft {id} once in the Minecraft Launcher,"),
-                    "then try again.".into(),
-                ];
+                // Mojang has no Java runtime for some computers (Linux on ARM): there,
+                // Java has to be named.
+                view.lines = if ruthenium_prepare::runtime::platform().is_none() {
+                    vec![
+                        format!(
+                            "Ruthenium needs Java {} on this computer.",
+                            self.request.version.java.major
+                        ),
+                        "Install it, then try again.".into(),
+                    ]
+                } else {
+                    vec![
+                        format!("Open Minecraft {id} once in the Minecraft Launcher,"),
+                        "then try again.".into(),
+                    ]
+                };
                 view.buttons = vec![SetupButton::TryAgain, SetupButton::Quit];
                 view.primary = true;
             }
@@ -494,6 +514,8 @@ fn working_fill(p: Progress, in_stage: std::time::Duration) -> f32 {
         Stage::Downloading => GAME_FILES.0,
         Stage::GameFiles if p.total > 0 => between(GAME_FILES, p.done as f32 / p.total as f32),
         Stage::GameFiles => GAME_FILES.0,
+        Stage::Runtime if p.total > 0 => between(RUNTIME, p.done as f32 / p.total as f32),
+        Stage::Runtime => RUNTIME.0,
         Stage::Reports => between(REPORTS, waited),
         Stage::Exports => between(EXPORTS, waited),
     }
@@ -588,6 +610,8 @@ mod tests {
             working_fill(at(Stage::GameFiles, 0, 10), zero),
             working_fill(at(Stage::GameFiles, 5, 10), zero),
             working_fill(at(Stage::GameFiles, 10, 10), zero),
+            working_fill(at(Stage::Runtime, 0, 10), zero),
+            working_fill(at(Stage::Runtime, 10, 10), zero),
             working_fill(at(Stage::Reports, 0, 0), zero),
             working_fill(at(Stage::Reports, 0, 0), long),
             working_fill(at(Stage::Exports, 0, 0), zero),
@@ -595,7 +619,8 @@ mod tests {
         ];
         assert!(fills.windows(2).all(|w| w[0] <= w[1]), "{fills:?}");
         assert_eq!(fills[2], 0.38);
-        assert!(fills[7] <= EXPORTS.1 && fills[7] > 0.97);
+        let last = *fills.last().unwrap();
+        assert!(last <= EXPORTS.1 && last > 0.97);
     }
 
     #[test]
@@ -646,6 +671,31 @@ mod tests {
         // 10 MB a second.
         let left = speed.left(100_000_000).unwrap();
         assert!((left - 10.0).abs() < 0.01, "{left}");
+    }
+
+    #[test]
+    fn the_runtime_download_reads_as_more_game_files() {
+        let request = Request {
+            version: ruthenium_prepare::supported_version(),
+            cache: PathBuf::from("/nowhere"),
+            env: Default::default(),
+            from: None,
+            java: None,
+            exporters: None,
+            download: None,
+        };
+        let mut setup = Setup::start(request, true);
+        setup.state = State::Working { stopping: false };
+        setup.progress = Progress {
+            stage: Stage::Runtime,
+            done: 40_000_000,
+            total: 116_000_000,
+            from: None,
+        };
+        let view = setup.view();
+        assert_eq!(view.heading, "Downloading the game files");
+        assert_eq!(view.lines, ["40 of 116 MB"]);
+        assert!(!format!("{view:?}").contains("Java"));
     }
 
     #[test]

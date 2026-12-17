@@ -1,8 +1,8 @@
 //! Finding a Java runtime to run the data generator and exporters with.
 //!
-//! Order: an explicit path, Java runtimes the launcher downloaded (Mojang's
-//! own runtime first), `JAVA_HOME`, then `java` on `PATH`. Each candidate is
-//! started once to read its version.
+//! Order: an explicit path, the runtime Ruthenium downloaded ([`crate::runtime`]),
+//! Java runtimes the launcher downloaded (Mojang's own runtime first), `JAVA_HOME`,
+//! then `java` on `PATH`. Each candidate is started once to read its version.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ const JAVA_EXE: &str = if cfg!(windows) { "java.exe" } else { "java" };
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JavaSource {
     Explicit,
+    /// Mojang's runtime, downloaded by Ruthenium.
+    Downloaded,
     Launcher,
     JavaHome,
     Path,
@@ -57,16 +59,23 @@ impl fmt::Display for NoJava {
 
 impl std::error::Error for NoJava {}
 
-/// Finds a runtime. With `explicit`, only that path is tried.
+/// Finds a runtime. With `explicit`, only that path is tried; `downloaded` is the folder
+/// of the runtime Ruthenium downloaded, if any.
 pub fn find_java(
     install: Option<&Install>,
     req: &JavaRequirement,
     explicit: Option<&Path>,
+    downloaded: Option<&Path>,
 ) -> Result<Java, NoJava> {
     let mut candidates: Vec<(PathBuf, JavaSource)> = Vec::new();
     if let Some(p) = explicit {
         candidates.push((p.to_owned(), JavaSource::Explicit));
     } else {
+        if let Some(dir) = downloaded {
+            let mut found = Vec::new();
+            find_java_exes(dir, SEARCH_DEPTH, &mut found);
+            candidates.extend(found.into_iter().map(|p| (p, JavaSource::Downloaded)));
+        }
         if let Some(install) = install {
             let mut found = Vec::new();
             for root in &install.java_roots {

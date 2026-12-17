@@ -27,6 +27,9 @@ use crate::version::GameVersion;
 pub const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 /// Where Mojang keeps the libraries, by Maven path.
 pub const LIBRARIES: &str = "https://libraries.minecraft.net";
+/// Mojang's list of Java runtimes, by platform and component (as the official launcher
+/// reads it).
+pub const RUNTIMES: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 /// Where Mojang keeps the asset files, by hash.
 pub const RESOURCES: &str = "https://resources.download.minecraft.net";
 
@@ -48,6 +51,8 @@ pub struct Source {
     pub libraries: String,
     /// Asset files by hash ([`RESOURCES`]).
     pub resources: String,
+    /// The Java runtime list ([`RUNTIMES`]).
+    pub runtimes: String,
     /// The wait before the second try of a file, doubled for each try after.
     pub retry_wait: Duration,
 }
@@ -58,6 +63,7 @@ impl Source {
             manifest: MANIFEST.into(),
             libraries: LIBRARIES.into(),
             resources: RESOURCES.into(),
+            runtimes: RUNTIMES.into(),
             retry_wait: Duration::from_secs(1),
         }
     }
@@ -113,26 +119,28 @@ pub struct DownloadStats {
 
 /// A file to have: from where, to where, and what it must be.
 #[derive(Debug, Clone)]
-struct Wanted {
-    url: String,
-    dst: PathBuf,
-    sha1: String,
-    size: u64,
+pub(crate) struct Wanted {
+    pub url: String,
+    pub dst: PathBuf,
+    pub sha1: String,
+    pub size: u64,
+    /// To be run (a runtime's programs): marked so on Unix.
+    pub executable: bool,
 }
 
-fn io_err(path: &Path) -> impl FnOnce(io::Error) -> DownloadError + use<> {
+pub(crate) fn io_err(path: &Path) -> impl FnOnce(io::Error) -> DownloadError + use<> {
     let path = path.to_owned();
     move |error| DownloadError::Io { path, error }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 const USER_AGENT: &str = concat!("Ruthenium/", env!("CARGO_PKG_VERSION"));
 
 /// HTTPS with the platform's certificate verifier; a connection that stalls counts as gone.
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
@@ -166,7 +174,7 @@ fn back_off(source: &Source, n: u32, monitor: &Monitor) -> Result<(), DownloadEr
 }
 
 /// A small file (a list, the version's details, the asset index), tried a few times.
-fn get_bytes(
+pub(crate) fn get_bytes(
     agent: &ureq::Agent,
     source: &Source,
     url: &str,
@@ -187,7 +195,7 @@ fn get_bytes(
     Err(DownloadError::Network(last))
 }
 
-fn json(bytes: &[u8], what: &str) -> Result<Value, DownloadError> {
+pub(crate) fn json(bytes: &[u8], what: &str) -> Result<Value, DownloadError> {
     serde_json::from_slice(bytes).map_err(|e| DownloadError::Metadata(format!("{what}: {e}")))
 }
 
@@ -208,6 +216,7 @@ fn fetch(
         && sha1_file(&file.dst).map_err(io_err(&file.dst))? == file.sha1;
     if present {
         monitor.add(file.size as usize);
+        mark_executable(file)?;
         return Ok(false);
     }
     if let Some(parent) = file.dst.parent() {
@@ -224,6 +233,7 @@ fn fetch(
         match result {
             Ok(Ok(())) => {
                 std::fs::rename(&partial, &file.dst).map_err(io_err(&file.dst))?;
+                mark_executable(file)?;
                 return Ok(true);
             }
             Ok(Err(failed)) => {
@@ -246,6 +256,23 @@ fn fetch(
             actual,
         },
     })
+}
+
+/// Lets `file` be run, if it is a program (Unix; elsewhere any file can be).
+fn mark_executable(file: &Wanted) -> Result<(), DownloadError> {
+    #[cfg(unix)]
+    if file.executable {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&file.dst).map_err(io_err(&file.dst))?;
+        let mode = meta.permissions().mode();
+        if mode & 0o111 != 0o111 {
+            std::fs::set_permissions(&file.dst, std::fs::Permissions::from_mode(mode | 0o755))
+                .map_err(io_err(&file.dst))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
 }
 
 /// One try at `file`, into `partial`, counting what comes in.
@@ -338,6 +365,7 @@ fn plan(
         dst: imported.client_jar.clone(),
         sha1: version.client_jar.sha1.into(),
         size: version.client_jar.size,
+        executable: false,
     }];
 
     let artifacts: Vec<&Value> = details["libraries"]
@@ -358,6 +386,7 @@ fn plan(
             dst: imported.libraries.join(lib.rel_path()),
             sha1: lib.sha1.into(),
             size: lib.size,
+            executable: false,
         });
     }
 
@@ -386,6 +415,7 @@ fn plan(
         dst: import::object_path(&imported.assets, &hash),
         sha1: hash,
         size,
+        executable: false,
     }));
     Ok((index, files))
 }
@@ -414,8 +444,22 @@ pub fn download(
         std::fs::rename(&tmp, &index_path).map_err(io_err(&index_path))?;
     }
 
+    let stats = fetch_all(&agent, source, &files, Stage::Downloading, monitor)?;
+    std::fs::write(&marker, imported.key()).map_err(io_err(&marker))?;
+    Ok((imported, stats))
+}
+
+/// Has every one of `files`, a few at once, counting their bytes as `stage`. The first
+/// failure stops the rest; every whole file is kept.
+pub(crate) fn fetch_all(
+    agent: &ureq::Agent,
+    source: &Source,
+    files: &[Wanted],
+    stage: Stage,
+    monitor: &Monitor,
+) -> Result<DownloadStats, DownloadError> {
     let total: u64 = files.iter().map(|f| f.size).sum();
-    monitor.begin(Stage::Downloading, total as usize);
+    monitor.begin(stage, total as usize);
     let next = AtomicUsize::new(0);
     let stats = Mutex::new(DownloadStats::default());
     let failure: Mutex<Option<DownloadError>> = Mutex::new(None);
@@ -423,7 +467,7 @@ pub fn download(
         for _ in 0..WORKERS {
             s.spawn(|| {
                 while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    match fetch(&agent, source, file, monitor) {
+                    match fetch(agent, source, file, monitor) {
                         Ok(downloaded) => {
                             let mut stats = stats.lock().unwrap();
                             if downloaded {
@@ -449,8 +493,7 @@ pub fn download(
     if monitor.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-    std::fs::write(&marker, imported.key()).map_err(io_err(&marker))?;
-    Ok((imported, stats.into_inner().unwrap()))
+    Ok(stats.into_inner().unwrap())
 }
 
 #[cfg(test)]

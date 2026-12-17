@@ -19,6 +19,7 @@ use crate::download::{self, DownloadError, DownloadStats, Source};
 use crate::exporters::{self, Bundle};
 use crate::import::{self, ImportError, ImportStats, Imported};
 use crate::java::{self, Java, NoJava};
+use crate::runtime;
 use crate::version::GameVersion;
 
 /// What a job is busy with, in order.
@@ -31,6 +32,8 @@ pub enum Stage {
     Downloading,
     /// Importing the game files; counted.
     GameFiles,
+    /// Downloading Mojang's Java runtime; counted in bytes.
+    Runtime,
     /// Mojang's data generator.
     Reports,
     /// Ruthenium's exporters.
@@ -136,6 +139,8 @@ pub enum Event<'a> {
     Imported(&'a Imported, Option<ImportStats>),
     /// The game files were downloaded.
     Downloaded(&'a Imported, DownloadStats),
+    /// Mojang's Java runtime was downloaded here.
+    Runtime(&'a std::path::Path),
     Java(&'a Java),
     /// The reports are in place, and whether the generator had to run.
     Reports(bool),
@@ -276,8 +281,27 @@ pub fn run(
     let (need_reports, need_exports) = out_of_date(&imported);
     let java = if need_reports || need_exports {
         go_on()?;
-        let java = java::find_java(install, &version.java, request.java.as_deref())
-            .map_err(Error::NoJava)?;
+        let own = runtime::installed(&request.cache, &version.java);
+        let found = java::find_java(
+            install,
+            &version.java,
+            request.java.as_deref(),
+            own.as_deref(),
+        );
+        // No Java will do: Mojang's runtime, if downloads are allowed and Mojang has one.
+        let download = request
+            .download
+            .as_ref()
+            .filter(|_| request.java.is_none() && runtime::platform().is_some());
+        let java = match (found, download) {
+            (Ok(java), _) => java,
+            (Err(_), Some(source)) => {
+                let dir = runtime::download(&version.java, &request.cache, source, monitor)?;
+                tell(Event::Runtime(&dir));
+                java::find_java(None, &version.java, None, Some(&dir)).map_err(Error::NoJava)?
+            }
+            (Err(no), None) => return Err(Error::NoJava(no)),
+        };
         tell(Event::Java(&java));
         Some(java)
     } else {

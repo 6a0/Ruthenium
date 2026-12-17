@@ -81,8 +81,8 @@ pub fn locate(java_override: Option<&Path>) -> Result<Game, String> {
             version.id
         )
     })?;
-    let java =
-        java::find_java(Some(install), &version.java, java_override).map_err(|e| e.to_string())?;
+    let java = java::find_java(Some(install), &version.java, java_override, None)
+        .map_err(|e| e.to_string())?;
 
     let mut class_path = vec![install.client_jar.clone()];
     class_path.extend(

@@ -148,6 +148,9 @@ pub fn prepare(args: &[String]) -> ExitCode {
                 s.bytes / 1_000_000,
                 s.present
             ),
+            Event::Runtime(dir) => {
+                println!("Java runtime: downloaded to {} ({took:.1?})", dir.display())
+            }
             Event::Java(java) => println!("Java: {} ({})", java.description, java.path.display()),
             Event::Reports(true) => println!("Data generator: done ({took:.1?})"),
             Event::Reports(false) => println!("Data generator: up to date"),

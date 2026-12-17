@@ -83,6 +83,7 @@ impl Server {
             manifest: format!("{}/manifest.json", self.base),
             libraries: format!("{}/maven", self.base),
             resources: format!("{}/resources", self.base),
+            runtimes: format!("{}/runtimes.json", self.base),
             retry_wait: Duration::from_millis(1),
         }
     }
@@ -318,4 +319,102 @@ fn a_stopped_download_says_so() {
     )
     .unwrap_err();
     assert!(matches!(err, DownloadError::Cancelled), "{err}");
+}
+
+/// A runtime made up for the test, served as Mojang serves one for this computer.
+fn serve_runtime(server: &Server) -> Option<JavaRequirement> {
+    let platform = crate::runtime::platform()?;
+    let b = &server.base;
+    let java: &[u8] = b"#!/bin/sh\necho java\n";
+    let lib: &[u8] = b"a shared library";
+    let mut files = format!(
+        r#""bin": {{"type": "directory"}},
+        "bin/java": {{"type": "file", "executable": true, "downloads": {{"raw":
+            {{"sha1": "{}", "size": {}, "url": "{b}/rt/java"}}}}}},
+        "lib/libjava.so": {{"type": "file", "executable": false, "downloads": {{"raw":
+            {{"sha1": "{}", "size": {}, "url": "{b}/rt/lib"}}}}}}"#,
+        sha1_hex(java),
+        java.len(),
+        sha1_hex(lib),
+        lib.len()
+    );
+    if cfg!(unix) {
+        files.push_str(
+            r#", "legal/java.base/LICENSE": {"type": "link", "target": "../../lib/libjava.so"}"#,
+        );
+    }
+    let manifest = format!(r#"{{"files": {{{files}}}}}"#);
+    let list = format!(
+        r#"{{"{platform}": {{"java-runtime-test": [{{"manifest":
+            {{"sha1": "{}", "size": {}, "url": "{b}/rt/manifest.json"}}}}]}}}}"#,
+        sha1_hex(manifest.as_bytes()),
+        manifest.len()
+    );
+    server.put("/runtimes.json", list.into_bytes());
+    server.put("/rt/manifest.json", manifest.into_bytes());
+    server.put("/rt/java", java.to_vec());
+    server.put("/rt/lib", lib.to_vec());
+    Some(JavaRequirement {
+        component: "java-runtime-test",
+        major: 25,
+    })
+}
+
+#[test]
+fn the_runtime_lands_with_its_programs_runnable_and_its_links() {
+    let server = Server::start();
+    let Some(req) = serve_runtime(&server) else {
+        return; // Mojang has no runtime for this computer.
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("game");
+    assert_eq!(crate::runtime::installed(&cache, &req), None);
+    let monitor = Monitor::default();
+    let dir = crate::runtime::download(&req, &cache, &server.source(), &monitor).unwrap();
+    assert_eq!(crate::runtime::installed(&cache, &req), Some(dir.clone()));
+    assert_eq!(monitor.progress().stage, Stage::Runtime);
+    let java = dir.join("bin/java");
+    assert!(java.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode();
+        assert_eq!(mode(&java) & 0o111, 0o111);
+        assert_eq!(mode(&dir.join("lib/libjava.so")) & 0o111, 0);
+        let link = dir.join("legal/java.base/LICENSE");
+        assert_eq!(std::fs::read(&link).unwrap(), b"a shared library");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    // Again: nothing is downloaded, and the link is left as it is.
+    crate::runtime::download(&req, &cache, &server.source(), &Monitor::default()).unwrap();
+    assert_eq!(server.asked("/rt/java"), 1);
+}
+
+#[test]
+fn a_runtime_naming_a_file_outside_its_folder_is_refused() {
+    let server = Server::start();
+    let Some(req) = serve_runtime(&server) else {
+        return;
+    };
+    let platform = crate::runtime::platform().unwrap();
+    let manifest = br#"{"files": {"../escape": {"type": "directory"}}}"#.to_vec();
+    let list = format!(
+        r#"{{"{platform}": {{"java-runtime-test": [{{"manifest":
+            {{"sha1": "{}", "url": "{}/rt/manifest.json"}}}}]}}}}"#,
+        sha1_hex(&manifest),
+        server.base
+    );
+    server.put("/runtimes.json", list.into_bytes());
+    server.put("/rt/manifest.json", manifest);
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("game");
+    let err =
+        crate::runtime::download(&req, &cache, &server.source(), &Monitor::default()).unwrap_err();
+    assert!(matches!(err, DownloadError::Metadata(_)), "{err}");
+    assert!(!cache.join("runtime/escape").exists());
 }
