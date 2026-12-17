@@ -210,6 +210,11 @@ impl std::fmt::Debug for Window {
 }
 
 impl Window {
+    /// SDL's window, for the dialogs.
+    pub(crate) fn raw(&self) -> *mut SDL_Window {
+        self.raw
+    }
+
     /// The drawable size in pixels (not points): what the swapchain must match.
     pub fn pixel_size(&self) -> (u32, u32) {
         let (mut w, mut h) = (0, 0);
