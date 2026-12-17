@@ -136,13 +136,18 @@ With no command, opens the game window. Options:
   --screenshot <file>    write the window to a PNG, then quit (development); runs
                          on the default settings unless --data-dir is given
   --screenshot-burst <folder>
-                         in a world, write a frame into the folder several times a
-                         second, numbered in order (development)
+                         in a world or the first-run setup, write a frame into the
+                         folder several times a second, numbered in order
+                         (development)
   --screenshot-resize <WxH>
                          with --screenshot: resize the window first, and capture the
                          first frame at the new size
   --data-dir <folder>    Ruthenium's data folder (accounts, servers, settings in
                          config/client.toml); default: the per-user one
+  --game-from <folder>   where the first-run setup looks for Minecraft's files: a
+                         launcher's folder, instead of the usual ones
+  --no-setup             no first-run setup, even if the game files aren't prepared
+                         (development)
   --join <address>       join this server at once (development)
   --server-packs <prompt|enabled|disabled>
                          with --join: the server's Server Resource Packs setting, in

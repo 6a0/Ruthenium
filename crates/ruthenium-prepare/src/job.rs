@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use crate::datagen::{self, StepError};
-use crate::discover::{self, Candidate, Env, Install};
+use crate::discover::{self, Candidate, Env, Install, Launcher};
 use crate::exporters::{self, Bundle};
 use crate::import::{self, ImportError, ImportStats, Imported};
 use crate::java::{self, Java, NoJava};
@@ -39,6 +39,8 @@ pub struct Progress {
     pub stage: Stage,
     pub done: usize,
     pub total: usize,
+    /// The launcher the files come from, once one is chosen.
+    pub from: Option<Launcher>,
 }
 
 /// Shared between a job and whoever watches it.
@@ -63,11 +65,20 @@ impl Monitor {
     }
 
     pub(crate) fn begin(&self, stage: Stage, total: usize) {
-        *self.progress.lock().unwrap_or_else(PoisonError::into_inner) = Progress {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        *progress = Progress {
             stage,
             done: 0,
             total,
+            from: progress.from,
         };
+    }
+
+    fn using(&self, launcher: Launcher) {
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .from = Some(launcher);
     }
 
     pub(crate) fn advance(&self) {
@@ -265,7 +276,13 @@ impl Job {
         let shared = monitor.clone();
         let thread = std::thread::Builder::new()
             .name("prepare".into())
-            .spawn(move || run(&request, &shared, &mut |_| {}))?;
+            .spawn(move || {
+                run(&request, &shared, &mut |event| {
+                    if let Event::Using(install) = event {
+                        shared.using(install.launcher);
+                    }
+                })
+            })?;
         Ok(Job {
             monitor,
             thread: Some(thread),

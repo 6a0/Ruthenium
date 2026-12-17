@@ -22,6 +22,7 @@ pub mod pause;
 pub mod search;
 pub mod servers;
 pub mod settings;
+pub mod setup;
 pub mod symbol;
 pub mod toast;
 pub mod transition;
@@ -48,6 +49,7 @@ pub use settings::{
     ControlSpec, EditKey, Impact, RowWhen, SectionSpec, SettingSpec, SettingTooltip, SettingsEvent,
     SettingsScreen, step_for,
 };
+pub use setup::{SetupButton, SetupScreen, SetupView};
 pub use symbol::{Symbol, SymbolSheet};
 pub use transition::{MenuLook, MenuTransition};
 
@@ -207,6 +209,11 @@ impl ShapeList {
 
     pub fn shapes(&self) -> &[Shape] {
         &self.shapes
+    }
+
+    /// The shape added last, to change it.
+    pub(crate) fn last_mut(&mut self) -> Option<&mut Shape> {
+        self.shapes.last_mut()
     }
 
     /// Multiplies the opacity of every shape so far by `k`.
@@ -413,6 +420,8 @@ pub enum Action {
     CustomDialog,
     /// The title's way to Ruthenium Options (the Game Menu's is `Settings`).
     RutheniumOptions,
+    /// The setup: the client opens the system's folder picker.
+    ChooseFolder,
 }
 
 /// A pill button.

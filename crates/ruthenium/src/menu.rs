@@ -34,7 +34,8 @@ use ruthenium_ui::modern::servers::IconHit;
 use ruthenium_ui::modern::{
     AccountView, AccountsScreen, Action, BedScreen, ButtonStates, Centre, Ease, EditKey, Field,
     FormButton, FormScreen, FormSpec, Key, MenuTransition, OptionsSpec, OptionsWindow, PauseScreen,
-    Presence, SettingsEvent, ShapeList, Symbol, SymbolSheet, TitleScreen, UiScale, WEIGHTS,
+    Presence, SettingsEvent, SetupScreen, ShapeList, Symbol, SymbolSheet, TitleScreen, UiScale,
+    WEIGHTS,
 };
 use ruthenium_ui::scale::GuiScale;
 use ruthenium_ui::text::{
@@ -78,6 +79,7 @@ mod packs_screen;
 mod playtime;
 mod readouts;
 mod server_icon;
+mod setup;
 pub use dialog::dialog_summary;
 pub use mods::{hud_profiles_dir, profile_stem_ok};
 pub use packs::{prompt_lines, toast_lines};
@@ -114,6 +116,8 @@ const SCANCODE_KP_ENTER: u32 = 88;
 const MAX_STEP: f32 = 0.1;
 /// Time constant of the menus' fade-in once their text and logo are on the GPU.
 const APPEAR_TAU: f32 = 0.09;
+/// The title's buttons coming in after the setup.
+const TITLE_REVEAL_TAU: f32 = 0.16;
 /// Settings are saved once they have stayed put this long (a slider being dragged
 /// changes many times), on leaving the Settings screen, and at exit.
 const SAVE_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
@@ -379,6 +383,8 @@ const CYCLE: usize = 0;
 
 enum Screen {
     Title,
+    /// The first-run setup: the game files are prepared before anything else ([`setup`]).
+    Setup,
     Servers,
     Accounts,
     Settings,
@@ -486,6 +492,13 @@ pub struct Menu {
     title: Option<TitleScreen>,
     /// The title screen's buttons: pointer, focus and motion (kept across layouts).
     title_states: ButtonStates,
+    /// The first-run setup while it runs, and its screen once laid out.
+    setup: Option<setup::Setup>,
+    setup_screen: Option<SetupScreen>,
+    /// The setup has just finished: the client starts what needs the game files.
+    game_files_ready: bool,
+    /// The title's buttons coming in around the logo after the setup.
+    title_reveal: Option<Ease>,
     screen: Screen,
     /// The server list, while it or one of its forms shows.
     servers: Option<Servers>,
@@ -840,6 +853,10 @@ impl Menu {
             scale: None,
             title: None,
             title_states: ButtonStates::new(0),
+            setup: None,
+            setup_screen: None,
+            game_files_ready: false,
+            title_reveal: None,
             screen: Screen::Title,
             servers: None,
             servers_path,
@@ -1397,6 +1414,43 @@ impl Menu {
     }
 
     /// Lets the menus join servers.
+    /// Shows the first-run setup, preparing what `request` asks for, before the title.
+    pub fn start_setup(&mut self, request: ruthenium_prepare::job::Request) {
+        self.setup = Some(setup::Setup::start(request));
+        self.screen = Screen::Setup;
+    }
+
+    /// The setup shows, or the title is still coming in after it.
+    pub fn setup_showing(&self) -> bool {
+        matches!(self.screen, Screen::Setup) || self.title_reveal.is_some()
+    }
+
+    /// The setup has finished since the client last asked: the game files are there now.
+    pub fn take_game_files_ready(&mut self) -> bool {
+        std::mem::take(&mut self.game_files_ready)
+    }
+
+    /// Where the folder picker for the setup starts.
+    pub fn setup_folder_hint(&self) -> Option<PathBuf> {
+        self.setup.as_ref().and_then(setup::Setup::folder_hint)
+    }
+
+    /// The player chose `folder` for the setup to look in.
+    pub fn setup_use_folder(&mut self, folder: PathBuf) {
+        if let Some(s) = &mut self.setup {
+            s.use_folder(folder);
+        }
+    }
+
+    /// A setup button: carries it out, or says what the client must do.
+    fn setup_press(&mut self, i: usize) -> Option<Action> {
+        let button = self.setup_screen.as_ref()?.button(i)?;
+        match self.setup.as_mut()?.press(button)? {
+            setup::Ask::ChooseFolder => Some(Action::ChooseFolder),
+            setup::Ask::Quit => Some(Action::Quit),
+        }
+    }
+
     pub fn set_joiner(&mut self, mut joiner: Joiner) {
         self.apply_font_options();
         // (The game's language is read from the start, on a thread.)
@@ -2440,6 +2494,9 @@ impl Menu {
         }
         self.applied_reduce_motion = Some(still);
         self.title_states.set_reduce_motion(still);
+        if let Some(s) = &mut self.setup_screen {
+            s.set_reduce_motion(still);
+        }
         if let Some(s) = &mut self.servers {
             s.screen.states.set_reduce_motion(still);
             s.screen.list.set_reduce_motion(still);
@@ -2499,7 +2556,11 @@ impl Menu {
         if title.controls() != self.title_states.len() {
             self.title_states = ButtonStates::new(title.controls());
         }
+        let logo = title.logo;
         self.title = Some(title);
+        if let Some(s) = &mut self.setup_screen {
+            s.layout(scale, &self.fonts, logo);
+        }
         if let Some(s) = &mut self.servers {
             s.layout(scale, &self.fonts);
         }
@@ -3342,6 +3403,24 @@ impl Menu {
                 let i = self.title_states.key(key, down)?;
                 self.title.as_ref()?.action(i)
             }
+            Screen::Setup => {
+                if escape {
+                    if let Some(s) = &mut self.setup {
+                        s.escape();
+                    }
+                    return None;
+                }
+                let key = match scancode {
+                    SCANCODE_DOWN | SCANCODE_RIGHT => Some(Key::Next),
+                    SCANCODE_UP | SCANCODE_LEFT => Some(Key::Previous),
+                    SCANCODE_RETURN | SCANCODE_KP_ENTER | SCANCODE_SPACE if !repeat => {
+                        Some(Key::Activate)
+                    }
+                    _ => nav,
+                }?;
+                let i = self.setup_screen.as_mut()?.states.key(key, down)?;
+                return self.setup_press(i);
+            }
             Screen::Accounts => {
                 let screen = self.accounts_screen.as_mut()?;
                 match scancode {
@@ -3773,6 +3852,17 @@ impl Menu {
                     let i = self.title_states.mouse_up(hit)?;
                     title.action(i)
                 }
+            }
+            Screen::Setup => {
+                let screen = self.setup_screen.as_mut()?;
+                let hit = screen.hit(ux, uy);
+                if down {
+                    screen.states.mouse_down(hit);
+                    return None;
+                }
+                let i = screen.states.mouse_up(hit)?;
+                self.clicks += 1;
+                return self.setup_press(i);
             }
             Screen::Accounts => {
                 let screen = self.accounts_screen.as_mut()?;
@@ -4277,7 +4367,35 @@ impl Menu {
             b.states.hover(hit);
             b.states.update(dt);
         }
+        let mut setup_finished = false;
         match &mut self.screen {
+            Screen::Setup => {
+                if let Some(setup) = &mut self.setup {
+                    setup.poll(now);
+                    let screen = self.setup_screen.get_or_insert_with(|| {
+                        let logo = self.title.as_ref().map_or(
+                            ruthenium_ui::modern::Rect {
+                                x: 0.5 * scale.width,
+                                y: 0.3 * scale.height,
+                                w: 0.0,
+                                h: 0.0,
+                            },
+                            |t| t.logo,
+                        );
+                        let mut s = SetupScreen::new(scale, &self.fonts, logo);
+                        s.set_reduce_motion(self.settings.settings.reduce_motion);
+                        s.jump_fill(setup.fill());
+                        s
+                    });
+                    screen.show(&self.fonts, &setup.view());
+                    screen.set_fill(setup.fill());
+                    let hit = pointer.and_then(|(x, y)| screen.hit(x, y));
+                    screen.states.hover(hit);
+                    screen.update(dt);
+                    screen.draw(&mut self.shapes, &mut self.text, atlas, logo);
+                    setup_finished = setup.finished(now) && screen.fill() >= 0.999;
+                }
+            }
             // The Game Menu on its way out: nothing of it is there to be clicked.
             Screen::Game if self.transition.menu_shows() && self.pause.is_some() => {
                 if let Some(p) = &mut self.pause {
@@ -4366,6 +4484,8 @@ impl Menu {
                 let hit = pointer.and_then(|(x, y)| title.hit(x, y));
                 self.title_states.hover(hit);
                 self.title_states.update(dt);
+                let (shapes_from, text_from) =
+                    (self.shapes.shapes().len(), self.text.quads().len());
                 title.draw(
                     &mut self.shapes,
                     &mut self.text,
@@ -4374,6 +4494,19 @@ impl Menu {
                     face,
                     &self.title_states,
                 );
+                // After the setup: all but the logo comes in around it.
+                if let Some(reveal) = &mut self.title_reveal {
+                    if self.settings.settings.reduce_motion {
+                        reveal.value = 1.0;
+                    }
+                    reveal.step(1.0, dt, TITLE_REVEAL_TAU, TITLE_REVEAL_TAU);
+                    let after_logo = shapes_from + usize::from(logo.is_some());
+                    self.shapes.fade_from(after_logo, reveal.value);
+                    self.text.fade_from(text_from, reveal.value);
+                    if reveal.value >= 1.0 {
+                        self.title_reveal = None;
+                    }
+                }
             }
             Screen::Servers => {
                 if let Some(s) = &mut self.servers {
@@ -4417,6 +4550,13 @@ impl Menu {
                 form.update(dt);
                 form.draw(&mut self.shapes, &mut self.text, atlas);
             }
+        }
+        if setup_finished {
+            self.setup = None;
+            self.setup_screen = None;
+            self.screen = Screen::Title;
+            self.game_files_ready = true;
+            self.title_reveal = Some(Ease::default());
         }
         // The system toasts, where the toast manager has them.
         if let Some(atlas) = atlas

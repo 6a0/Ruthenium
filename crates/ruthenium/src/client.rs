@@ -119,6 +119,10 @@ pub struct Options {
     pub screenshot_after: Duration,
     /// Ruthenium's data folder (default: the per-user one): accounts, servers.
     pub data_dir: Option<std::path::PathBuf>,
+    /// Where the setup looks for the game files instead of the launchers' usual folders.
+    pub game_from: Option<std::path::PathBuf>,
+    /// Development: no setup screen, even when the game files aren't prepared.
+    pub no_setup: bool,
     /// The server list file (default: `servers.dat` in Ruthenium's data folder).
     pub servers_file: Option<std::path::PathBuf>,
     /// Development: the HUD profile's file, whatever the data folder (pictures of the
@@ -364,6 +368,8 @@ impl Options {
             screenshot_burst: None,
             screenshot_after: Duration::ZERO,
             data_dir: None,
+            game_from: None,
+            no_setup: false,
             servers_file: None,
             hud_profile: None,
             screen: None,
@@ -719,6 +725,8 @@ impl Options {
                 "--exercise-reloads" => o.exercise_reloads = true,
                 "--adapter-report" => o.adapter_report = Some(value("a file")?.into()),
                 "--data-dir" => o.data_dir = Some(value("a folder")?.into()),
+                "--game-from" => o.game_from = Some(value("a folder")?.into()),
+                "--no-setup" => o.no_setup = true,
                 "--join" => o.join = Some(value("a server address")?),
                 "--rejoin-address" => o.rejoin_address = Some(value("a server address")?),
                 "--server-packs" => {
@@ -1251,6 +1259,24 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         settings,
         ruthenium_prepare::default_cache_dir(&env),
     );
+    // The first run: the game files are prepared before the title shows. Not for
+    // benchmarks, nor pictures on the defaults (they have no data folder of their own).
+    if let Some(d) = data_dir
+        .as_ref()
+        .filter(|_| kept && !opts.no_setup && reload_data.is_none())
+    {
+        let request = ruthenium_prepare::job::Request {
+            version: ruthenium_prepare::supported_version(),
+            cache: d.join("game"),
+            env: env.clone(),
+            from: opts.game_from.clone(),
+            java: None,
+            exporters: None,
+        };
+        if ruthenium_prepare::job::prepared(&request).is_none() {
+            menu.start_setup(request);
+        }
+    }
     crate::menu::load_unifont(data_dir.as_ref().map(|d| d.join("game")));
     menu.set_command_history(data_dir.as_ref().map(|d| d.join("command_history.txt")));
     // The HUD's modules are off unless a profile says otherwise: none is read where
@@ -1314,7 +1340,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     let started_epoch_ms =
         crate::route::epoch_ms().saturating_sub(started.elapsed().as_millis() as u64);
-    let audio = crate::sound::start(
+    let mut audio = crate::sound::start(
         &opts.sound,
         data_dir.as_ref().map(|d| d.join("game")),
         menu.settings().sound.volumes(),
@@ -2026,7 +2052,29 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         for action in actions {
             match action {
                 Action::Quit => quit = true,
+                Action::ChooseFolder => window.choose_folder(menu.setup_folder_hint().as_deref()),
                 other => eprintln!("[ruthenium] {other:?}: not there yet"),
+            }
+        }
+        match ruthenium_platform::take_chosen_folder() {
+            Some(ruthenium_platform::Chosen::Folder(folder)) => menu.setup_use_folder(folder),
+            Some(ruthenium_platform::Chosen::Failed(e)) => {
+                eprintln!("[ruthenium] no folder picker: {e}");
+            }
+            Some(ruthenium_platform::Chosen::Cancelled) | None => {}
+        }
+        // The setup has prepared the game files: what reads them starts again.
+        if menu.take_game_files_ready() {
+            let game = data_dir.as_ref().map(|d| d.join("game"));
+            crate::menu::load_unifont(game.clone());
+            audio = crate::sound::start(&opts.sound, game.clone(), menu.settings().sound.volumes());
+            let mut joiner =
+                crate::join::Joiner::new(game, ruthenium_prepare::default_cache_dir(&env));
+            joiner.set_sound(audio.handle());
+            joiner.start_services_keys();
+            menu.set_joiner(joiner);
+            if let Some(mut engine) = audio.handle().lock() {
+                engine.music_start_with(menu.settings().sound.music_frequency);
             }
         }
         // Checked here, not after the frame: a minimised window never gets that far.
@@ -2471,8 +2519,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 });
                 burst.1 += 1;
             }
-            if menu.in_world()
-                && renderer.world_ready()
+            if (menu.in_world() && renderer.world_ready() || menu.setup_showing())
                 && burst
                     .0
                     .is_none_or(|at| at.elapsed() >= Duration::from_millis(120))
