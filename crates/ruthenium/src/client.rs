@@ -1034,6 +1034,10 @@ pub fn run(opts: &Options, started: Instant) -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("ruthenium: {e}");
+            // (The window is gone by now: the dialog shows alone.)
+            if let Some(c) = e.downcast_ref::<crate::cannot_draw::CannotDraw>() {
+                c.tell();
+            }
             ExitCode::FAILURE
         }
     }
@@ -1409,9 +1413,12 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut applied: Settings = menu.settings().clone();
     let mut applied_settings_rev = menu.settings_revision();
     let mut last_keys_ptr: usize = 0;
-    let mut platform = Platform::init(env!("CARGO_PKG_VERSION"))?;
+    let mut platform = Platform::init(env!("CARGO_PKG_VERSION"))
+        .map_err(crate::cannot_draw::CannotDraw::platform)?;
     menu.set_key_names(Box::new(ruthenium_platform::key_name));
-    let window = platform.create_window("Ruthenium", opts.window_size.0, opts.window_size.1)?;
+    let window = platform
+        .create_window("Ruthenium", opts.window_size.0, opts.window_size.1)
+        .map_err(crate::cannot_draw::CannotDraw::window)?;
     // A fullscreen request waiting for the window manager: what was asked, and when.
     let mut fullscreen_pending: Option<(bool, Instant)> = None;
     // When the occlusion probe last asked for a frame.
@@ -1436,7 +1443,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             texture_slots: opts.texture_slots,
             texture_table: opts.texture_table,
         },
-    )?;
+    )
+    .map_err(crate::cannot_draw::CannotDraw::gpu)?;
     {
         let c = gpu.caps();
         eprintln!(
@@ -1490,7 +1498,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         window.pixel_size(),
         policy(applied.vsync),
         cache_dir.as_deref(),
-    )?;
+    )
+    .map_err(|e| crate::cannot_draw::CannotDraw::gpu(Box::new(e)))?;
     let device_local_bytes: u64 = renderer
         .gpu()
         .memory_report()

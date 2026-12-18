@@ -101,7 +101,7 @@ impl Platform {
             }
             // A null path leaves the choice to SDL (its hint, then the system's loader).
             if !SDL_Vulkan_LoadLibrary(bundled.as_ref().map_or(ptr::null(), |p| p.as_ptr())) {
-                let e = Error::sdl("SDL_Vulkan_LoadLibrary");
+                let e = Error::sdl(crate::VULKAN_LOAD);
                 SDL_Quit();
                 return Err(e);
             }

@@ -7,6 +7,7 @@
 mod account;
 mod assets_cmd;
 mod auth_cmd;
+mod cannot_draw;
 mod client;
 mod connect_cmd;
 mod controls;

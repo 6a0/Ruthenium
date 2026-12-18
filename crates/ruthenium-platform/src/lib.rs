@@ -27,7 +27,7 @@ pub use relocate::signed_like;
 pub use relocate::{Moved, clear_download_mark, copy_program, downloads_folder, move_program};
 pub use shell::{
     EntryValue, Link, ask, desktop_folder, link_target, remove_after_exit, remove_uninstall_entry,
-    set_uninstall_entry, uninstall_entry_text, write_link,
+    set_uninstall_entry, show_error, uninstall_entry_text, write_link,
 };
 pub use sleep::{Sleeper, next_deadline};
 pub use window::{DEFAULT_SIZE, Platform, Window};
@@ -88,6 +88,9 @@ fn file_url(path: &Path) -> String {
     url
 }
 
+/// The call that loads Vulkan, as errors name it.
+const VULKAN_LOAD: &str = "SDL_Vulkan_LoadLibrary";
+
 /// An SDL call failed.
 #[derive(Debug)]
 pub struct Error {
@@ -96,6 +99,11 @@ pub struct Error {
 }
 
 impl Error {
+    /// SDL found no Vulkan loader: the computer has no Vulkan driver.
+    pub fn vulkan_missing(&self) -> bool {
+        self.what == VULKAN_LOAD
+    }
+
     /// Takes SDL's message for the call that just failed.
     fn sdl(what: &'static str) -> Self {
         // SAFETY: SDL_GetError always returns a valid NUL-terminated string (possibly empty).
@@ -129,5 +137,20 @@ mod tests {
             "file:///home/a%20b/.minecraft/resourcepacks"
         );
         assert_eq!(file_url(Path::new("/x/é#?")), "file:///x/%C3%A9%23%3F");
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failed_vulkan_load_reads_as_no_vulkan() {
+        let e = |what| Error {
+            what,
+            detail: String::new(),
+        };
+        assert!(e(VULKAN_LOAD).vulkan_missing());
+        assert!(!e("SDL_Init(VIDEO)").vulkan_missing());
     }
 }

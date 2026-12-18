@@ -20,6 +20,33 @@ pub fn desktop_folder() -> Option<PathBuf> {
     named.filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
+/// Says `message` in the system's error dialog, with one button to close it. An error if
+/// no dialog could show (no display). Works before the window and without one.
+pub fn show_error(title: &str, message: &str) -> Result<(), String> {
+    use sdl3_sys::messagebox::*;
+    let text = |s: &str| CString::new(s).map_err(|e| e.to_string());
+    let (title, message) = (text(title)?, text(message)?);
+    // SAFETY: both strings are NUL-terminated and outlive the call; no parent window.
+    let shown = unsafe {
+        SDL_ShowSimpleMessageBox(
+            SDL_MESSAGEBOX_ERROR,
+            title.as_ptr(),
+            message.as_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if shown {
+        Ok(())
+    } else {
+        // SAFETY: SDL_GetError always returns a valid NUL-terminated string.
+        Err(
+            unsafe { std::ffi::CStr::from_ptr(sdl3_sys::error::SDL_GetError()) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
 /// Asks `message` in the system's dialog with `buttons` left to right; `default` is the
 /// one Enter presses, `cancel` the one Escape does. The button pressed, or `None` if the
 /// dialog was closed; an error if no dialog could show (no display). Works before the
