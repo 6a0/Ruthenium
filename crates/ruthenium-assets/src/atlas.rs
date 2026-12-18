@@ -1032,6 +1032,7 @@ pub fn sprite_uv(
 
 /// Loads, stitches and composes one atlas from the resource stack.
 pub fn build(res: &Resources, def: &AtlasDef, opts: &AtlasOptions) -> Result<Atlas, AtlasError> {
+    crate::workers::prepare();
     let mut warnings = Vec::new();
     let loaders = collect(res, def, &mut warnings)?;
     let mut jobs: Vec<(Id, Loader<'_>)> = vec![(missing_id(), Loader::Missing)];
@@ -1196,6 +1197,7 @@ pub fn build(res: &Resources, def: &AtlasDef, opts: &AtlasOptions) -> Result<Atl
 
 /// Builds every atlas, in parallel.
 pub fn build_all(res: &Resources, opts: &AtlasOptions) -> Vec<Result<Atlas, AtlasError>> {
+    crate::workers::prepare();
     ATLASES.par_iter().map(|d| build(res, d, opts)).collect()
 }
 

@@ -30,6 +30,7 @@ pub mod particle;
 pub mod resources;
 pub mod skin;
 pub mod stitch;
+pub mod workers;
 pub mod zip;
 
 pub use animation::{AtlasAnimations, anim_bit, anim_mask_contains};

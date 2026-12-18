@@ -963,6 +963,7 @@ impl Rendered {
         let mut todo = glyphs.to_vec();
         todo.sort_unstable();
         todo.dedup();
+        ruthenium_assets::workers::prepare();
         Rendered(
             todo.into_par_iter()
                 .map(|k| (k, render_glyph(fonts, k)))
