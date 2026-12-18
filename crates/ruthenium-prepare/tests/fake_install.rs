@@ -197,7 +197,9 @@ fn rejects_what_does_not_match_the_pins() {
 
     std::fs::remove_file(root.join("libraries").join(LIB_PATH)).unwrap();
     match discover::check(Launcher::Prism, &root, v) {
-        Err(Rejection::MissingLibraries(names)) => assert_eq!(names, ["org.example:lib:1.0"]),
+        Err(Rejection::MissingLibraries { names, .. }) => {
+            assert_eq!(names, ["org.example:lib:1.0"])
+        }
         other => panic!("{other:?}"),
     }
     put(&root.join("libraries").join(LIB_PATH), LIB);

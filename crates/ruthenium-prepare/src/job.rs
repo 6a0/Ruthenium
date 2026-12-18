@@ -252,7 +252,13 @@ pub fn run(
         },
     };
     go_on()?;
-    let install = discover::first_install(&found);
+    // With downloads allowed, a launcher short of some files still gives what it has.
+    let install = discover::first_install(&found).or_else(|| {
+        request
+            .download
+            .as_ref()
+            .and_then(|_| discover::partial_install(&found))
+    });
     if let Some(install) = install {
         tell(Event::Using(install));
     }
@@ -262,11 +268,28 @@ pub fn run(
             tell(Event::Imported(&imported, None));
             imported
         }
-        (None, Some(install)) => {
-            let (imported, stats) = import::import(install, version, &request.cache, monitor)?;
-            tell(Event::Imported(&imported, Some(stats)));
-            imported
-        }
+        (None, Some(install)) => match &request.download {
+            None => {
+                let (imported, stats) = import::import(install, version, &request.cache, monitor)?;
+                tell(Event::Imported(&imported, Some(stats)));
+                imported
+            }
+            // What the launcher lacks comes from Mojang; the rest is its.
+            Some(source) => {
+                let (imported, stats) =
+                    import::import_what_is_there(install, version, &request.cache, monitor)?;
+                tell(Event::Imported(&imported, Some(stats)));
+                if stats.missing == 0 {
+                    imported
+                } else {
+                    go_on()?;
+                    let (imported, stats) =
+                        download::download(version, &request.cache, source, monitor)?;
+                    tell(Event::Downloaded(&imported, stats));
+                    imported
+                }
+            }
+        },
         (None, None) => match request.download.as_ref().filter(|_| request.from.is_none()) {
             Some(source) => {
                 let (imported, stats) =

@@ -206,15 +206,21 @@ enum Failed {
 }
 
 /// Has `file` at its place: already there, or downloaded. True if it was downloaded.
+/// Whether `file` is in place, whole and with the right hash.
+fn is_present(file: &Wanted) -> Result<bool, DownloadError> {
+    Ok(
+        std::fs::metadata(&file.dst).is_ok_and(|m| m.is_file() && m.len() == file.size)
+            && sha1_file(&file.dst).map_err(io_err(&file.dst))? == file.sha1,
+    )
+}
+
 fn fetch(
     agent: &ureq::Agent,
     source: &Source,
     file: &Wanted,
     monitor: &Monitor,
 ) -> Result<bool, DownloadError> {
-    let present = std::fs::metadata(&file.dst).is_ok_and(|m| m.is_file() && m.len() == file.size)
-        && sha1_file(&file.dst).map_err(io_err(&file.dst))? == file.sha1;
-    if present {
+    if is_present(file)? {
         monitor.add(file.size as usize);
         mark_executable(file)?;
         return Ok(false);
@@ -444,9 +450,55 @@ pub fn download(
         std::fs::rename(&tmp, &index_path).map_err(io_err(&index_path))?;
     }
 
-    let stats = fetch_all(&agent, source, &files, Stage::Downloading, monitor)?;
+    // What is there already (from a launcher, or an earlier try) isn't counted as to come.
+    let (present, missing) = split_present(&files, monitor)?;
+    let mut stats = fetch_all(&agent, source, &missing, Stage::Downloading, monitor)?;
+    stats.present += present;
     std::fs::write(&marker, imported.key()).map_err(io_err(&marker))?;
     Ok((imported, stats))
+}
+
+/// How many of `files` are in place with the right hash, and the others, checked a few
+/// at once.
+fn split_present(
+    files: &[Wanted],
+    monitor: &Monitor,
+) -> Result<(usize, Vec<Wanted>), DownloadError> {
+    let next = AtomicUsize::new(0);
+    let missing: Mutex<Vec<(usize, Wanted)>> = Mutex::new(Vec::new());
+    let failure: Mutex<Option<DownloadError>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(file) = files.get(i) else { break };
+                    if monitor.is_cancelled() {
+                        break;
+                    }
+                    match is_present(file) {
+                        Ok(true) => {}
+                        Ok(false) => missing.lock().unwrap().push((i, file.clone())),
+                        Err(e) => {
+                            failure.lock().unwrap().get_or_insert(e);
+                            next.store(usize::MAX / 2, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = failure.into_inner().unwrap() {
+        return Err(e);
+    }
+    if monitor.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    let mut missing = missing.into_inner().unwrap();
+    // In the order planned (the game first), whichever thread found them.
+    missing.sort_by_key(|(i, _)| *i);
+    let missing: Vec<Wanted> = missing.into_iter().map(|(_, f)| f).collect();
+    Ok((files.len() - missing.len(), missing))
 }
 
 /// Has every one of `files`, a few at once, counting their bytes as `stage`. The first

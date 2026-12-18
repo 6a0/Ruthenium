@@ -239,6 +239,125 @@ fn the_files_land_where_an_import_puts_them_and_a_second_run_downloads_nothing()
     assert_eq!(server.asked("/client.jar"), 1);
 }
 
+fn put(path: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn only_what_is_missing_is_downloaded_and_counted() {
+    let server = Server::start();
+    let version = serve_version(&server);
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("game");
+    let imported = Imported::at(version, &cache);
+    put(&imported.client_jar, CLIENT);
+    put(
+        &imported.libraries.join("org/example/lib/1.0/lib-1.0.jar"),
+        LIB,
+    );
+    put(&object(&cache, SOUND), SOUND);
+    let monitor = Monitor::default();
+    let (_, stats) = download(version, &cache, &server.source(), &monitor).unwrap();
+    assert_eq!((stats.downloaded, stats.present), (2, 3));
+    let rest = OLDER.len() + LANG.len();
+    assert_eq!(stats.bytes, rest as u64);
+    let p = monitor.progress();
+    assert_eq!((p.stage, p.done, p.total), (Stage::Downloading, rest, rest));
+    assert_eq!(server.asked("/client.jar"), 0);
+    assert!(import::open(version, &cache).is_some());
+}
+
+/// A launcher that fetched the version after Mojang republished a library has the newer
+/// one; one that never played it may lack some sounds. With downloads allowed, its files
+/// are used and only the rest comes from Mojang; without, it is still not used.
+#[test]
+fn a_launcher_short_of_some_files_gives_the_rest_and_only_those_are_downloaded() {
+    use crate::job::{Error, Event, Request};
+    let server = Server::start();
+    let version = serve_version(&server);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".minecraft");
+    put(&root.join("versions/9.9/9.9.jar"), CLIENT);
+    put(&root.join("libraries/org/example/lib/1.0/lib-1.0.jar"), LIB);
+    put(
+        &root.join("libraries/org/example/older/1.1/older-1.1.jar"),
+        b"new",
+    );
+    let index = server.files.lock().unwrap().bytes["/index.json"].clone();
+    put(&root.join("assets/indexes/99.json"), &index);
+    // (The objects folder is laid out as the cache's.)
+    put(&object(&root, SOUND), SOUND);
+    let cache = tmp.path().join("game");
+    let mut request = Request {
+        version,
+        cache: cache.clone(),
+        env: Default::default(),
+        from: Some(root.clone()),
+        // None there: the preparation stops after the files.
+        java: Some(tmp.path().join("no-java")),
+        exporters: None,
+        download: None,
+    };
+
+    let err = crate::job::run(&request, &Monitor::default(), &mut |_| {}).unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err}");
+    assert!(import::open(version, &cache).is_none());
+
+    // What it has goes in, and isn't marked complete.
+    let found = crate::discover::search_folder(&root, version);
+    let partial = crate::discover::partial_install(&found).unwrap();
+    let (_, stats) =
+        import::import_what_is_there(partial, version, &cache, &Monitor::default()).unwrap();
+    assert_eq!(stats.missing, 2);
+    assert!(import::open(version, &cache).is_none());
+
+    // Offline: what the launcher has is in, but not marked complete.
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/manifest.json", l.local_addr().unwrap())
+    };
+    request.download = Some(Source {
+        manifest: closed,
+        ..server.source()
+    });
+    let err = crate::job::run(&request, &Monitor::default(), &mut |_| {}).unwrap_err();
+    assert!(
+        matches!(err, Error::Download(DownloadError::Network(_))),
+        "{err}"
+    );
+    assert!(Imported::at(version, &cache).client_jar.is_file());
+    assert!(import::open(version, &cache).is_none());
+
+    request.download = Some(server.source());
+    let mut told = Vec::new();
+    let err = crate::job::run(&request, &Monitor::default(), &mut |e| {
+        told.push(match e {
+            Event::Using(_) => "using",
+            Event::Imported(_, Some(s)) if s.missing == 2 => "imported, 2 missing",
+            Event::Imported(..) => "imported",
+            Event::Downloaded(_, s) if s.downloaded == 2 => "downloaded 2",
+            Event::Downloaded(..) => "downloaded",
+            _ => "later",
+        })
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::NoJava(_)), "{err}");
+    assert_eq!(told[..3], ["using", "imported, 2 missing", "downloaded 2"]);
+    assert!(import::open(version, &cache).is_some());
+    for (path, asked) in [
+        ("/client.jar", 0),
+        ("/libraries/lib-1.0.jar", 0),
+        ("/maven/org/example/older/1.0/older-1.0.jar", 1),
+    ] {
+        assert_eq!(server.asked(path), asked, "{path}");
+    }
+    let h = sha1_hex(LANG);
+    assert_eq!(server.asked(&format!("/resources/{}/{h}", &h[..2])), 1);
+    let h = sha1_hex(SOUND);
+    assert_eq!(server.asked(&format!("/resources/{}/{h}", &h[..2])), 0);
+}
+
 #[test]
 fn a_file_that_fails_a_few_times_is_tried_again() {
     let server = Server::start();

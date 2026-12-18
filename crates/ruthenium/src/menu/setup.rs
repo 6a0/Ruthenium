@@ -814,7 +814,7 @@ fn launcher_rows(candidates: &[Candidate], id: &str) -> Vec<(String, String)> {
             Some(Rejection::NoClientJar) => format!("No {id}"),
             Some(Rejection::NoAssetIndex(_)) => format!("Play {id} once"),
             Some(Rejection::ClientJarMismatch { .. }) => format!("{id} is modified"),
-            Some(Rejection::AssetIndexMismatch { .. } | Rejection::MissingLibraries(_)) => {
+            Some(Rejection::AssetIndexMismatch { .. } | Rejection::MissingLibraries { .. }) => {
                 "Files missing".to_owned()
             }
             Some(Rejection::Io { .. }) => "Can't read it".to_owned(),

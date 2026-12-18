@@ -270,8 +270,12 @@ pub enum Rejection {
         path: PathBuf,
         why: IndexError,
     },
-    /// Class-path libraries missing or of the wrong size.
-    MissingLibraries(Vec<&'static str>),
+    /// Class-path libraries missing or of the wrong size. The rest is there: with
+    /// downloads allowed, the install still gives what it has ([`partial_install`]).
+    MissingLibraries {
+        names: Vec<&'static str>,
+        install: Box<Install>,
+    },
     Io {
         path: PathBuf,
         error: io::Error,
@@ -300,7 +304,7 @@ impl fmt::Display for Rejection {
                     path.display()
                 )
             }
-            Rejection::MissingLibraries(names) => {
+            Rejection::MissingLibraries { names, .. } => {
                 write!(f, "{} libraries missing: {}", names.len(), names.join(", "))
             }
             Rejection::Io { path, error } => write!(f, "{}: {error}", path.display()),
@@ -375,18 +379,21 @@ pub fn check(launcher: Launcher, root: &Path, version: &GameVersion) -> Result<I
         })
         .map(|lib| lib.name)
         .collect();
-    if !missing.is_empty() {
-        return Err(Rejection::MissingLibraries(missing));
-    }
-
-    Ok(Install {
+    let install = Install {
         launcher,
         root: root.to_owned(),
         client_jar,
         libraries: layout.libraries,
         assets: layout.assets,
         java_roots: layout.java_roots,
-    })
+    };
+    if !missing.is_empty() {
+        return Err(Rejection::MissingLibraries {
+            names: missing,
+            install: Box::new(install),
+        });
+    }
+    Ok(install)
 }
 
 /// Checks every folder in `roots`, in order.
@@ -438,4 +445,18 @@ pub fn search_folder(folder: &Path, version: &GameVersion) -> Vec<Candidate> {
 /// The first verified install among the candidates.
 pub fn first_install(candidates: &[Candidate]) -> Option<&Install> {
     candidates.iter().find_map(|c| c.outcome.as_ref().ok())
+}
+
+/// The install that has everything but some libraries, the fewest missing (the first of
+/// equals): a launcher that fetched the version after Mojang republished one of its
+/// libraries has the newer one, not the pinned one.
+pub fn partial_install(candidates: &[Candidate]) -> Option<&Install> {
+    candidates
+        .iter()
+        .filter_map(|c| match &c.outcome {
+            Err(Rejection::MissingLibraries { names, install }) => Some((names.len(), &**install)),
+            _ => None,
+        })
+        .min_by_key(|&(n, _)| n)
+        .map(|(_, install)| install)
 }

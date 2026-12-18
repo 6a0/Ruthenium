@@ -106,6 +106,9 @@ pub struct ImportStats {
     pub present: usize,
     /// Distinct asset objects in the index.
     pub objects: usize,
+    /// Not in the launcher's folder ([`import_what_is_there`] only): the import is not
+    /// complete until a download has them.
+    pub missing: usize,
 }
 
 #[derive(Debug)]
@@ -254,6 +257,28 @@ pub fn import(
     cache: &Path,
     monitor: &Monitor,
 ) -> Result<(Imported, ImportStats), ImportError> {
+    import_with(install, version, cache, monitor, false)
+}
+
+/// Imports what `install` has of the game files, leaving out the libraries and asset
+/// objects it lacks (`ImportStats::missing` counts them) for a download to bring. The
+/// import is marked complete only if nothing was left out.
+pub fn import_what_is_there(
+    install: &Install,
+    version: &GameVersion,
+    cache: &Path,
+    monitor: &Monitor,
+) -> Result<(Imported, ImportStats), ImportError> {
+    import_with(install, version, cache, monitor, true)
+}
+
+fn import_with(
+    install: &Install,
+    version: &GameVersion,
+    cache: &Path,
+    monitor: &Monitor,
+    missing_ok: bool,
+) -> Result<(Imported, ImportStats), ImportError> {
     let imported = Imported::at(version, cache);
     let mut stats = ImportStats::default();
     let mut count = |p: Placed| match p {
@@ -286,11 +311,13 @@ pub fn import(
             return Err(ImportError::Cancelled);
         }
         let rel = lib.rel_path();
-        count(place(
-            &install.libraries.join(&rel),
-            &imported.libraries.join(&rel),
-            lib.sha1,
-        )?);
+        let src = install.libraries.join(&rel);
+        if missing_ok && std::fs::metadata(&src).map_or(true, |m| m.len() != lib.size) {
+            stats.missing += 1;
+            monitor.advance();
+            continue;
+        }
+        count(place(&src, &imported.libraries.join(&rel), lib.sha1)?);
         monitor.advance();
     }
 
@@ -337,7 +364,7 @@ pub fn import(
         return Err(ImportError::Cancelled);
     }
     let mut missing = missing.into_inner().unwrap();
-    if !missing.is_empty() {
+    if !missing.is_empty() && !missing_ok {
         missing.sort();
         return Err(ImportError::MissingObjects {
             missing: missing.len(),
@@ -350,6 +377,10 @@ pub fn import(
     stats.copied += copied;
     stats.present += present;
     stats.objects = objects.len();
+    stats.missing += missing.len();
+    if stats.missing > 0 {
+        return Ok((imported, stats));
+    }
 
     let marker = imported.dir.join(MARKER);
     std::fs::write(&marker, import_key(version)).map_err(io_err(&marker))?;
