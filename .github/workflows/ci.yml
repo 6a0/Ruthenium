@@ -238,7 +238,7 @@ jobs:
         with:
           name: ruthenium-exporters
           path: target/java
-      - run: cargo build --release -p ruthenium --features ruthenium/sdl-static,ruthenium/bundled-exporters
+      - run: cargo build --release -p ruthenium --features ruthenium/sdl-static,ruthenium/self-install
       - name: Check the binary for the dev-offline marker
         run: |
           if grep -q -a RUTHENIUM-DEV-OFFLINE-BUILD target/release/ruthenium; then

@@ -1,9 +1,11 @@
-//! The first-run setup in the menus: signing in first when there is no account (so the
-//! game is known to be owned), then the preparation runs as a [`Job`] while the setup
-//! screen shows how far it is, and what to do when it can't go on.
+//! The first-run setup in the menus: installing first when the downloaded program was
+//! started ([`crate::install`]), signing in when there is no account (so the game is known
+//! to be owned), then the preparation runs as a [`Job`] while the setup screen shows how
+//! far it is, and what to do when it can't go on.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ruthenium_auth::AuthError;
 use ruthenium_prepare::discover::{Candidate, Launcher, Rejection};
@@ -12,8 +14,11 @@ use ruthenium_prepare::job::{Error, Job, Progress, Request, Stage};
 use ruthenium_ui::modern::{SetupButton, SetupView};
 
 use crate::account::{Stage as SignInStage, failure_lines};
+use crate::install::{Installed, Older, Plan, VERSION};
 
-/// Where each stage takes the logo's fill: from, to. Signing in comes before the files.
+/// Where each stage takes the logo's fill: from, to. The offer to install shows the logo
+/// full; installing empties it, and it fills from there. Signing in comes before the files.
+const INSTALLING: f32 = 0.03;
 const SIGN_IN: f32 = 0.06;
 const SEARCHING: f32 = 0.14;
 const GAME_FILES: (f32, f32) = (0.14, 0.62);
@@ -24,9 +29,47 @@ const EXPORTS: (f32, f32) = (0.86, 0.98);
 const UNCOUNTED: f32 = 4.0;
 /// Seconds the full logo shows before the title comes in around it.
 const HOLD: f32 = 0.35;
+/// Installing takes a moment; it shows at least this long, so it doesn't flash.
+const INSTALLING_SHOWS: Duration = Duration::from_millis(900);
+
+/// The offer to install, before anything else.
+#[derive(Debug, Clone)]
+pub struct Offer {
+    pub plan: Plan,
+    /// The folder it goes in, as the screen says it.
+    pub folder: String,
+}
+
+/// What installing can add, each a switch on the offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    AppMenu,
+    Desktop,
+    /// Started outside Downloads: the file goes too, rather than a copy being made.
+    RemoveOriginal,
+}
+
+impl Choice {
+    fn label(self) -> &'static str {
+        match self {
+            Choice::AppMenu if cfg!(windows) => "Add to Start menu",
+            Choice::AppMenu => "Add to app menu",
+            Choice::Desktop => "Desktop shortcut",
+            Choice::RemoveOriginal => "Delete this file after",
+        }
+    }
+}
 
 #[derive(Debug)]
 enum State {
+    /// Offering to install (or to update an older version).
+    Install,
+    Installing {
+        since: Instant,
+        work: Option<JoinHandle<Result<Installed, String>>>,
+    },
+    /// Why installing failed.
+    InstallFailed(String),
     /// Signing in before anything else: how far (none: not started).
     SignIn(Option<SignInStage>),
     Working {
@@ -114,6 +157,13 @@ pub struct Setup {
     /// The fill shown last, kept when the work stops.
     fill: f32,
     speed: Speed,
+    /// The offer to install, and its switches.
+    offer: Option<Offer>,
+    choices: Vec<(Choice, bool)>,
+    installed: Option<Installed>,
+    /// Sign in after installing; the game files were already prepared.
+    sign_in: bool,
+    prepared: bool,
 }
 
 impl Setup {
@@ -127,11 +177,111 @@ impl Setup {
             progress: Progress::default(),
             fill: if sign_in { SIGN_IN } else { SEARCHING },
             speed: Speed::default(),
+            offer: None,
+            choices: Vec::new(),
+            installed: None,
+            sign_in,
+            prepared: false,
         };
         if !sign_in {
             setup.run();
         }
         setup
+    }
+
+    /// Offers to install first; then signs in if `sign_in` and prepares what `request`
+    /// asks for, unless the game files are `prepared` already.
+    pub fn install_first(request: Request, sign_in: bool, prepared: bool, offer: Offer) -> Setup {
+        let mut choices = Vec::new();
+        // An update keeps the shortcuts there are; macOS has the Applications folder.
+        if offer.plan.older.is_none() && !cfg!(target_os = "macos") {
+            choices.push((Choice::AppMenu, true));
+            choices.push((Choice::Desktop, false));
+            if !offer.plan.in_downloads {
+                choices.push((Choice::RemoveOriginal, false));
+            }
+        }
+        Setup {
+            request,
+            job: None,
+            state: State::Install,
+            stage: (Stage::Searching, Instant::now()),
+            progress: Progress::default(),
+            fill: INSTALLING,
+            speed: Speed::default(),
+            offer: Some(offer),
+            choices,
+            installed: None,
+            sign_in,
+            prepared,
+        }
+    }
+
+    /// Flips switch `k` of the offer.
+    pub fn toggle(&mut self, k: usize) {
+        if let (State::Install, Some((_, on))) = (&self.state, self.choices.get_mut(k)) {
+            *on = !*on;
+        }
+    }
+
+    fn chosen(&self, choice: Choice) -> bool {
+        self.choices.iter().any(|&(c, on)| c == choice && on)
+    }
+
+    /// Installed by this setup: where, and whether the started file went.
+    pub fn installed(&self) -> Option<&Installed> {
+        self.installed.as_ref()
+    }
+
+    fn begin_install(&mut self) {
+        let Some(offer) = &self.offer else { return };
+        let plan = offer.plan.clone();
+        let remove = self.chosen(Choice::RemoveOriginal);
+        self.fill = INSTALLING;
+        self.state = match std::thread::Builder::new()
+            .name("install".into())
+            .spawn(move || crate::install::install(&plan, remove))
+        {
+            Ok(work) => State::Installing {
+                since: Instant::now(),
+                work: Some(work),
+            },
+            Err(e) => State::InstallFailed(format!("no thread to install with: {e}")),
+        };
+    }
+
+    /// Installed or not, on to signing in and the game files.
+    fn after_install(&mut self, now: Instant) {
+        if self.prepared {
+            self.state = State::Done(now);
+        } else if self.sign_in {
+            self.fill = SIGN_IN;
+            self.state = State::SignIn(None);
+        } else {
+            self.run();
+        }
+    }
+
+    /// Takes in how installing went, once it has shown long enough.
+    fn poll_install(&mut self, now: Instant) {
+        let State::Installing { since, work } = &mut self.state else {
+            return;
+        };
+        if now < *since + INSTALLING_SHOWS || !work.as_ref().is_some_and(JoinHandle::is_finished) {
+            return;
+        }
+        match work.take().map(JoinHandle::join) {
+            Some(Ok(Ok(done))) => {
+                eprintln!("[ruthenium] installed at {}", done.at.display());
+                self.installed = Some(done);
+                self.after_install(now);
+            }
+            Some(Ok(Err(e))) => {
+                eprintln!("[ruthenium] install: {e}");
+                self.state = State::InstallFailed(e);
+            }
+            _ => self.state = State::InstallFailed("installing stopped unexpectedly".into()),
+        }
     }
 
     /// Follows the sign-in on the accounts thread: `stage` is the sign-in in progress, if
@@ -172,6 +322,7 @@ impl Setup {
 
     /// Takes in how far the job is, or how it ended.
     pub fn poll(&mut self, now: Instant) {
+        self.poll_install(now);
         let Some(job) = &mut self.job else { return };
         match job.poll() {
             None => {
@@ -217,7 +368,7 @@ impl Setup {
     /// How full the logo is.
     pub fn fill(&self) -> f32 {
         match self.state {
-            State::Done(_) => 1.0,
+            State::Done(_) | State::Install => 1.0,
             _ => self.fill,
         }
     }
@@ -229,6 +380,34 @@ impl Setup {
 
     /// Carries out a button: the client does what is returned.
     pub fn press(&mut self, button: SetupButton) -> Option<Ask> {
+        match (&self.state, button) {
+            (State::Install, SetupButton::Install | SetupButton::Update)
+            | (State::InstallFailed(_), SetupButton::TryAgain) => {
+                self.begin_install();
+                return None;
+            }
+            (State::Install, SetupButton::OpenInstalled) => {
+                let to = &self.offer.as_ref()?.plan.to;
+                return match crate::install::open_installed(to, None) {
+                    Ok(()) => Some(Ask::Quit),
+                    Err(e) => {
+                        self.state = State::InstallFailed(e);
+                        None
+                    }
+                };
+            }
+            (State::InstallFailed(_), SetupButton::PlayWithoutInstalling) => {
+                self.after_install(Instant::now());
+                return None;
+            }
+            (State::Install | State::InstallFailed(_), SetupButton::Exit | SetupButton::Quit) => {
+                return Some(Ask::Quit);
+            }
+            (State::Install | State::Installing { .. } | State::InstallFailed(_), _) => {
+                return None;
+            }
+            _ => {}
+        }
         if let State::SignIn(shown) = &self.state {
             let device = matches!(
                 shown,
@@ -252,7 +431,12 @@ impl Setup {
                 SetupButton::Continue
                 | SetupButton::ChooseFolder
                 | SetupButton::DownloadInstead
-                | SetupButton::UseLauncherFiles => None,
+                | SetupButton::UseLauncherFiles
+                | SetupButton::Install
+                | SetupButton::Update
+                | SetupButton::OpenInstalled
+                | SetupButton::Exit
+                | SetupButton::PlayWithoutInstalling => None,
             };
         }
         match button {
@@ -307,6 +491,22 @@ impl Setup {
         let id = self.request.version.id;
         let mut view = SetupView::default();
         match &self.state {
+            State::Install => self.offer_view(&mut view),
+            State::Installing { .. } => {
+                view.heading = "Installing".into();
+                view.working = true;
+            }
+            State::InstallFailed(why) => {
+                view.heading = "Couldn't install Ruthenium".into();
+                view.lines = vec!["Trying again usually works.".into()];
+                view.buttons = vec![
+                    SetupButton::TryAgain,
+                    SetupButton::PlayWithoutInstalling,
+                    SetupButton::Quit,
+                ];
+                view.primary = true;
+                view.footnote = Some(short(why, 90));
+            }
             State::SignIn(stage) => sign_in_view(stage.as_ref(), &mut view),
             State::Working { stopping } => {
                 view.working = !stopping;
@@ -346,6 +546,7 @@ impl Setup {
                     }
                 }
             }
+            State::Done(_) if self.prepared => view.heading = "Ruthenium is installed".into(),
             State::Done(_) => {
                 view.heading = format!("Preparing Minecraft {id}");
                 view.lines = vec!["Done".into()];
@@ -430,6 +631,45 @@ impl Setup {
             }
         }
         view
+    }
+}
+
+impl Setup {
+    /// The offer to install: Install with its switches, or Update over an older version.
+    fn offer_view(&self, view: &mut SetupView) {
+        let Some(offer) = &self.offer else { return };
+        view.primary = true;
+        match &offer.plan.older {
+            None => {
+                view.buttons = vec![SetupButton::Install, SetupButton::Exit];
+                view.switches = self
+                    .choices
+                    .iter()
+                    .map(|&(c, on)| (c.label().to_owned(), on))
+                    .collect();
+                view.corners = [
+                    Some(format!("Ruthenium {VERSION}")),
+                    Some(format!("Installs to {}", offer.folder)),
+                ];
+            }
+            Some(older) => {
+                view.heading = "Update Ruthenium?".into();
+                view.lines = vec![match older {
+                    Older::Version(v) => format!("You have {v}. This file is {VERSION}."),
+                    Older::Unknown => {
+                        format!("An older version is installed. This file is {VERSION}.")
+                    }
+                }];
+                view.buttons = vec![
+                    SetupButton::Update,
+                    SetupButton::OpenInstalled,
+                    SetupButton::Exit,
+                ];
+                if let Older::Version(v) = older {
+                    view.other_version = Some(v.clone());
+                }
+            }
+        }
     }
 }
 
@@ -696,6 +936,121 @@ mod tests {
         assert_eq!(view.heading, "Downloading the game files");
         assert_eq!(view.lines, ["40 of 116 MB"]);
         assert!(!format!("{view:?}").contains("Java"));
+    }
+
+    fn offer_in(dir: &std::path::Path, in_downloads: bool, older: Option<Older>) -> Offer {
+        let from = dir.join("download");
+        std::fs::write(&from, "a program").unwrap();
+        Offer {
+            plan: Plan {
+                from,
+                to: dir.join("bin").join("ruthenium"),
+                in_downloads,
+                older,
+                preview: false,
+            },
+            folder: "~/bin".into(),
+        }
+    }
+
+    fn request_in(dir: &std::path::Path) -> Request {
+        Request {
+            version: ruthenium_prepare::supported_version(),
+            cache: dir.join("game"),
+            env: Default::default(),
+            from: Some(dir.join("no-launcher")),
+            java: None,
+            exporters: None,
+            download: None,
+        }
+    }
+
+    /// Polls until the screen's heading is `heading`.
+    fn until(setup: &mut Setup, heading: &str) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while setup.view().heading != heading {
+            assert!(Instant::now() < end, "{}", setup.view().heading);
+            std::thread::sleep(Duration::from_millis(20));
+            setup.poll(Instant::now());
+        }
+    }
+
+    #[test]
+    fn the_offer_installs_then_signs_in_with_the_logo_refilling() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer = offer_in(dir.path(), false, None);
+        let mut setup = Setup::install_first(request_in(dir.path()), true, false, offer);
+        let view = setup.view();
+        assert_eq!(view.buttons, [SetupButton::Install, SetupButton::Exit]);
+        assert_eq!(setup.fill(), 1.0);
+        if cfg!(target_os = "macos") {
+            assert!(view.switches.is_empty());
+        } else {
+            let names: Vec<_> = view
+                .switches
+                .iter()
+                .map(|(n, on)| (n.as_str(), *on))
+                .collect();
+            assert_eq!(
+                names[1..],
+                [
+                    ("Desktop shortcut", false),
+                    ("Delete this file after", false)
+                ]
+            );
+            // The original goes too.
+            setup.toggle(2);
+            assert!(setup.view().switches[2].1);
+        }
+        assert!(view.corners[1].as_ref().unwrap().ends_with("~/bin"));
+        assert_eq!(setup.press(SetupButton::Install), None);
+        assert_eq!(setup.view().heading, "Installing");
+        assert_eq!(setup.fill(), INSTALLING);
+        // Pressing again while it works does nothing.
+        assert_eq!(setup.press(SetupButton::Install), None);
+        until(&mut setup, "Sign in with Microsoft");
+        assert_eq!(setup.fill(), SIGN_IN);
+        let done = setup.installed().unwrap();
+        assert_eq!(std::fs::read(&done.at).unwrap(), b"a program");
+        assert_eq!(done.original_removed, !cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn a_failed_install_can_be_tried_again_or_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut offer = offer_in(dir.path(), true, None);
+        offer.plan.from = dir.path().join("gone");
+        // Prepared already, no sign-in: past the install it is done.
+        let mut setup = Setup::install_first(request_in(dir.path()), false, true, offer);
+        setup.press(SetupButton::Install);
+        until(&mut setup, "Couldn't install Ruthenium");
+        assert!(setup.view().footnote.is_some());
+        setup.press(SetupButton::TryAgain);
+        assert_eq!(setup.view().heading, "Installing");
+        until(&mut setup, "Couldn't install Ruthenium");
+        setup.press(SetupButton::PlayWithoutInstalling);
+        assert!(matches!(setup.state, State::Done(_)));
+        assert_eq!(setup.view().heading, "Ruthenium is installed");
+        assert_eq!(setup.installed(), None);
+    }
+
+    #[test]
+    fn an_older_version_is_offered_an_update_without_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer = offer_in(dir.path(), true, Some(Older::Version("0.9.2".into())));
+        let mut setup = Setup::install_first(request_in(dir.path()), false, false, offer);
+        let view = setup.view();
+        assert_eq!(view.heading, "Update Ruthenium?");
+        assert_eq!(
+            view.lines,
+            [format!("You have 0.9.2. This file is {VERSION}.")]
+        );
+        assert_eq!(view.other_version.as_deref(), Some("0.9.2"));
+        assert!(view.switches.is_empty());
+        assert_eq!(setup.press(SetupButton::Exit), Some(Ask::Quit));
+        // Not signing in, files not prepared: updated, it looks for them.
+        setup.press(SetupButton::Update);
+        until(&mut setup, "Where is your launcher?");
     }
 
     #[test]

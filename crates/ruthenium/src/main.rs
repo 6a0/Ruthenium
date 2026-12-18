@@ -13,6 +13,7 @@ mod controls;
 mod game_files;
 mod ingame;
 mod input_script;
+mod install;
 mod join;
 mod language;
 mod local_packs;

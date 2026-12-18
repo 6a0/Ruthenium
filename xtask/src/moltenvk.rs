@@ -131,7 +131,7 @@ fn bundle(root: &Path, args: &[String]) -> Result<PathBuf, String> {
                 "-p",
                 "ruthenium",
                 "--features",
-                "bundled-exporters",
+                "self-install",
             ]))?;
             root.join("target/release/ruthenium")
         }

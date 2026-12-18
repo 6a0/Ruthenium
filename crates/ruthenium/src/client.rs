@@ -131,8 +131,14 @@ pub struct Options {
     /// Development: start on this menu screen (`servers`, `add`, `direct`, `delete`,
     /// `accounts`, `sign-in`, `code`, `sign-in-failed`, `sign-out`, `settings`, `language`,
     /// `language-page`; during the first-run setup, its sign-in at `setup-sign-in`,
-    /// `setup-code`, `setup-sign-in-failed` or `setup-no-game`).
+    /// `setup-code`, `setup-sign-in-failed` or `setup-no-game`; the offer to install at
+    /// `install`, `install-outside` (started outside Downloads) or `install-update`,
+    /// which install nothing).
     pub screen: Option<String>,
+    /// Started with no arguments, as a player starts it: a release build may offer to
+    /// install itself ([`crate::install`]). Development: `RUTHENIUM_AS_STARTED=1` counts
+    /// any start as one, to check the installer with `--input` and `--screenshot`.
+    pub bare: bool,
     /// Development: the game's language for this run (`--language de_de`), as if chosen.
     pub language: Option<String>,
     /// Development: select this server (or account) in the list, or focus this setting.
@@ -371,6 +377,7 @@ impl Options {
             data_dir: None,
             game_from: None,
             no_setup: false,
+            bare: args.is_empty() || std::env::var_os("RUTHENIUM_AS_STARTED").is_some(),
             servers_file: None,
             hud_profile: None,
             screen: None,
@@ -1191,6 +1198,31 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     profiling::tracy_client::Client::start();
 
     let env = ruthenium_prepare::discover::Env::from_process();
+    // The downloaded program: installs itself, or opens the copy already installed.
+    let mut install_offer = None;
+    if cfg!(feature = "self-install") && opts.bare {
+        match crate::install::check(&env) {
+            crate::install::Start::Run => {}
+            crate::install::Start::Offer(plan) => install_offer = Some(plan),
+            crate::install::Start::OpenInstalled { installed, remove } => {
+                match crate::install::open_installed(&installed, remove.as_deref()) {
+                    Ok(()) => return Ok(ExitCode::SUCCESS),
+                    Err(e) => eprintln!("[ruthenium] couldn't open the installed copy: {e}"),
+                }
+            }
+        }
+    }
+    // Development: the offer's screens, installing nothing.
+    if let Some(kind) = opts
+        .screen
+        .as_deref()
+        .and_then(|n| n.strip_prefix("install"))
+    {
+        install_offer = Some(crate::install::preview_plan(
+            &env,
+            kind.trim_start_matches('-'),
+        ));
+    }
     // --exercise-reloads writes none of the user's files: without --data-dir it runs on
     // a folder of its own (removed when the run ends), reading only the game files of
     // the per-user one.
@@ -1277,8 +1309,18 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             download: (!cfg!(feature = "dev-offline"))
                 .then(ruthenium_prepare::download::Source::mojang),
         };
-        if ruthenium_prepare::job::prepared(&request).is_none() {
-            menu.start_setup(request);
+        let prepared = ruthenium_prepare::job::prepared(&request).is_some();
+        match install_offer {
+            Some(plan) => {
+                let folder = crate::install::place_shown(&plan.to, &env);
+                menu.start_setup_install(
+                    request,
+                    crate::menu::SetupOffer { plan, folder },
+                    prepared,
+                );
+            }
+            None if !prepared => menu.start_setup(request),
+            None => {}
         }
     }
     crate::menu::load_unifont(data_dir.as_ref().map(|d| d.join("game")));
@@ -1756,7 +1798,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     // --screenshot-burst: when the last frame was asked for, and how many are written.
     let mut burst: (Option<Instant>, u32) = (None, 0);
     let mut text_shown: Option<Instant> = None;
-    let mut start_screen = opts.screen.clone();
+    let mut start_screen = opts.screen.clone().filter(|n| !n.starts_with("install"));
     let mut packs_screen = opts.packs_screen;
     let mut start_join = opts.join.clone();
     // --rejoin-after: when to leave and join again next, and how many times are left.

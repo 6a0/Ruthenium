@@ -1,6 +1,7 @@
 //! The first-run setup screen. The logo is the progress bar: it stays where the title
 //! screen has it and fills from the bottom while stars stream out from behind it. Below it
-//! are a heading, a line or two, sometimes a list (the launchers searched), and buttons.
+//! are a heading, a line or two, sometimes a list (the launchers searched), buttons, and
+//! sometimes switches (what installing adds); small words can sit in the bottom corners.
 //!
 //! The screen shows only what it is given ([`SetupView`]); the client does the work.
 
@@ -28,6 +29,12 @@ pub enum SetupButton {
     GetMinecraft,
     DownloadInstead,
     UseLauncherFiles,
+    Install,
+    Update,
+    /// Opens the version already installed ([`SetupView::other_version`]).
+    OpenInstalled,
+    Exit,
+    PlayWithoutInstalling,
 }
 
 impl SetupButton {
@@ -48,6 +55,19 @@ impl SetupButton {
             SetupButton::GetMinecraft => "Get Minecraft",
             SetupButton::DownloadInstead => "Download Instead",
             SetupButton::UseLauncherFiles => "Use a Launcher's Files",
+            SetupButton::Install => "Install",
+            SetupButton::Update => "Update",
+            SetupButton::OpenInstalled => "Open Installed",
+            SetupButton::Exit => "Exit",
+            SetupButton::PlayWithoutInstalling => "Play Without Installing",
+        }
+    }
+
+    /// Its label on a screen saying `view`.
+    fn label_in(self, view: &SetupView) -> String {
+        match (self, &view.other_version) {
+            (SetupButton::OpenInstalled, Some(v)) => format!("Open {v}"),
+            _ => crate::lang::label(self.label()).into_owned(),
         }
     }
 }
@@ -69,6 +89,12 @@ pub struct SetupView {
     pub footnote: Option<String>,
     /// Work is going on: the stars stream.
     pub working: bool,
+    /// Switches under the buttons: what each says, and whether it is on.
+    pub switches: Vec<(String, bool)>,
+    /// Small faint words in the bottom-left and bottom-right corners.
+    pub corners: [Option<String>; 2],
+    /// The version [`SetupButton::OpenInstalled`] opens.
+    pub other_version: Option<String>,
 }
 
 const HEADING_SIZE: f32 = 27.0;
@@ -93,6 +119,21 @@ const BUTTON_GAP: f32 = 12.0;
 const BUTTON_PAD: f32 = 24.0;
 /// Kept clear at the window's top and bottom.
 const MARGIN: f32 = 20.0;
+/// The switches: their column's width, a row's height, the gap above them.
+const SWITCHES_W: f32 = 250.0;
+const SWITCH_ROW_H: f32 = 40.0;
+const SWITCHES_GAP: f32 = 22.0;
+const SWITCH_SIZE: f32 = 15.0;
+const TRACK_W: f32 = 40.0;
+const TRACK_H: f32 = 23.0;
+const KNOB_INSET: f32 = 3.0;
+const TRACK_OFF: [f32; 4] = [0.75, 0.80, 1.0, 0.18];
+const KNOB: [f32; 4] = [0.97, 0.98, 1.0, 1.0];
+/// Seconds for a switch to slide over.
+const SWITCH_TAU: f32 = 0.06;
+/// The corners' words: their size and distance from the window's edges.
+const CORNER_SIZE: f32 = 13.0;
+const CORNER_INSET: f32 = 16.0;
 /// The smallest logo a low window shrinks it to.
 const LOGO_LEAST: f32 = 64.0;
 const LIST_TINT: [f32; 4] = [0.08, 0.07, 0.12, 0.55];
@@ -143,6 +184,11 @@ pub struct SetupScreen {
     buttons: Vec<Rect>,
     labels: Vec<Text>,
     footnote: Option<(Text, f32)>,
+    /// A row per switch, its words, and how far it shows on (0 to 1).
+    switch_rows: Vec<Rect>,
+    switch_labels: Vec<Text>,
+    switch_shown: Vec<super::Ease>,
+    corners: [Option<Text>; 2],
     /// What the words and buttons cover, which the stars keep out of.
     words: Rect,
     fill: super::Ease,
@@ -178,6 +224,10 @@ impl SetupScreen {
             buttons: Vec::new(),
             labels: Vec::new(),
             footnote: None,
+            switch_rows: Vec::new(),
+            switch_labels: Vec::new(),
+            switch_shown: Vec::new(),
+            corners: [None, None],
             words: Rect {
                 x: 0.0,
                 y: 0.0,
@@ -201,10 +251,19 @@ impl SetupScreen {
         if *view == self.view {
             return;
         }
-        let new_words = view.heading != self.view.heading || view.buttons != self.view.buttons;
-        if view.buttons != self.view.buttons {
-            self.states = ButtonStates::new(view.buttons.len());
+        let new_controls =
+            view.buttons != self.view.buttons || view.switches.len() != self.view.switches.len();
+        let new_words = view.heading != self.view.heading || new_controls;
+        if new_controls {
+            self.states = ButtonStates::new(view.buttons.len() + view.switches.len());
             self.states.set_reduce_motion(self.still);
+            self.switch_shown = view
+                .switches
+                .iter()
+                .map(|&(_, on)| super::Ease {
+                    value: if on { 1.0 } else { 0.0 },
+                })
+                .collect();
         }
         self.view = view.clone();
         if new_words {
@@ -261,7 +320,7 @@ impl SetupScreen {
             .buttons
             .iter()
             .map(|b| {
-                let label = crate::lang::label(b.label());
+                let label = b.label_in(v);
                 Text::new(
                     fonts,
                     &label,
@@ -280,6 +339,26 @@ impl SetupScreen {
             .footnote
             .as_deref()
             .map(|f| text(f, FOOT_SIZE, Weight::MEDIUM));
+        self.switch_labels = v
+            .switches
+            .iter()
+            .map(|(s, _)| text(s, SWITCH_SIZE, Weight::MEDIUM))
+            .collect();
+        self.corners = [0, 1].map(|i| {
+            v.corners[i]
+                .as_deref()
+                .map(|c| text(c, CORNER_SIZE, Weight::MEDIUM))
+        });
+        let heading_h = if v.heading.is_empty() {
+            0.0
+        } else {
+            HEADING_SIZE
+        };
+        let switches_h = if v.switches.is_empty() {
+            0.0
+        } else {
+            SWITCHES_GAP + v.switches.len() as f32 * SWITCH_ROW_H
+        };
 
         // Everything under the logo, from the logo's bottom edge.
         let list_h = if self.rows.is_empty() {
@@ -288,7 +367,7 @@ impl SetupScreen {
             self.rows.len() as f32 * ROW_H + 8.0
         };
         let below = LOGO_GAP
-            + HEADING_SIZE
+            + heading_h
             + if lines.is_empty() {
                 0.0
             } else {
@@ -305,6 +384,7 @@ impl SetupScreen {
             } else {
                 BLOCK_GAP + BUTTON_H
             }
+            + switches_h
             + if foot.is_some() {
                 18.0 + FOOT_SIZE
             } else {
@@ -324,10 +404,10 @@ impl SetupScreen {
         let cx = 0.5 * scale.width;
         let mut y = logo.y + logo.h + LOGO_GAP;
         // Baselines: capitals below `y`.
-        y += HEADING_SIZE * 0.72;
+        y += heading_h * 0.72;
         self.heading_y = y;
-        y += HEADING_SIZE * 0.28;
-        if !lines.is_empty() {
+        y += heading_h * 0.28;
+        if !lines.is_empty() && heading_h > 0.0 {
             y += HEADING_GAP;
         }
         self.lines = lines
@@ -362,7 +442,8 @@ impl SetupScreen {
         let row_w = n * button_w + (n - 1.0).max(0.0) * BUTTON_GAP;
         // A window too narrow for a row of them stacks them.
         let stacked = row_w > scale.width - 2.0 * MARGIN;
-        if n > 0.0 {
+        // (Buttons right under the logo come as close as a heading would.)
+        if n > 0.0 && (heading_h > 0.0 || !self.lines.is_empty()) {
             y += BLOCK_GAP;
         }
         self.buttons = (0..v.buttons.len())
@@ -392,6 +473,18 @@ impl SetupScreen {
                 BUTTON_H
             };
         }
+        if switches_h > 0.0 {
+            y += SWITCHES_GAP;
+        }
+        self.switch_rows = (0..v.switches.len())
+            .map(|i| Rect {
+                x: cx - 0.5 * SWITCHES_W,
+                y: y + i as f32 * SWITCH_ROW_H,
+                w: SWITCHES_W,
+                h: SWITCH_ROW_H,
+            })
+            .collect();
+        y += switches_h - if switches_h > 0.0 { SWITCHES_GAP } else { 0.0 };
         self.footnote = foot.map(|t| (t, y + 18.0 + 0.72 * FOOT_SIZE));
         let widest = std::iter::once(self.heading.width(&scale))
             .chain(self.lines.iter().map(|(t, _)| t.width(&scale)))
@@ -399,6 +492,7 @@ impl SetupScreen {
             .chain(self.footnote.iter().map(|(t, _)| t.width(&scale)))
             .chain(self.buttons.iter().map(|b| 2.0 * (b.x + b.w - cx).abs()))
             .chain((!self.rows.is_empty()).then_some(LIST_W))
+            .chain((!self.switch_rows.is_empty()).then_some(SWITCHES_W))
             .fold(0.0, f32::max);
         let top = logo.y + logo.h + LOGO_GAP;
         let bottom = self
@@ -421,14 +515,23 @@ impl SetupScreen {
         (out_x.hypot(out_y) / WORDS_CLEAR).min(1.0)
     }
 
-    /// The button at `(x, y)` (UI units).
+    /// The button or switch at `(x, y)` (UI units): buttons first, then switches.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.buttons.iter().position(|b| b.contains(x, y))
+        self.buttons
+            .iter()
+            .chain(&self.switch_rows)
+            .position(|b| b.contains(x, y))
     }
 
-    /// What button `i` does.
+    /// What button `i` does (none for a switch).
     pub fn button(&self, i: usize) -> Option<SetupButton> {
         self.view.buttons.get(i).copied()
+    }
+
+    /// The switch that `i` is, if it is one.
+    pub fn switch(&self, i: usize) -> Option<usize> {
+        i.checked_sub(self.view.buttons.len())
+            .filter(|&k| k < self.view.switches.len())
     }
 
     /// Advances the motion by `dt` seconds.
@@ -440,6 +543,14 @@ impl SetupScreen {
         } else {
             self.fill.step(self.fill_target, dt, FILL_TAU, FILL_TAU);
             self.appear.step(1.0, dt, APPEAR_TAU, APPEAR_TAU);
+        }
+        for (shown, (_, on)) in self.switch_shown.iter_mut().zip(&self.view.switches) {
+            let to = if *on { 1.0 } else { 0.0 };
+            if self.still {
+                shown.value = to;
+            } else {
+                shown.step(to, dt, SWITCH_TAU, SWITCH_TAU);
+            }
         }
         let stream = if self.view.working && !self.still {
             1.0
@@ -507,7 +618,62 @@ impl SetupScreen {
                 draw_button(shapes, text, atlas, s, *r, label, look, true);
             }
         }
+        let buttons = self.buttons.len();
+        for (i, row) in self.switch_rows.iter().enumerate() {
+            let look = self.states.look(buttons + i);
+            let track = Rect {
+                x: row.x + row.w - TRACK_W,
+                y: row.y + 0.5 * (row.h - TRACK_H),
+                w: TRACK_W,
+                h: TRACK_H,
+            };
+            let shown = self.switch_shown.get(i).map_or(0.0, |e| e.value);
+            shapes.rounded(s, track, 0.5 * TRACK_H, TRACK_OFF);
+            if shown > 0.0 {
+                let (mut a, mut b) = (CRIMSON, ORANGE);
+                (a[3], b[3]) = (a[3] * shown, b[3] * shown);
+                shapes.gradient(s, track, 0.5 * TRACK_H, a, b, false);
+            }
+            let d = TRACK_H - 2.0 * KNOB_INSET;
+            let knob = Rect {
+                x: track.x + KNOB_INSET + shown * (TRACK_W - 2.0 * KNOB_INSET - d),
+                y: track.y + KNOB_INSET,
+                w: d,
+                h: d,
+            };
+            shapes.rounded(s, knob, 0.5 * d, KNOB);
+            if look.focus > 0.0 {
+                let mut ring = FOCUS;
+                ring[3] *= look.focus;
+                shapes.ring(s, row.outset(FOCUS_GAP), 12.0, FOCUS_WIDTH, ring);
+            }
+            if let (Some(atlas), Some(label)) = (atlas, self.switch_labels.get(i)) {
+                let lit = look.hover.max(look.focus);
+                let words = Rect {
+                    w: row.w - TRACK_W - 12.0,
+                    ..*row
+                };
+                label.left_in(text, atlas, s, words, mix(SOFT, WHITE, lit));
+            }
+        }
         if let Some(atlas) = atlas {
+            for (i, corner) in self.corners.iter().enumerate() {
+                if let Some(t) = corner {
+                    let x = if i == 0 {
+                        CORNER_INSET
+                    } else {
+                        s.width - CORNER_INSET - t.width(s)
+                    };
+                    t.draw_at(
+                        text,
+                        atlas,
+                        s,
+                        x,
+                        s.height - CORNER_INSET - 0.28 * CORNER_SIZE,
+                        FAINT,
+                    );
+                }
+            }
             let centred = |t: &Text, y: f32| (cx - 0.5 * t.width(s), y);
             let (x, y) = centred(&self.heading, self.heading_y);
             self.heading.draw_at(text, atlas, s, x, y, WHITE);
@@ -673,6 +839,7 @@ mod tests {
             primary: buttons > 1,
             footnote: None,
             working: true,
+            ..Default::default()
         }
     }
 
@@ -733,6 +900,55 @@ mod tests {
         assert!(*at > screen.lines[1].1 && *at < screen.buttons[0].y);
         assert_eq!(screen.buttons[0].y, without + CODE_H);
         assert!(screen.words.w >= code.width(&scale));
+    }
+
+    #[test]
+    fn switches_go_under_the_buttons_and_are_hit_after_them() {
+        let fonts = Fonts::new(&super::super::WEIGHTS);
+        let scale = UiScale::new(1600, 900);
+        let mut screen = SetupScreen::new(scale, &fonts, title_logo(&scale));
+        let mut v = view(0, 0, 2);
+        v.heading.clear();
+        v.switches = vec![
+            ("Add to app menu".into(), true),
+            ("Desktop shortcut".into(), false),
+        ];
+        v.corners = [
+            Some("Ruthenium 1.0.0".into()),
+            Some("Installs to ~/x".into()),
+        ];
+        screen.show(&fonts, &v);
+        // No heading: the buttons come right under the logo.
+        let b = screen.buttons[0];
+        assert!(b.y < screen.logo.y + screen.logo.h + LOGO_GAP + 1.0);
+        let rows = screen.switch_rows.clone();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].y >= b.y + b.h + SWITCHES_GAP - 0.01);
+        assert!(screen.words.y + screen.words.h >= rows[1].y + rows[1].h - 0.01);
+        let (x, y) = (rows[1].x + rows[1].w - 5.0, rows[1].y + 5.0);
+        let i = screen.hit(x, y).unwrap();
+        assert_eq!((screen.button(i), screen.switch(i)), (None, Some(1)));
+        assert_eq!(screen.switch(0), None);
+        // Turning one on slides it over; nothing else comes in again.
+        for _ in 0..60 {
+            screen.update(1.0 / 60.0);
+        }
+        v.switches[1].1 = true;
+        screen.show(&fonts, &v);
+        assert_eq!(screen.appear.value, 1.0);
+        for _ in 0..60 {
+            screen.update(1.0 / 60.0);
+        }
+        assert!(screen.switch_shown[1].value > 0.99);
+    }
+
+    #[test]
+    fn open_installed_names_the_version() {
+        let v = SetupView {
+            other_version: Some("0.9.2".into()),
+            ..Default::default()
+        };
+        assert_eq!(SetupButton::OpenInstalled.label_in(&v), "Open 0.9.2");
     }
 
     #[test]

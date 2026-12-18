@@ -83,6 +83,8 @@ pub enum SystemToastId {
     PackDownload,
     /// `UNSECURE_SERVER_WARNING`: the server's chat can't be verified.
     UnsecureServerWarning,
+    /// Ruthenium's own: the downloaded program installed itself.
+    Installed,
 }
 
 impl SystemToastId {

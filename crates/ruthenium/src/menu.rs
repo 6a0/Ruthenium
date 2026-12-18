@@ -84,6 +84,7 @@ pub use dialog::dialog_summary;
 pub use mods::{hud_profiles_dir, profile_stem_ok};
 pub use packs::{prompt_lines, toast_lines};
 pub use playtime::{playtime_path, server_key};
+pub use setup::Offer as SetupOffer;
 
 /// Side of the logo texture's top level.
 const LOGO_SIZE: u32 = 512;
@@ -495,6 +496,8 @@ pub struct Menu {
     /// The first-run setup while it runs, and its screen once laid out.
     setup: Option<setup::Setup>,
     setup_screen: Option<SetupScreen>,
+    /// The setup installed Ruthenium: a toast says so, and whether the started file went.
+    installed_toast: Option<bool>,
     /// The setup has just finished: the client starts what needs the game files.
     game_files_ready: bool,
     /// The title's buttons coming in around the logo after the setup.
@@ -855,6 +858,7 @@ impl Menu {
             title_states: ButtonStates::new(0),
             setup: None,
             setup_screen: None,
+            installed_toast: None,
             game_files_ready: false,
             title_reveal: None,
             screen: Screen::Title,
@@ -1422,6 +1426,21 @@ impl Menu {
         self.screen = Screen::Setup;
     }
 
+    /// Shows the setup offering to install first (`offer`); then as [`Menu::start_setup`],
+    /// unless the game files are `prepared` already.
+    pub fn start_setup_install(
+        &mut self,
+        request: ruthenium_prepare::job::Request,
+        offer: setup::Offer,
+        prepared: bool,
+    ) {
+        let sign_in = self.accounts.list().is_empty() && !cfg!(feature = "dev-offline");
+        self.setup = Some(setup::Setup::install_first(
+            request, sign_in, prepared, offer,
+        ));
+        self.screen = Screen::Setup;
+    }
+
     /// The setup shows, or the title is still coming in after it.
     pub fn setup_showing(&self) -> bool {
         matches!(self.screen, Screen::Setup) || self.title_reveal.is_some()
@@ -1446,7 +1465,12 @@ impl Menu {
 
     /// A setup button: carries it out, or says what the client must do.
     fn setup_press(&mut self, i: usize, clipboard: &dyn Clipboard) -> Option<Action> {
-        let button = self.setup_screen.as_ref()?.button(i)?;
+        let screen = self.setup_screen.as_ref()?;
+        if let Some(k) = screen.switch(i) {
+            self.setup.as_mut()?.toggle(k);
+            return None;
+        }
+        let button = screen.button(i)?;
         self.setup_button(button, clipboard)
     }
 
@@ -4302,6 +4326,18 @@ impl Menu {
             s.poll();
             s.prepare(renderer, &self.fonts);
         }
+        if let Some(removed) = self.installed_toast.take() {
+            let message = if removed {
+                "The downloaded file was removed."
+            } else {
+                "The downloaded file can be deleted."
+            };
+            self.system_toast(
+                SystemToastId::Installed,
+                "Ruthenium is installed",
+                Some(message),
+            );
+        }
         self.sync_accounts();
         self.upload_faces(renderer);
         self.apply_motion();
@@ -4577,6 +4613,12 @@ impl Menu {
             }
         }
         if setup_finished {
+            // (Shown from the next frame: the atlas is borrowed here.)
+            self.installed_toast = self
+                .setup
+                .as_ref()
+                .and_then(setup::Setup::installed)
+                .map(|done| done.original_removed);
             self.setup = None;
             self.setup_screen = None;
             self.screen = Screen::Title;
@@ -4810,7 +4852,6 @@ mod tests {
     use super::*;
     use crate::account::tests::{accounts_held_in, accounts_in};
     use crate::servers::java_hash;
-    use ruthenium_auth::AuthError;
     use std::path::Path;
 
     #[derive(Default)]
@@ -4896,6 +4937,8 @@ mod tests {
     }
 
     #[test]
+    // (Builds for offline servers don't sign in.)
+    #[cfg(not(feature = "dev-offline"))]
     fn the_setup_signs_in_first_and_then_looks_for_the_game_files() {
         let (_tmp, dir) = temp("setup-sign-in");
         let (accounts, pages, answer) = accounts_held_in(&dir, &[], Some(Ok("Notch")));
@@ -4937,9 +4980,12 @@ mod tests {
     }
 
     #[test]
+    // (Builds for offline servers don't sign in.)
+    #[cfg(not(feature = "dev-offline"))]
     fn an_account_without_the_game_is_told_so_and_can_sign_in_with_another() {
         let (_tmp, dir) = temp("setup-no-game");
-        let (accounts, pages) = accounts_in(&dir, &[], Some(Err(AuthError::NoProfile)));
+        let (accounts, pages) =
+            accounts_in(&dir, &[], Some(Err(ruthenium_auth::AuthError::NoProfile)));
         let clip = FakeClipboard::default();
         let mut m = Menu::new(None, accounts, SettingsFile::transient());
         start_setup_in(&mut m, &dir);
@@ -4966,6 +5012,8 @@ mod tests {
     }
 
     #[test]
+    // (Builds for offline servers don't sign in.)
+    #[cfg(not(feature = "dev-offline"))]
     fn a_code_sign_in_shows_the_code_and_copies_it() {
         let (_tmp, dir) = temp("setup-code");
         let (accounts, _pages, _answer) = accounts_held_in(&dir, &[], Some(Ok("Notch")));

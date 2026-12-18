@@ -21,7 +21,9 @@ pub use dialog::{Chosen, take_chosen_folder};
 pub use event::{Event, take_dropped_files};
 pub use keyboard::key_name;
 pub use memory::{resident_bytes, system_ram_bytes, tune_allocator};
-pub use relocate::{Moved, move_program};
+#[cfg(target_os = "macos")]
+pub use relocate::signed_like;
+pub use relocate::{Moved, clear_download_mark, copy_program, downloads_folder, move_program};
 pub use sleep::{Sleeper, next_deadline};
 pub use window::{DEFAULT_SIZE, Platform, Window};
 

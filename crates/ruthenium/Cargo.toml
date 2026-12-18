@@ -21,6 +21,10 @@ dev-offline = ["ruthenium-net/dev-offline"]
 # Release builds: carry the exporter bundle (`cargo xtask exporters`, built first) in the
 # executable, so the one file can prepare the game.
 bundled-exporters = ["ruthenium-prepare/bundled-exporters"]
+# Release builds: started with no arguments from anywhere but its place, the program offers
+# to install itself there (`install`). Installed, it has nothing beside it: the exporter
+# bundle goes inside.
+self-install = ["bundled-exporters"]
 
 [dependencies]
 profiling = "1.0.18"
