@@ -125,6 +125,7 @@ pub(crate) struct Wanted {
     pub sha1: String,
     pub size: u64,
     /// To be run (a runtime's programs): marked so on Unix.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub executable: bool,
 }
 

@@ -977,7 +977,7 @@ mod tests {
 
     fn offer_in(dir: &std::path::Path, in_downloads: bool, older: Option<Older>) -> Offer {
         let from = dir.join("download");
-        std::fs::write(&from, "a program").unwrap();
+        crate::install::write_stand_in(&from, 0);
         Offer {
             plan: Plan {
                 from,
@@ -1027,6 +1027,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let offer = offer_in(dir.path(), false, None);
         let places = offer.plan.places.clone();
+        let program = std::fs::read(&offer.plan.from).unwrap();
         let mut setup = Setup::install_first(request_in(dir.path()), true, false, offer);
         let view = setup.view();
         assert_eq!(view.buttons, [SetupButton::Install, SetupButton::Exit]);
@@ -1059,7 +1060,7 @@ mod tests {
         until(&mut setup, "Sign in with Microsoft");
         assert_eq!(setup.fill(), SIGN_IN);
         let done = setup.installed().unwrap();
-        assert_eq!(std::fs::read(&done.at).unwrap(), b"a program");
+        assert_eq!(std::fs::read(&done.at).unwrap(), program);
         assert_eq!(done.original_removed, !cfg!(target_os = "macos"));
         // The app menu's switch was on and the desktop's off (Windows makes links instead).
         if cfg!(not(any(windows, target_os = "macos"))) {

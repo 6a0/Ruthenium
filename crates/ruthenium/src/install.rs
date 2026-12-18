@@ -386,6 +386,19 @@ pub fn preview_plan(env: &Env, kind: &str) -> Plan {
     }
 }
 
+/// A file for tests to install, one of three, and its contents. On macOS it is one of the
+/// system's programs: what is installed there has to be signed.
+#[cfg(test)]
+pub(crate) fn write_stand_in(at: &Path, which: usize) -> Vec<u8> {
+    if cfg!(target_os = "macos") {
+        let program = ["/usr/bin/true", "/usr/bin/false", "/bin/echo"][which];
+        std::fs::copy(program, at).unwrap();
+    } else {
+        std::fs::write(at, ["v1", "v2", "v3"][which]).unwrap();
+    }
+    std::fs::read(at).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,20 +481,22 @@ mod tests {
             places: Places::default(),
         };
         let from = dir.path().join("download");
-        std::fs::write(&from, "v1").unwrap();
+        // On macOS the original always stays.
+        let goes = !cfg!(target_os = "macos");
+        let program = write_stand_in(&from, 0);
         let done = install(&plan(&from, true), false, Wanted::default()).unwrap();
-        assert!(done.original_removed && !from.exists());
-        assert_eq!(std::fs::read(&done.at).unwrap(), b"v1");
+        assert_eq!((done.original_removed, from.exists()), (goes, !goes));
+        assert_eq!(std::fs::read(&done.at).unwrap(), program);
 
-        std::fs::write(&from, "v2").unwrap();
+        let program = write_stand_in(&from, 1);
         let done = install(&plan(&from, false), false, Wanted::default()).unwrap();
         assert!(!done.original_removed && from.exists());
-        assert_eq!(std::fs::read(&done.at).unwrap(), b"v2");
+        assert_eq!(std::fs::read(&done.at).unwrap(), program);
 
-        std::fs::write(&from, "v3").unwrap();
+        let program = write_stand_in(&from, 2);
         let done = install(&plan(&from, false), true, Wanted::default()).unwrap();
-        assert!(done.original_removed && !from.exists());
-        assert_eq!(std::fs::read(&done.at).unwrap(), b"v3");
+        assert_eq!((done.original_removed, from.exists()), (goes, !goes));
+        assert_eq!(std::fs::read(&done.at).unwrap(), program);
 
         let mut preview = plan(&from, true);
         preview.preview = true;

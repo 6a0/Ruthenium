@@ -124,6 +124,7 @@ pub enum EntryValue<'a> {
 #[cfg_attr(not(windows), allow(dead_code))]
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
+#[cfg(not(windows))]
 fn not_here() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "only on Windows")
 }
