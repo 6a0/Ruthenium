@@ -25,6 +25,7 @@ mod scenes;
 mod server;
 mod shaders;
 mod trace;
+mod update;
 
 use std::process::ExitCode;
 
@@ -130,7 +131,13 @@ tasks:
       Compile crates/ruthenium-shaders/glsl to the committed SPIR-V with the
       glslc of the pinned Vulkan SDK (downloaded once into cache/glslc on Linux
       x86-64; elsewhere pass that SDK's glslc). With --check, write nothing and
-      fail if any committed file differs from glslc's output.";
+      fail if any committed file differs from glslc's output.
+  update-key <file>
+      Make the key that signs update lists, and print its public half.
+  update-list --version <1.2.3> --out <file> [--days <n>]
+              --build <platform>=<file>=<url> [--build ...]
+      Write the signed list the updater reads (crates/ruthenium-update), good for
+      90 days, with the key in RUTHENIUM_UPDATE_KEY.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -169,6 +176,8 @@ fn main() -> ExitCode {
         Some("codegen") => codegen::run(workspace_root(), &args[1..]),
         Some("shaders") => shaders::run(workspace_root(), &args[1..]),
         Some("fixtures") => fixtures::run(workspace_root(), &args[1..]),
+        Some("update-key") => update::key(&args[1..]),
+        Some("update-list") => update::list(&args[1..]),
         Some("moltenvk") => moltenvk::run_fetch(workspace_root(), &args[1..]),
         Some("bundle") => moltenvk::run_bundle(workspace_root(), &args[1..]),
         _ => {
