@@ -369,6 +369,15 @@ impl Setup {
         }
     }
 
+    /// Past signing in: the account chip shows (as the mock-up has it, from the game files
+    /// on, through a pause or a failure, into the title screen).
+    pub fn shows_account(&self) -> bool {
+        !matches!(
+            self.state,
+            State::Install | State::Installing { .. } | State::InstallFailed(_) | State::SignIn(_)
+        )
+    }
+
     /// How full the logo is.
     pub fn fill(&self) -> f32 {
         match self.state {
@@ -940,6 +949,30 @@ mod tests {
         assert_eq!(view.heading, "Downloading the game files");
         assert_eq!(view.lines, ["40 of 116 MB"]);
         assert!(!format!("{view:?}").contains("Java"));
+    }
+
+    #[test]
+    fn the_account_shows_from_the_game_files_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut setup = Setup::start(request_in(tmp.path()), true);
+        assert!(!setup.shows_account());
+        let offered = Setup::install_first(
+            request_in(tmp.path()),
+            true,
+            false,
+            offer_in(tmp.path(), true, None),
+        );
+        assert!(!offered.shows_account());
+        for state in [
+            State::Working { stopping: false },
+            State::Paused,
+            State::Offline,
+            State::NoJava,
+            State::Done(Instant::now()),
+        ] {
+            setup.state = state;
+            assert!(setup.shows_account(), "{:?}", setup.state);
+        }
     }
 
     fn offer_in(dir: &std::path::Path, in_downloads: bool, older: Option<Older>) -> Offer {

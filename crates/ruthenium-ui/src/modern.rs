@@ -952,12 +952,86 @@ impl Presence {
     }
 }
 
-/// The title's account chip: a glass pill, top left, with the player's face and a
-/// line.
+/// The account chip: a glass pill, top left, with the player's face and a line. The
+/// title's opens the Accounts screen; the setup's only shows who is signed in.
 #[derive(Debug, Clone)]
-struct Chip {
+pub struct AccountChip {
     rect: Rect,
     text: Text,
+    line: String,
+}
+
+impl AccountChip {
+    /// The chip saying `line`.
+    pub fn new(fonts: &Fonts, scale: &UiScale, line: &str) -> AccountChip {
+        let text = Text::new(fonts, line, scale, CHIP_SIZE, Weight::MEDIUM, 0.0);
+        let w = CHIP_GAP + CHIP_FACE + CHIP_GAP + text.width(scale) + CHIP_END;
+        AccountChip {
+            rect: Rect {
+                x: CHIP_MARGIN,
+                y: CHIP_MARGIN,
+                w,
+                h: CHIP_H,
+            },
+            text,
+            line: line.to_owned(),
+        }
+    }
+
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// What it says.
+    pub fn line(&self) -> &str {
+        &self.line
+    }
+
+    /// Adds the chip, lit as `look` says, with the face once it is on the GPU (`face`:
+    /// its texture index) and the words once the text is (`atlas`).
+    pub fn draw(
+        &self,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+        atlas: Option<&GlyphAtlas>,
+        s: &UiScale,
+        face: Option<u32>,
+        look: ButtonLook,
+    ) {
+        let lit = look.hover.max(0.5 * look.focus);
+        let r = self.rect.scaled(if look.still {
+            1.0
+        } else {
+            1.0 + 0.5 * HOVER_GROW * look.hover - PRESS_SHRINK * look.press
+        });
+        let mut tint = mix(TINT, TINT_HOVER, lit);
+        tint[3] += PRESS_TINT * look.press;
+        shapes.glass_pill(s, r, tint, 0.6 + 0.3 * lit);
+        if look.focus > 0.0 {
+            let mut ring = FOCUS;
+            ring[3] *= look.focus;
+            shapes.pill_ring(s, r.outset(FOCUS_GAP + FOCUS_WIDTH), FOCUS_WIDTH, ring);
+        }
+        // The face shrinks and grows with the pill, keeping its place.
+        let k = r.h / CHIP_H;
+        let head = Rect {
+            x: r.x + CHIP_GAP * k,
+            y: r.y + 0.5 * (r.h - CHIP_FACE * k),
+            w: CHIP_FACE * k,
+            h: CHIP_FACE * k,
+        };
+        match face {
+            Some(t) => shapes.image_rounded(s, head, CHIP_FACE_RADIUS * k, t),
+            None => shapes.rounded(s, head, CHIP_FACE_RADIUS * k, FACE_PLACEHOLDER),
+        }
+        let Some(atlas) = atlas else { return };
+        let line = Rect {
+            x: head.x + head.w + CHIP_GAP * k,
+            ..r
+        };
+        self.text
+            .left_in(text, atlas, s, line, mix(SOFT, LABEL_HOVER, lit));
+    }
 }
 
 const CHIP_H: f32 = 47.0;
@@ -982,7 +1056,7 @@ pub struct TitleScreen {
     labels: Vec<Text>,
     version: Text,
     /// The account (or why it isn't signed in): control number `buttons.len()`.
-    chip: Chip,
+    chip: AccountChip,
 }
 
 impl TitleScreen {
@@ -1035,24 +1109,14 @@ impl TitleScreen {
                 Text::new(fonts, &label, &scale, LABEL_SIZE, Weight::SEMIBOLD, 0.01)
             })
             .collect();
-        let mut title = TitleScreen {
+        TitleScreen {
             version: Text::new(fonts, version, &scale, SMALL_SIZE, Weight::MEDIUM, 0.02),
             labels,
             scale,
             logo,
             buttons,
-            chip: Chip {
-                rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 0.0,
-                    h: 0.0,
-                },
-                text: Text::new(fonts, "", &scale, CHIP_SIZE, Weight::MEDIUM, 0.0),
-            },
-        };
-        title.set_account(fonts, "Sign in");
-        title
+            chip: AccountChip::new(fonts, &scale, "Sign in"),
+        }
     }
 
     /// How many controls take pointer and keyboard focus: the pills, then the chip.
@@ -1070,28 +1134,18 @@ impl TitleScreen {
 
     /// Where the account chip is.
     pub fn chip_rect(&self) -> Rect {
-        self.chip.rect
+        self.chip.rect()
     }
 
     /// Sets the account chip's line.
     pub fn set_account(&mut self, fonts: &Fonts, line: &str) {
-        let s = self.scale;
-        let text = Text::new(fonts, line, &s, CHIP_SIZE, Weight::MEDIUM, 0.0);
-        let w = CHIP_GAP + CHIP_FACE + CHIP_GAP + text.width(&s) + CHIP_END;
-        self.chip = Chip {
-            rect: Rect {
-                x: CHIP_MARGIN,
-                y: CHIP_MARGIN,
-                w,
-                h: CHIP_H,
-            },
-            text,
-        };
+        self.chip = AccountChip::new(fonts, &self.scale, line);
     }
 
     /// Adds the screen's shapes and, once they are on the GPU, its text (`atlas`), logo
     /// and the player's face (`logo`, `face`: texture indices); `states` says how lit
-    /// each button is.
+    /// each button is. Gives the shapes' and text's counts once the logo and the chip are
+    /// in: the setup shows those already, so only what follows comes in after it.
     pub fn draw(
         &self,
         shapes: &mut ShapeList,
@@ -1100,11 +1154,20 @@ impl TitleScreen {
         logo: Option<u32>,
         face: Option<u32>,
         states: &ButtonStates,
-    ) {
+    ) -> (usize, usize) {
         let s = &self.scale;
         if let Some(logo) = logo {
             shapes.image(s, self.logo, logo);
         }
+        self.chip.draw(
+            shapes,
+            text,
+            atlas,
+            s,
+            face,
+            states.look(self.buttons.len()),
+        );
+        let after_chip = (shapes.shapes().len(), text.quads().len());
         for (i, (b, label)) in self.buttons.iter().zip(&self.labels).enumerate() {
             draw_button(
                 shapes,
@@ -1117,48 +1180,16 @@ impl TitleScreen {
                 states.enabled(i),
             );
         }
-        let chip = &self.chip;
-        let look = states.look(self.buttons.len());
-        let lit = look.hover.max(0.5 * look.focus);
-        let r = chip.rect.scaled(if look.still {
-            1.0
-        } else {
-            1.0 + 0.5 * HOVER_GROW * look.hover - PRESS_SHRINK * look.press
-        });
-        let mut tint = mix(TINT, TINT_HOVER, lit);
-        tint[3] += PRESS_TINT * look.press;
-        shapes.glass_pill(s, r, tint, 0.6 + 0.3 * lit);
-        if look.focus > 0.0 {
-            let mut ring = FOCUS;
-            ring[3] *= look.focus;
-            shapes.pill_ring(s, r.outset(FOCUS_GAP + FOCUS_WIDTH), FOCUS_WIDTH, ring);
+        if let Some(atlas) = atlas {
+            text.line(
+                atlas,
+                &self.version.line,
+                16.0 * s.px,
+                (s.height - 16.0) * s.px,
+                FAINT,
+            );
         }
-        // The face shrinks and grows with the pill, keeping its place.
-        let k = r.h / CHIP_H;
-        let head = Rect {
-            x: r.x + CHIP_GAP * k,
-            y: r.y + 0.5 * (r.h - CHIP_FACE * k),
-            w: CHIP_FACE * k,
-            h: CHIP_FACE * k,
-        };
-        match face {
-            Some(t) => shapes.image_rounded(s, head, CHIP_FACE_RADIUS * k, t),
-            None => shapes.rounded(s, head, CHIP_FACE_RADIUS * k, FACE_PLACEHOLDER),
-        }
-        let Some(atlas) = atlas else { return };
-        text.line(
-            atlas,
-            &self.version.line,
-            16.0 * s.px,
-            (s.height - 16.0) * s.px,
-            FAINT,
-        );
-        let line = Rect {
-            x: head.x + head.w + CHIP_GAP * k,
-            ..r
-        };
-        chip.text
-            .left_in(text, atlas, s, line, mix(SOFT, LABEL_HOVER, lit));
+        after_chip
     }
 
     /// The index of the control at `(x, y)` (UI units): a pill, or the chip.
@@ -1166,7 +1197,12 @@ impl TitleScreen {
         self.buttons
             .iter()
             .position(|b| b.rect.contains(x, y))
-            .or_else(|| self.chip.rect.contains(x, y).then_some(self.buttons.len()))
+            .or_else(|| {
+                self.chip
+                    .rect()
+                    .contains(x, y)
+                    .then_some(self.buttons.len())
+            })
     }
 }
 
@@ -1345,24 +1381,28 @@ mod tests {
         run(&mut st, 1.0);
         let mut shapes = ShapeList::new();
         let mut text = TextList::new();
-        t.draw(&mut shapes, &mut text, None, None, None, &st);
-        let sh = shapes.shapes().to_vec();
-        // Pill 0 (hovered), pill 1 (focused) and its ring, pills 2 and 3, the chip and
-        // the placeholder for its face.
+        // The chip and the placeholder for its face come first (they stay as the title
+        // comes in after the setup), then pill 0 (hovered), pill 1 (focused) and its
+        // ring, pills 2 and 3.
+        let after_chip = t.draw(&mut shapes, &mut text, None, None, None, &st);
+        assert_eq!(after_chip, (2, 0));
+        let mut sh = shapes.shapes().to_vec();
+        sh.rotate_left(2);
         assert_eq!(sh.len(), 7);
         assert!(sh[5].glass && !sh[6].glass && sh[6].image.is_none());
         // The chip is top left; with a face, the face is an image inside it.
         assert_eq!((sh[5].rect[0], sh[5].rect[1]), (16.0 * s.px, 16.0 * s.px));
         shapes.clear();
         t.draw(&mut shapes, &mut text, None, None, Some(9), &st);
-        let face = shapes.shapes()[6];
+        let face = shapes.shapes()[1];
         assert_eq!(face.image.map(|i| i.texture), Some(9));
         assert!(face.rect[0] > sh[5].rect[0] && face.rect[3] < sh[5].rect[3]);
         // As far from the pill's left edge as the text is from the face.
         let inset = face.rect[0] - sh[5].rect[0];
         assert!((inset - CHIP_GAP * s.px).abs() < 1e-3);
         assert!(
-            (t.chip.rect.x + CHIP_GAP + CHIP_FACE + CHIP_GAP) * s.px - face.rect[2] - inset < 1e-3
+            (t.chip.rect().x + CHIP_GAP + CHIP_FACE + CHIP_GAP) * s.px - face.rect[2] - inset
+                < 1e-3
         );
         assert_eq!(t.hit(20.0, 20.0), Some(4));
         assert_eq!(t.action(4), Some(Action::Accounts));

@@ -4449,11 +4449,14 @@ impl Menu {
                         s
                     });
                     screen.show(&self.fonts, &setup.view());
+                    let account = setup.shows_account().then(|| chip(self.accounts.status()));
+                    screen.set_account(&self.fonts, account.as_deref());
                     screen.set_fill(setup.fill());
                     let hit = pointer.and_then(|(x, y)| screen.hit(x, y));
                     screen.states.hover(hit);
                     screen.update(dt);
-                    screen.draw(&mut self.shapes, &mut self.text, atlas, logo);
+                    let face = face_of(self.accounts.list().first().and_then(|a| a.skin.as_ref()));
+                    screen.draw(&mut self.shapes, &mut self.text, atlas, logo, face);
                     setup_finished = setup.finished(now) && screen.fill() >= 0.999;
                 }
             }
@@ -4545,9 +4548,7 @@ impl Menu {
                 let hit = pointer.and_then(|(x, y)| title.hit(x, y));
                 self.title_states.hover(hit);
                 self.title_states.update(dt);
-                let (shapes_from, text_from) =
-                    (self.shapes.shapes().len(), self.text.quads().len());
-                title.draw(
+                let (after_chip, text_after_chip) = title.draw(
                     &mut self.shapes,
                     &mut self.text,
                     atlas,
@@ -4555,15 +4556,15 @@ impl Menu {
                     face,
                     &self.title_states,
                 );
-                // After the setup: all but the logo comes in around it.
+                // After the setup: all but the logo and the account chip, which it showed,
+                // comes in around them.
                 if let Some(reveal) = &mut self.title_reveal {
                     if self.settings.settings.reduce_motion {
                         reveal.value = 1.0;
                     }
                     reveal.step(1.0, dt, TITLE_REVEAL_TAU, TITLE_REVEAL_TAU);
-                    let after_logo = shapes_from + usize::from(logo.is_some());
-                    self.shapes.fade_from(after_logo, reveal.value);
-                    self.text.fade_from(text_from, reveal.value);
+                    self.shapes.fade_from(after_chip, reveal.value);
+                    self.text.fade_from(text_after_chip, reveal.value);
                     if reveal.value >= 1.0 {
                         self.title_reveal = None;
                     }

@@ -2,12 +2,14 @@
 //! screen has it and fills from the bottom while stars stream out from behind it. Below it
 //! are a heading, a line or two, sometimes a list (the launchers searched), buttons, and
 //! sometimes switches (what installing adds); small words can sit in the bottom corners.
+//! Once signed in, the account chip sits in the top left, as on the title screen.
 //!
 //! The screen shows only what it is given ([`SetupView`]); the client does the work.
 
 use super::{
-    ButtonStates, FAINT, FOCUS, FOCUS_GAP, FOCUS_WIDTH, LABEL, LABEL_HOVER, LABEL_SIZE, PRESS_TINT,
-    Rect, SOFT, ShapeList, Text, UiScale, WHITE, draw_button, mix,
+    AccountChip, ButtonLook, ButtonStates, FAINT, FOCUS, FOCUS_GAP, FOCUS_WIDTH, LABEL,
+    LABEL_HOVER, LABEL_SIZE, PRESS_TINT, Rect, SOFT, ShapeList, Text, UiScale, WHITE, draw_button,
+    mix,
 };
 use crate::text::{Fonts, GlyphAtlas, TextList, Weight};
 
@@ -158,6 +160,8 @@ const TRIP: f32 = 2.6;
 const TRAIL: usize = 12;
 /// Stars fade out this far (UI units) around the words and buttons.
 const WORDS_CLEAR: f32 = 28.0;
+/// Seconds for the account chip to come in.
+const CHIP_TAU: f32 = 0.2;
 
 #[derive(Debug, Clone)]
 struct Row {
@@ -189,6 +193,9 @@ pub struct SetupScreen {
     switch_labels: Vec<Text>,
     switch_shown: Vec<super::Ease>,
     corners: [Option<Text>; 2],
+    /// Who is signed in (not a control here), and how far it has come in.
+    chip: Option<AccountChip>,
+    chip_shown: super::Ease,
     /// What the words and buttons cover, which the stars keep out of.
     words: Rect,
     fill: super::Ease,
@@ -228,6 +235,8 @@ impl SetupScreen {
             switch_labels: Vec::new(),
             switch_shown: Vec::new(),
             corners: [None, None],
+            chip: None,
+            chip_shown: super::Ease::default(),
             words: Rect {
                 x: 0.0,
                 y: 0.0,
@@ -272,6 +281,13 @@ impl SetupScreen {
         self.layout(self.scale, fonts, self.title_logo);
     }
 
+    /// The account chip's line, or none for no chip (before signing in).
+    pub fn set_account(&mut self, fonts: &Fonts, line: Option<&str>) {
+        if self.chip.as_ref().map(AccountChip::line) != line {
+            self.chip = line.map(|l| AccountChip::new(fonts, &self.scale, l));
+        }
+    }
+
     /// The progress to fill the logo to (0 to 1).
     pub fn set_fill(&mut self, fill: f32) {
         self.fill_target = fill.clamp(0.0, 1.0);
@@ -298,6 +314,9 @@ impl SetupScreen {
     pub fn layout(&mut self, scale: UiScale, fonts: &Fonts, title_logo: Rect) {
         self.scale = scale;
         self.title_logo = title_logo;
+        if let Some(chip) = &self.chip {
+            self.chip = Some(AccountChip::new(fonts, &scale, chip.line()));
+        }
         let v = &self.view;
         let text_spaced =
             |s: &str, size, weight, spacing| Text::new(fonts, s, &scale, size, weight, spacing);
@@ -544,6 +563,11 @@ impl SetupScreen {
             self.fill.step(self.fill_target, dt, FILL_TAU, FILL_TAU);
             self.appear.step(1.0, dt, APPEAR_TAU, APPEAR_TAU);
         }
+        match (&self.chip, self.still) {
+            (None, _) => self.chip_shown.value = 0.0,
+            (Some(_), true) => self.chip_shown.value = 1.0,
+            (Some(_), false) => self.chip_shown.step(1.0, dt, CHIP_TAU, CHIP_TAU),
+        }
         for (shown, (_, on)) in self.switch_shown.iter_mut().zip(&self.view.switches) {
             let to = if *on { 1.0 } else { 0.0 };
             if self.still {
@@ -561,14 +585,15 @@ impl SetupScreen {
         self.travelled += dt * self.stream.value;
     }
 
-    /// Adds the screen's shapes and, once they are on the GPU, its text (`atlas`) and logo
-    /// (`logo`: the texture index).
+    /// Adds the screen's shapes and, once they are on the GPU, its text (`atlas`), logo and
+    /// the player's face (`logo`, `face`: texture indices).
     pub fn draw(
         &self,
         shapes: &mut ShapeList,
         text: &mut TextList,
         atlas: Option<&GlyphAtlas>,
         logo: Option<u32>,
+        face: Option<u32>,
     ) {
         let s = &self.scale;
         self.draw_stars(shapes);
@@ -586,6 +611,20 @@ impl SetupScreen {
                     ..r
                 };
                 shapes.image_part(s, part, logo, [0.0, 1.0 - f, 1.0, 1.0], 1.0);
+            }
+        }
+        // Not with the words: it stays as they change, and on into the title screen.
+        if let Some(chip) = &self.chip {
+            let (shapes_from, text_from) = (shapes.shapes().len(), text.quads().len());
+            let look = ButtonLook {
+                still: self.still,
+                ..ButtonLook::default()
+            };
+            chip.draw(shapes, text, atlas, s, face, look);
+            let k = self.chip_shown.value;
+            if k < 1.0 {
+                shapes.fade_from(shapes_from, k);
+                text.fade_from(text_from, k);
             }
         }
         let shapes_from = shapes.shapes().len();
@@ -982,7 +1021,7 @@ mod tests {
         assert_eq!(screen.fill(), 0.6);
         let mut shapes = ShapeList::new();
         let mut text = TextList::new();
-        screen.draw(&mut shapes, &mut text, None, Some(3));
+        screen.draw(&mut shapes, &mut text, None, Some(3), None);
         let images: Vec<_> = shapes
             .shapes()
             .iter()
@@ -1002,7 +1041,47 @@ mod tests {
             screen.update(1.0 / 60.0);
         }
         let mut shapes = ShapeList::new();
-        screen.draw(&mut shapes, &mut text, None, Some(3));
+        screen.draw(&mut shapes, &mut text, None, Some(3), None);
         assert!(shapes.shapes().len() < 20);
+    }
+
+    #[test]
+    fn the_account_chip_comes_in_once_and_stays_as_the_words_change() {
+        let fonts = Fonts::new(&super::super::WEIGHTS);
+        let scale = UiScale::new(1600, 900);
+        let mut screen = SetupScreen::new(scale, &fonts, title_logo(&scale));
+        screen.show(&fonts, &view(1, 0, 1));
+        let faces = |screen: &SetupScreen| {
+            let mut shapes = ShapeList::new();
+            screen.draw(&mut shapes, &mut TextList::new(), None, Some(3), Some(7));
+            shapes
+                .shapes()
+                .iter()
+                .filter(|s| s.image.is_some_and(|i| i.texture == 7))
+                .map(|s| s.clip.opacity)
+                .collect::<Vec<f32>>()
+        };
+        assert!(faces(&screen).is_empty());
+        screen.set_account(&fonts, Some("northwick"));
+        screen.update(1.0 / 60.0);
+        let first = faces(&screen);
+        assert!(first.len() == 1 && first[0] < 0.5, "{first:?}");
+        for _ in 0..120 {
+            screen.update(1.0 / 60.0);
+        }
+        assert_eq!(faces(&screen), [1.0]);
+        // New words come in; the chip doesn't again.
+        screen.show(&fonts, &view(1, 0, 2));
+        screen.set_account(&fonts, Some("northwick"));
+        assert_eq!(screen.appear.value, 0.0);
+        assert_eq!(faces(&screen), [1.0]);
+        // Laid out again (a new window size), it keeps its line.
+        screen.layout(UiScale::new(1280, 720), &fonts, title_logo(&scale));
+        assert_eq!(
+            screen.chip.as_ref().map(AccountChip::line),
+            Some("northwick")
+        );
+        screen.set_account(&fonts, None);
+        assert!(faces(&screen).is_empty());
     }
 }
