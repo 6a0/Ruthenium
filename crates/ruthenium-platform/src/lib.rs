@@ -10,6 +10,7 @@ mod event;
 mod keyboard;
 mod memory;
 mod relocate;
+mod shell;
 mod sleep;
 mod window;
 
@@ -24,12 +25,20 @@ pub use memory::{resident_bytes, system_ram_bytes, tune_allocator};
 #[cfg(target_os = "macos")]
 pub use relocate::signed_like;
 pub use relocate::{Moved, clear_download_mark, copy_program, downloads_folder, move_program};
+pub use shell::{
+    EntryValue, Link, ask, desktop_folder, link_target, remove_after_exit, remove_uninstall_entry,
+    set_uninstall_entry, uninstall_entry_text, write_link,
+};
 pub use sleep::{Sleeper, next_deadline};
 pub use window::{DEFAULT_SIZE, Platform, Window};
 
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::path::Path;
+
+/// The app's id (`SDL_SetAppMetadata`): the Wayland app id and X11 window class, and the
+/// name of its desktop entry and icons.
+pub const APP_ID: &CStr = c"dev.ruthenium.Ruthenium";
 
 /// Lowers the calling background worker thread's scheduling priority so meshing,
 /// visibility-graph, and GPU page-allocation threads do not preempt the main render

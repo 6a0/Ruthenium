@@ -27,6 +27,36 @@ fn decode() -> RgbaImage {
     RgbaImage::from_raw(img.width, img.height, img.to_rgba8()).expect("sizes match")
 }
 
+/// The logo as a PNG file at each side in `sizes` (straight alpha), for the icons the
+/// installed program's shortcuts show. Scaled in premultiplied alpha, so the transparent
+/// texels' colour doesn't fringe the edges.
+pub fn icon_pngs(sizes: &[u32]) -> Vec<Vec<u8>> {
+    let mut img = decode();
+    premultiply(&mut img);
+    // One cheap step to a large size, then each icon from that one.
+    let base = imageops::resize(&img, 512, 512, FilterType::Triangle);
+    sizes
+        .iter()
+        .map(|&side| {
+            let icon = imageops::resize(&base, side, side, FilterType::Lanczos3);
+            let pixels = icon
+                .pixels()
+                .map(|p| {
+                    let [r, g, b, a] = p.0.map(u32::from);
+                    let straight = |c: u32| (c * 255 + a / 2).checked_div(a).unwrap_or(0);
+                    ruthenium_assets::image::argb(a, straight(r), straight(g), straight(b))
+                })
+                .collect();
+            ruthenium_assets::Image {
+                width: side,
+                height: side,
+                pixels,
+            }
+            .encode_png()
+        })
+        .collect()
+}
+
 fn premultiply(img: &mut RgbaImage) {
     for p in img.pixels_mut() {
         let a = u32::from(p.0[3]);
@@ -104,5 +134,20 @@ mod tests {
                 .any(|p| p[3] == 255)
         );
         assert_eq!(logo.icon.len(), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn icons_are_pngs_of_each_size_with_clear_corners() {
+        let pngs = icon_pngs(&[16, 48, 256]);
+        for (png, side) in pngs.iter().zip([16, 48, 256]) {
+            let img = Image::decode_png(png).unwrap();
+            assert_eq!((img.width, img.height), (side, side));
+            assert_eq!(ruthenium_assets::image::alpha(img.get(0, 0)), 0);
+            assert!(
+                img.pixels
+                    .iter()
+                    .any(|&c| ruthenium_assets::image::alpha(c) == 255)
+            );
+        }
     }
 }

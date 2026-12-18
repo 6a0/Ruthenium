@@ -91,7 +91,7 @@ impl Platform {
             SDL_SetAppMetadata(
                 c"Ruthenium".as_ptr(),
                 version.as_ptr(),
-                c"dev.ruthenium.Ruthenium".as_ptr(),
+                crate::APP_ID.as_ptr(),
             );
             for (name, value) in VANILLA_HINTS {
                 SDL_SetHint(name.as_ptr(), value.as_ptr());

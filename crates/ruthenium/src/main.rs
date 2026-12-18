@@ -348,6 +348,10 @@ resets them all, and without one they are imported from vanilla's options.txt ag
 commands:
   version
       Print the version and the disclaimer.
+  uninstall [--yes [--delete-data]]
+      Remove the installed program and its shortcuts, asking first in a dialog
+      (--yes doesn't ask), and if you say so your settings, accounts, screenshots
+      and game files too (with --yes, only given --delete-data).
   locate  [--from <folder>]
       List the launcher folders searched for a verified game install.
   prepare [--from <folder>] [--data-dir <folder>] [--java <java>] [--exporters <jar>]
@@ -401,6 +405,7 @@ fn main() -> ExitCode {
         Some("assets") => assets_cmd::run(&args[1..]),
         Some("auth") => auth_cmd::run(&args[1..]),
         Some("connect") => connect_cmd::run(&args[1..]),
+        Some("uninstall") => install::uninstall::run(&args[1..]),
         Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             ExitCode::SUCCESS

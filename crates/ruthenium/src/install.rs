@@ -23,6 +23,11 @@ use std::time::{Duration, Instant};
 
 use ruthenium_prepare::discover::Env;
 
+pub mod shortcuts;
+pub mod uninstall;
+
+pub use shortcuts::{Places, Wanted};
+
 /// This program's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Paths a later start removes, one a line, in the installed program's folder (Windows
@@ -42,6 +47,8 @@ pub struct Plan {
     pub older: Option<Older>,
     /// Development (`--screen install`): shows the screens, installs nothing.
     pub preview: bool,
+    /// Where its shortcuts go.
+    pub places: Places,
 }
 
 /// An older version found where this one goes.
@@ -144,7 +151,10 @@ pub fn check(env: &Env) -> Start {
     };
     let downloads = ruthenium_platform::downloads_folder();
     let installed = installed_version(&program_in(&to));
-    let start = decide(&from, &to, downloads.as_deref(), installed, VERSION);
+    let mut start = decide(&from, &to, downloads.as_deref(), installed, VERSION);
+    if let Start::Offer(plan) = &mut start {
+        plan.places = Places::new(env, &plan.to);
+    }
     if start == Start::Run {
         clean_leftovers(to.parent().unwrap_or(&to));
     }
@@ -201,6 +211,7 @@ fn decide(from: &Path, to: &Path, downloads: Option<&Path>, installed: Found, ow
         in_downloads,
         older,
         preview: false,
+        places: Places::default(),
     })
 }
 
@@ -266,8 +277,10 @@ fn installed_version(exe: &Path) -> Found {
 }
 
 /// Installs as `plan` says, the original going too if `remove_original` (it always
-/// does from Downloads, and never on macOS).
-pub fn install(plan: &Plan, remove_original: bool) -> Result<Installed, String> {
+/// does from Downloads, and never on macOS), with the `shortcuts` asked for. An update
+/// keeps the shortcuts there are instead, made again for this version. A shortcut that
+/// can't be made doesn't stop it.
+pub fn install(plan: &Plan, remove_original: bool, shortcuts: Wanted) -> Result<Installed, String> {
     if plan.preview {
         return Err("a preview installs nothing".into());
     }
@@ -292,6 +305,14 @@ pub fn install(plan: &Plan, remove_original: bool) -> Result<Installed, String> 
     };
     if let Err(e) = ruthenium_platform::clear_download_mark(&plan.to) {
         eprintln!("[ruthenium] install: the download mark stays: {e}");
+    }
+    let shortcuts = if plan.older.is_some() {
+        plan.places.present()
+    } else {
+        shortcuts
+    };
+    for e in shortcuts::add(&plan.places, &program_in(&plan.to), shortcuts) {
+        eprintln!("[ruthenium] install: {e}");
     }
     Ok(Installed {
         at: plan.to.clone(),
@@ -361,6 +382,7 @@ pub fn preview_plan(env: &Env, kind: &str) -> Plan {
         in_downloads: kind != "outside",
         older: (kind == "update").then(|| Older::Version("0.9.2".into())),
         preview: true,
+        places: Places::default(),
     }
 }
 
@@ -443,26 +465,70 @@ mod tests {
             in_downloads,
             older: None,
             preview: false,
+            places: Places::default(),
         };
         let from = dir.path().join("download");
         std::fs::write(&from, "v1").unwrap();
-        let done = install(&plan(&from, true), false).unwrap();
+        let done = install(&plan(&from, true), false, Wanted::default()).unwrap();
         assert!(done.original_removed && !from.exists());
         assert_eq!(std::fs::read(&done.at).unwrap(), b"v1");
 
         std::fs::write(&from, "v2").unwrap();
-        let done = install(&plan(&from, false), false).unwrap();
+        let done = install(&plan(&from, false), false, Wanted::default()).unwrap();
         assert!(!done.original_removed && from.exists());
         assert_eq!(std::fs::read(&done.at).unwrap(), b"v2");
 
         std::fs::write(&from, "v3").unwrap();
-        let done = install(&plan(&from, false), true).unwrap();
+        let done = install(&plan(&from, false), true, Wanted::default()).unwrap();
         assert!(done.original_removed && !from.exists());
         assert_eq!(std::fs::read(&done.at).unwrap(), b"v3");
 
         let mut preview = plan(&from, true);
         preview.preview = true;
-        assert!(install(&preview, false).is_err());
+        assert!(install(&preview, false, Wanted::default()).is_err());
+    }
+
+    /// An update makes again the shortcuts there are, and only those.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn an_update_keeps_the_shortcuts_there_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("download");
+        std::fs::write(&from, "v2").unwrap();
+        let menu = dir
+            .path()
+            .join("applications/dev.ruthenium.Ruthenium.desktop");
+        std::fs::create_dir_all(menu.parent().unwrap()).unwrap();
+        std::fs::write(
+            &menu,
+            "[Desktop Entry]\nExec=old\nStartupWMClass=dev.ruthenium.Ruthenium\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("Desktop")).unwrap();
+        let plan = Plan {
+            from,
+            to: dir.path().join("bin/ruthenium"),
+            in_downloads: true,
+            older: Some(Older::Version("0.0.1".into())),
+            preview: false,
+            places: Places {
+                menu: Some(menu.clone()),
+                desktop: Some(dir.path().join("Desktop/Ruthenium.desktop")),
+                icons: None,
+                uninstall_entry: false,
+            },
+        };
+        let everything = Wanted {
+            menu: true,
+            desktop: true,
+        };
+        install(&plan, false, everything).unwrap();
+        let entry = std::fs::read_to_string(&menu).unwrap();
+        assert!(
+            entry.contains(&format!("Exec=\"{}\"", plan.to.display())),
+            "{entry}"
+        );
+        assert!(!dir.path().join("Desktop/Ruthenium.desktop").exists());
     }
 
     #[test]

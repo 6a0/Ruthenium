@@ -237,10 +237,14 @@ impl Setup {
         let Some(offer) = &self.offer else { return };
         let plan = offer.plan.clone();
         let remove = self.chosen(Choice::RemoveOriginal);
+        let shortcuts = crate::install::Wanted {
+            menu: self.chosen(Choice::AppMenu),
+            desktop: self.chosen(Choice::Desktop),
+        };
         self.fill = INSTALLING;
         self.state = match std::thread::Builder::new()
             .name("install".into())
-            .spawn(move || crate::install::install(&plan, remove))
+            .spawn(move || crate::install::install(&plan, remove, shortcuts))
         {
             Ok(work) => State::Installing {
                 since: Instant::now(),
@@ -948,6 +952,16 @@ mod tests {
                 in_downloads,
                 older,
                 preview: false,
+                places: crate::install::Places {
+                    menu: Some(
+                        dir.join("applications")
+                            .join("dev.ruthenium.Ruthenium.desktop"),
+                    ),
+                    desktop: Some(dir.join("Desktop").join("Ruthenium.desktop")),
+                    // (Drawing the icons takes seconds in a test build.)
+                    icons: None,
+                    uninstall_entry: false,
+                },
             },
             folder: "~/bin".into(),
         }
@@ -979,6 +993,7 @@ mod tests {
     fn the_offer_installs_then_signs_in_with_the_logo_refilling() {
         let dir = tempfile::tempdir().unwrap();
         let offer = offer_in(dir.path(), false, None);
+        let places = offer.plan.places.clone();
         let mut setup = Setup::install_first(request_in(dir.path()), true, false, offer);
         let view = setup.view();
         assert_eq!(view.buttons, [SetupButton::Install, SetupButton::Exit]);
@@ -1013,6 +1028,14 @@ mod tests {
         let done = setup.installed().unwrap();
         assert_eq!(std::fs::read(&done.at).unwrap(), b"a program");
         assert_eq!(done.original_removed, !cfg!(target_os = "macos"));
+        // The app menu's switch was on and the desktop's off (Windows makes links instead).
+        if cfg!(not(any(windows, target_os = "macos"))) {
+            let menu_only = crate::install::Wanted {
+                menu: true,
+                desktop: false,
+            };
+            assert_eq!(places.present(), menu_only);
+        }
     }
 
     #[test]
