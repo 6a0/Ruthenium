@@ -127,13 +127,13 @@ pub fn add(places: &Places, program: &Path, wanted: Wanted) -> Vec<String> {
         return failed;
     }
     if cfg!(windows) {
-        let icon = places
-            .icons
-            .clone()
-            .unwrap_or_else(|| program.with_file_name("ruthenium.ico"));
-        let pngs = ruthenium_ui::logo::icon_pngs(&ICO_SIZES);
-        let images: Vec<(u32, Vec<u8>)> = ICO_SIZES.into_iter().zip(pngs).collect();
-        note(&mut failed, "icon", std::fs::write(&icon, ico(&images)));
+        // Without a place for the icon file, the program stands for its own icon.
+        let icon = places.icons.clone().unwrap_or_else(|| program.to_owned());
+        if places.icons.is_some() {
+            let pngs = ruthenium_ui::logo::icon_pngs(&ICO_SIZES);
+            let images: Vec<(u32, Vec<u8>)> = ICO_SIZES.into_iter().zip(pngs).collect();
+            note(&mut failed, "icon", std::fs::write(&icon, ico(&images)));
+        }
         if places.uninstall_entry {
             note(&mut failed, "uninstall entry", register(program, &icon));
         }
