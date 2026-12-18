@@ -1330,24 +1330,31 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {key}"));
             first_texel(&i.rgba)
         };
+        // Read on first sight, from the packs the reload hands the renderer.
+        let resources = b.resources.as_ref().expect("the packs");
+        let lazy = |key: &str| {
+            let i = ruthenium_render::block_entity::renderer::entity_picture(resources, key, 16384)
+                .unwrap_or_else(|| panic!("no {key}"));
+            first_texel(&i.rgba)
+        };
         assert_eq!(
-            picture(&b.mob_textures, "zombie/zombie"),
+            lazy("zombie/zombie"),
             rgba(colour("minecraft:textures/entity/zombie/zombie.png"))
         );
         assert_eq!(
-            picture(&b.mob_textures, "equipment/horse_body/diamond"),
+            lazy("equipment/horse_body/diamond"),
             rgba(colour(
                 "minecraft:textures/entity/equipment/horse_body/diamond.png"
             ))
         );
         assert_eq!(
-            picture(&b.textures, "equipment/humanoid/diamond"),
+            lazy("equipment/humanoid/diamond"),
             rgba(colour(
                 "minecraft:textures/entity/equipment/humanoid/diamond.png"
             ))
         );
         assert_eq!(
-            picture(&b.textures, "custom:equipment/humanoid/ruby"),
+            lazy("custom:equipment/humanoid/ruby"),
             rgba(colour("custom:textures/entity/equipment/humanoid/ruby.png"))
         );
         assert_eq!(
@@ -1359,7 +1366,7 @@ mod tests {
             "vanilla's stay"
         );
         assert_eq!(
-            picture(&b.textures, "custom:banner/flag"),
+            lazy("custom:banner/flag"),
             rgba(colour("custom:textures/entity/banner/flag.png"))
         );
         assert_eq!(
@@ -1375,7 +1382,8 @@ mod tests {
             one(&b.glint[1]),
             rgba(colour("minecraft:textures/misc/enchanted_glint_item.png"))
         );
-        let paintings = b.paintings.as_ref().expect("paintings");
+        let paintings = ruthenium_render::block_entity::renderer::painting_atlas(resources, 16384)
+            .expect("paintings");
         let kebab = paintings.sprites["minecraft:kebab"];
         let at = |a: &ruthenium_render::SkyImage, uv: [f32; 4]| {
             let (x, y) = (

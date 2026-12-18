@@ -781,6 +781,54 @@ pub fn texture_paths() -> Vec<String> {
     out
 }
 
+/// The paintings' atlas of the packs, as the renderer builds it when a painting is first
+/// gathered.
+pub fn painting_atlas(
+    resources: &ruthenium_assets::Resources,
+    max_side: u32,
+) -> Option<PaintingAssets> {
+    let atlas = ruthenium_assets::atlas::build(
+        resources,
+        ruthenium_assets::atlas::atlas_def("paintings")?,
+        &ruthenium_assets::atlas::AtlasOptions {
+            mip_levels: 0,
+            max_size: max_side,
+            anisotropy_bit: 0,
+        },
+    )
+    .ok()?;
+    Some(PaintingAssets {
+        sprites: atlas
+            .sprites
+            .iter()
+            .map(|(id, s)| (id.to_string(), s.uv(atlas.width, atlas.height)))
+            .collect(),
+        missing: atlas.missing().uv(atlas.width, atlas.height),
+        atlas: SkyImage {
+            width: atlas.width,
+            height: atlas.height,
+            rgba: atlas.levels[0].to_rgba8(),
+        },
+    })
+}
+
+/// The picture at `path` (below `textures/entity`, without the suffix) as the packs have
+/// it, the highest one's first. How every picture that isn't eager is read, on first sight.
+pub fn entity_picture(
+    resources: &ruthenium_assets::Resources,
+    path: &str,
+    max_side: u32,
+) -> Option<SkyImage> {
+    let file = format!("{}.png", equipment::under("textures/entity", path));
+    let id = ruthenium_assets::Id::parse(&file)?;
+    let img = resources.get(&id)?.image(max_side).ok()?;
+    Some(SkyImage {
+        width: img.width,
+        height: img.height,
+        rgba: img.to_rgba8(),
+    })
+}
+
 /// Minimal core entity textures uploaded eagerly on world join (chests, shulkers, skulls,
 /// default skins, and banner cloth/base); banner/shield patterns, equipment layers,
 /// pottery patterns, vehicles, and special entity textures load lazily on first sight.
@@ -4907,15 +4955,7 @@ impl BlockEntityRenderer {
             }
             let image = self.mob_textures_waiting.remove(&path).or_else(|| {
                 let resources = self.resources.as_ref()?;
-                let file = format!("{}.png", equipment::under("textures/entity", &path));
-                let id = ruthenium_assets::Id::parse(&file)?;
-                let res = resources.get(&id)?;
-                let img = res.image(self.gpu.caps().max_image_dimension_2d).ok()?;
-                Some(SkyImage {
-                    width: img.width,
-                    height: img.height,
-                    rgba: img.to_rgba8(),
-                })
+                entity_picture(resources, &path, self.gpu.caps().max_image_dimension_2d)
             });
             let Some(i) = image else {
                 self.mob_textures_missing.insert(path);
@@ -5004,28 +5044,11 @@ impl BlockEntityRenderer {
                 && !self.painting_atlas_failed
                 && let Some(resources) = self.resources.as_ref()
             {
-                if let Some(def) = ruthenium_assets::atlas::atlas_def("paintings")
-                    && let Ok(pa) = ruthenium_assets::atlas::build(
-                        resources,
-                        def,
-                        &ruthenium_assets::atlas::AtlasOptions {
-                            mip_levels: 0,
-                            max_size: self.gpu.caps().max_image_dimension_2d,
-                            anisotropy_bit: 0,
-                        },
-                    )
-                {
-                    self.painting_sprites = pa
-                        .sprites
-                        .iter()
-                        .map(|(id, s)| (id.to_string(), s.uv(pa.width, pa.height)))
-                        .collect();
-                    self.painting_missing = pa.missing().uv(pa.width, pa.height);
-                    self.painting_atlas_waiting = Some(SkyImage {
-                        width: pa.width,
-                        height: pa.height,
-                        rgba: pa.levels[0].to_rgba8(),
-                    });
+                let max = self.gpu.caps().max_image_dimension_2d;
+                if let Some(pa) = painting_atlas(resources, max) {
+                    self.painting_sprites = pa.sprites;
+                    self.painting_missing = pa.missing;
+                    self.painting_atlas_waiting = Some(pa.atlas);
                 } else {
                     self.painting_atlas_failed = true;
                 }
