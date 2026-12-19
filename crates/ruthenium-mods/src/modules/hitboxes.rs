@@ -34,6 +34,13 @@ const HITBOX_WIDTHS: Kind = Kind::Slider {
     suffix: "%",
 };
 
+/// The look vector beside the box, instead of it and of the eye height, or not at all.
+/// (A switch until 2026-12-19: `true` and `false` in a profile are its first and last.)
+const LOOK_VECTORS: &[(&str, &str)] =
+    &[("on", "On"), ("vector_only", "Vector Only"), ("off", "Off")];
+const VECTOR_ONLY: usize = 1;
+const VECTOR_OFF: usize = 2;
+
 impl HudModule for Hitboxes {
     fn id(&self) -> &'static str {
         "hitboxes"
@@ -75,11 +82,11 @@ impl HudModule for Hitboxes {
                 "Red ring at each living entity's eye level",
                 true,
             ),
-            SettingDef::switch(
+            SettingDef::choice(
                 "look_vector",
                 "Look Vector",
-                "Blue line showing which way each entity looks",
-                true,
+                "Blue line showing which way each entity looks, with its box or alone",
+                LOOK_VECTORS,
             ),
             SettingDef::switch(
                 "category_colors",
@@ -106,6 +113,8 @@ pub struct HitboxStyle {
     pub colour: u32,
     /// The line width as a share of the game's base line width.
     pub width: f32,
+    /// The bounding boxes.
+    pub boxes: bool,
     /// Red ring at each living entity's eye level.
     pub eye_line: bool,
     /// Blue line showing which way each living entity looks.
@@ -132,11 +141,13 @@ pub fn hitbox_style_from(values: &[usize]) -> HitboxStyle {
     };
     let steps = i32::try_from(value(HITBOX_WIDTH)).unwrap_or(0);
     let percent = (min + step.saturating_mul(steps)).clamp(min, max);
+    let vector = value(HITBOX_LOOK_VECTOR);
     HitboxStyle {
         colour: colour(HITBOX_COLOUR),
         width: percent as f32 / 100.0,
-        eye_line: value(HITBOX_EYE_LINE) != 0,
-        look_vector: value(HITBOX_LOOK_VECTOR) != 0,
+        boxes: vector != VECTOR_ONLY,
+        eye_line: value(HITBOX_EYE_LINE) != 0 && vector != VECTOR_ONLY,
+        look_vector: vector != VECTOR_OFF,
         category_colours: value(HITBOX_CATEGORY_COLOURS) != 0,
         player_colour: colour(HITBOX_PLAYER_COLOUR),
         projectile_colour: colour(HITBOX_PROJECTILE_COLOUR),
@@ -225,6 +236,7 @@ mod tests {
         let default_style = HitboxStyle {
             colour: 0xFFFF_FFFF,
             width: 1.0,
+            boxes: true,
             eye_line: true,
             look_vector: true,
             category_colours: false,
@@ -241,7 +253,7 @@ mod tests {
             0xFF11_2233,
             0,
             0,
-            0,
+            VECTOR_OFF,
             1,
             0xFFAA_BBCC,
             0xFF12_3456,
@@ -253,6 +265,7 @@ mod tests {
             HitboxStyle {
                 colour: 0xFF11_2233,
                 width: 0.5,
+                boxes: true,
                 eye_line: false,
                 look_vector: false,
                 category_colours: true,
@@ -263,9 +276,37 @@ mod tests {
             }
         );
 
+        // The vector alone: no box, and no eye height though that is on.
+        assert_eq!(
+            hitbox_style_from(&[0xFFFF_FFFF, 2, 1, VECTOR_ONLY]),
+            HitboxStyle {
+                boxes: false,
+                eye_line: false,
+                ..default_style
+            }
+        );
+
         // Max width (step 10 -> 300%) and out-of-range step clamped to 300%.
         assert_eq!(hitbox_style_from(&[0xFFFF_FFFF, 10]).width, 3.0);
         assert_eq!(hitbox_style_from(&[0xFFFF_FFFF, 99]).width, 3.0);
+    }
+
+    /// Profiles from when the look vector was a switch keep what they said.
+    #[test]
+    fn a_switchs_look_vector_is_read_as_on_or_off() {
+        let i = by_id("hitboxes").unwrap();
+        let read = |value: &str| {
+            let file = format!("[hud.hitboxes]\nenabled = true\nlook_vector = {value}\n");
+            let profile = Profile::parse(&file).unwrap();
+            let again = Profile::parse(&profile.to_toml()).unwrap();
+            assert_eq!(again.state(i), profile.state(i));
+            assert!(profile.state(i).enabled);
+            profile.state(i).values[HITBOX_LOOK_VECTOR]
+        };
+        assert_eq!(read("true"), 0);
+        assert_eq!(read("false"), VECTOR_OFF);
+        assert_eq!(read("\"vector_only\""), VECTOR_ONLY);
+        assert_eq!(read("\"sideways\""), 0);
     }
 
     #[test]

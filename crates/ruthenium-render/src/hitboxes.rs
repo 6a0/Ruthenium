@@ -18,6 +18,8 @@ pub struct HitboxStyle {
     pub colour: u32,
     /// Line width multiplier relative to the game's base line width.
     pub width: f32,
+    /// Draw the bounding boxes.
+    pub boxes: bool,
     /// Draw a red horizontal ring at each living entity's eye level.
     pub eye_line: bool,
     /// Draw a blue facing line from each living entity's eyes.
@@ -40,6 +42,7 @@ impl Default for HitboxStyle {
         Self {
             colour: 0xFFFF_FFFF,
             width: 1.0,
+            boxes: true,
             eye_line: true,
             look_vector: true,
             category_colours: false,
@@ -172,14 +175,16 @@ pub fn gather(
         let box_abgr = argb_to_abgr(box_colour_argb(e.entity_type, style));
 
         // 12 edges of the entity's AABB: bottom ring, top ring, 4 vertical posts.
-        push_ring(out, x, y0, z, width, box_abgr);
-        push_ring(out, x, y1, z, width, box_abgr);
-        for [px, pz] in [[x[0], z[0]], [x[1], z[0]], [x[1], z[1]], [x[0], z[1]]] {
-            out.push(ExtraLine {
-                ends: [[px, y0, pz], [px, y1, pz]],
-                width,
-                abgr: box_abgr,
-            });
+        if style.boxes {
+            push_ring(out, x, y0, z, width, box_abgr);
+            push_ring(out, x, y1, z, width, box_abgr);
+            for [px, pz] in [[x[0], z[0]], [x[1], z[0]], [x[1], z[1]], [x[0], z[1]]] {
+                out.push(ExtraLine {
+                    ends: [[px, y0, pz], [px, y1, pz]],
+                    width,
+                    abgr: box_abgr,
+                });
+            }
         }
 
         let living = e.avatar.is_some() || e.mob.is_some();
@@ -395,6 +400,19 @@ mod tests {
         gather(&frame, 1.0, [0.0; 3], 2.5, &box_only, &mut out);
         assert_eq!(out.len(), 12);
         assert!(out.iter().all(|l| l.width == 5.0));
+
+        // The vector alone is one line for it, and nothing for what does not look.
+        let vector_only = HitboxStyle {
+            boxes: false,
+            eye_line: false,
+            ..style
+        };
+        gather(&frame, 1.0, [0.0; 3], 2.5, &vector_only, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].abgr, LOOK_VECTOR_ABGR);
+        frame.entities = std::sync::Arc::new(vec![base_entity(4, EntityType::Item)]);
+        gather(&frame, 1.0, [0.0; 3], 2.5, &vector_only, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

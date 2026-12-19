@@ -71,6 +71,8 @@ pub(super) fn display_special(state: u32) -> Option<(DisplaySpecial, Affine)> {
                     .rotate_x(FRAC_PI_2);
                 return Some((DisplaySpecial::Book, t));
             }
+            Kind::EndPortal => DisplaySpecial::EndCube(EndCubeEffect::Portal),
+            Kind::EndGateway => DisplaySpecial::EndCube(EndCubeEffect::Gateway),
             kind => DisplaySpecial::Entity(kind),
         };
         // (The same transformations as the block entities' own renderers.)
@@ -89,12 +91,6 @@ pub(super) fn display_special(state: u32) -> Option<(DisplaySpecial, Affine)> {
             let t = i.translate([0.5; 3]).rotate_y(angle).translate([-0.5; 3]);
             Some((DisplaySpecial::DecoratedPot, t))
         }
-        // `TheEndPortalRenderer.TRANSFORMATION`: the portal's slab.
-        "end_portal" => {
-            let t = i.translate([0.0, 0.375, 0.0]).scale([1.0, 0.375, 1.0]);
-            Some((DisplaySpecial::EndCube(EndCubeEffect::Portal), t))
-        }
-        "end_gateway" => Some((DisplaySpecial::EndCube(EndCubeEffect::Gateway), i)),
         _ => {
             let rest = name.strip_prefix("waxed_").unwrap_or(name);
             let weather = match rest.strip_suffix("copper_golem_statue")? {
@@ -241,7 +237,9 @@ impl BlockEntityRenderer {
                 }
             }
             Kind::Banner { .. } => (SOLID, self.mob_texture("banner/banner_base", textures)),
-            Kind::Sign { .. } | Kind::EnchantingTable => return,
+            Kind::Sign { .. } | Kind::EnchantingTable | Kind::EndPortal | Kind::EndGateway => {
+                return;
+            }
         };
         let usable = |t: Option<TextureId>| t.filter(|t| textures.is_ready(*t));
         let Some(texture) = usable(texture) else {
@@ -299,7 +297,11 @@ pub(super) fn display_models(kind: Kind, state: u32) -> Vec<(Model, Pose)> {
             (Model::WallBanner, Pose::Rest),
             (Model::WallFlag, Pose::Flag(0.0)),
         ],
-        Kind::Skull { .. } | Kind::Sign { .. } | Kind::EnchantingTable => Vec::new(),
+        Kind::Skull { .. }
+        | Kind::Sign { .. }
+        | Kind::EnchantingTable
+        | Kind::EndPortal
+        | Kind::EndGateway => Vec::new(),
     }
 }
 

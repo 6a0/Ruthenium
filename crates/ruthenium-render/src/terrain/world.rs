@@ -25,7 +25,7 @@
 //! Every stage is bounded: jobs out at once, results waiting for staging, slices
 //! reserved, and the pool's budget.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -54,7 +54,7 @@ use super::tracker::{Job, Since, Tracker, TrackerStats};
 use super::visibility::{Batch, Camera, Connectivity, Visibility};
 use crate::atmosphere::{Fog, Medium};
 use crate::block_entity::renderer::{
-    BlockEntityRenderer, MIN_VISIBILITY, PlayerView, SectionEntities,
+    BlockEntityRenderer, FAR_SQ, MIN_VISIBILITY, PlayerView, SectionEntities, reaches_far,
 };
 use crate::pipelines::PipelineId;
 use crate::terrain_vertex::VERTEX_BYTES;
@@ -1552,6 +1552,9 @@ pub(crate) struct WorldRenderer {
     removed: Vec<MeshRange>,
     /// The block entities of the sections that have some, as last meshed.
     block_entities: HashMap<SectionKey, Box<SectionEntities>>,
+    /// Those of them with something that is drawn from farther than the rest (an end
+    /// gateway).
+    far_block_entities: HashSet<SectionKey>,
     /// Tracker revision last pruned against `block_entities`.
     block_entities_revision: u64,
     /// Reusable scratch of visible within-range block-entity sections gathered outside the
@@ -2169,6 +2172,7 @@ impl WorldRenderer {
             camera: [0.0; 3],
             removed: Vec::new(),
             block_entities: HashMap::new(),
+            far_block_entities: HashSet::new(),
             block_entities_revision: u64::MAX,
             visible_block_entities: Vec::new(),
             visible: Vec::new(),
@@ -2460,6 +2464,7 @@ impl WorldRenderer {
         self.has_drawn_terrain = false;
         self.initial_load_done = false;
         self.block_entities.clear();
+        self.far_block_entities.clear();
         self.starved.clear();
         self.block_entities_revision = u64::MAX;
         for p in self.pending.drain(..) {
@@ -2761,6 +2766,11 @@ impl WorldRenderer {
                 continue;
             }
             let key = done.stamp.section;
+            if reaches_far(&done.block_entities) {
+                self.far_block_entities.insert(key);
+            } else {
+                self.far_block_entities.remove(&key);
+            }
             if done.block_entities.is_empty() {
                 self.block_entities.remove(&key);
             } else {
@@ -3641,11 +3651,12 @@ impl WorldRenderer {
             self.block_entities_revision = rev;
             let tracker = &self.tracker;
             self.block_entities.retain(|key, _| tracker.tracks(*key));
+            self.far_block_entities.retain(|key| tracker.tracks(*key));
         }
         if self.block_entities.is_empty() {
             return;
         }
-        // Cull by 64-block view distance, frustum, and fade outside the terrain read lock
+        // Cull by 64-block view distance (a gateway's is 256), frustum, and fade outside the terrain read lock
         // so `publish_level` isn't stalled while scanning distant or off-screen sections.
         const MAX_DIST_SQ: f64 = 64.0 * 64.0;
         let now = Instant::now();
@@ -3657,7 +3668,8 @@ impl WorldRenderer {
             let dx = camera[0] - camera[0].clamp(min_x, min_x + 16.0);
             let dy = camera[1] - camera[1].clamp(min_y, min_y + 16.0);
             let dz = camera[2] - camera[2].clamp(min_z, min_z + 16.0);
-            if dx * dx + dy * dy + dz * dz >= MAX_DIST_SQ {
+            let away = dx * dx + dy * dy + dz * dz;
+            if away >= MAX_DIST_SQ && (away >= FAR_SQ || !self.far_block_entities.contains(&key)) {
                 continue;
             }
             let low: [f32; 3] = std::array::from_fn(|i| ((key[i] << 4) - view.block[i]) as f32);

@@ -68,6 +68,10 @@ pub enum Kind {
     /// Only the book over it (`EnchantTableRenderer`): the table is an ordinary block
     /// model.
     EnchantingTable,
+    /// The End's sky in a slab (`TheEndPortalRenderer`), and in a whole block
+    /// (`TheEndGatewayRenderer`).
+    EndPortal,
+    EndGateway,
 }
 
 impl Kind {
@@ -81,6 +85,8 @@ impl Kind {
             "ender_chest" => return chest(Chest::Ender),
             "shulker_box" => return Some(Kind::Shulker(None)),
             "enchanting_table" => return Some(Kind::EnchantingTable),
+            "end_portal" => return Some(Kind::EndPortal),
+            "end_gateway" => return Some(Kind::EndGateway),
             _ => {}
         }
         match name.strip_prefix("waxed_").unwrap_or(name) {
@@ -248,7 +254,9 @@ pub fn transform(kind: Kind, state: u32) -> Affine {
         }
         Kind::Sign { hanging, wall } => sign_text(state, hanging, wall, true),
         // (Its renderer places the book itself: [`super::book::table_transform`].)
-        Kind::EnchantingTable => i,
+        Kind::EnchantingTable | Kind::EndGateway => i,
+        // `TheEndPortalRenderer.TRANSFORMATION`.
+        Kind::EndPortal => i.translate([0.0, 0.375, 0.0]).scale([1.0, 0.375, 1.0]),
         Kind::Banner { wall, .. } => {
             let angle = if wall { yaw() } else { sixteenths(state) };
             const SIZE: f32 = 2.0 / 3.0;
@@ -335,6 +343,10 @@ mod tests {
         );
         assert_eq!(of("piston_head"), None);
         assert_eq!(of("enchanting_table"), Some(Kind::EnchantingTable));
+        assert_eq!(of("end_portal"), Some(Kind::EndPortal));
+        assert_eq!(of("end_gateway"), Some(Kind::EndGateway));
+        // (Its block model is all there is of it.)
+        assert_eq!(of("end_portal_frame"), None);
         assert_eq!(of("white_bed"), None);
         assert_eq!(
             of("oak_sign"),
@@ -357,8 +369,8 @@ mod tests {
             .collect();
         blocks.dedup();
         // 3 chests and 8 copper ones, 17 shulker boxes, 14 skulls, 32 banners, four
-        // signs of each of 13 woods, and the enchanting table.
-        assert_eq!(blocks.len(), 3 + 8 + 17 + 14 + 32 + 52 + 1);
+        // signs of each of 13 woods, the enchanting table, the end portal and gateway.
+        assert_eq!(blocks.len(), 3 + 8 + 17 + 14 + 32 + 52 + 1 + 2);
     }
 
     #[test]

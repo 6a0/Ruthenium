@@ -66,9 +66,11 @@ mod maps;
 mod mob_anims;
 mod mobs;
 mod outline;
+mod portal;
 mod spit_bullet;
 mod vehicles;
 pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
+pub(crate) use portal::{FAR_SQ, reaches_far};
 // (The game's numbers as it writes them, in the shapes its cases have.)
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::excessive_precision)]
@@ -141,6 +143,18 @@ pub const MODEL_INSTANCED_VERTEX: VertexInput = VertexInput {
             format: vk::Format::R32G32B32A32_UINT,
         },
     ],
+};
+
+/// The same vertices' places alone, for `model_portal.vert`.
+pub const MODEL_PORTAL_VERTEX: VertexInput = VertexInput {
+    stride: VERTEX_BYTES as u32,
+    attributes: &[VertexAttribute {
+        offset: 0,
+        format: vk::Format::R32G32B32_SFLOAT,
+    }],
+    per_instance: false,
+    instance_stride: 0,
+    instance_attributes: &[],
 };
 
 /// Same 24-byte vertex buffer, omitting unused location 2 (`a_normal`) for `model_outline.vert`.
@@ -303,7 +317,6 @@ const DECORATED_POT_BASE_TEXTURE: &str = "decorated_pot/decorated_pot_base";
 const DECORATED_POT_SIDE_TEXTURE: &str = "decorated_pot/decorated_pot_side";
 const BELL_LAYER: &str = "minecraft:bell#main";
 const BELL_TEXTURE: &str = "bell/bell_body";
-const END_PORTAL_TEXTURE: &str = "end_portal/end_portal";
 /// Vanilla's 23 decorated pot pattern ids (`DecoratedPotPatterns.java`), in registry order.
 const POTTERY_PATTERNS: [&str; 23] = [
     "angler",
@@ -329,25 +342,6 @@ const POTTERY_PATTERNS: [&str; 23] = [
     "shelter",
     "skull",
     "snort",
-];
-/// `rendertype_end_portal.fsh`'s `COLORS`: 15 layers for `end_portal`, 16 for `end_gateway`.
-const END_PORTAL_COLORS: [[f32; 3]; 16] = [
-    [0.022_087, 0.098_399, 0.110_818],
-    [0.011_892, 0.095_924, 0.089_485],
-    [0.027_636, 0.101_689, 0.100_326],
-    [0.046_564, 0.109_883, 0.114_838],
-    [0.064_901, 0.117_696, 0.097_189],
-    [0.063_761, 0.086_895, 0.123_646],
-    [0.084_817, 0.111_994, 0.166_380],
-    [0.097_489, 0.154_120, 0.091_064],
-    [0.106_152, 0.131_144, 0.195_191],
-    [0.097_721, 0.110_188, 0.187_229],
-    [0.133_516, 0.138_278, 0.148_582],
-    [0.070_006, 0.243_332, 0.235_792],
-    [0.196_766, 0.142_899, 0.214_696],
-    [0.047_281, 0.315_338, 0.321_970],
-    [0.204_675, 0.390_010, 0.302_066],
-    [0.080_955, 0.314_821, 0.661_491],
 ];
 /// `BookSpecialRenderer`: degrees to radians (`0.017453292F`).
 const BOOK_DEGREES: f32 = 0.017_453_292;
@@ -383,6 +377,12 @@ impl Glint {
         let uq = (u.rem_euclid(1.0) * 4096.0).floor() as u32 & 0xFFF;
         let vq = (v.rem_euclid(1.0) * 4096.0).floor() as u32 & 0xFFF;
         Glint(Self::SCROLL_TAG | uq | (vq << 12))
+    }
+
+    /// 24 bits the part's own shader reads: an end portal's time.
+    #[inline]
+    fn bits(bits: u32) -> Glint {
+        Glint(Self::SCROLL_TAG | bits & 0x00FF_FFFF)
     }
 
     /// Non-zero scroll payload `uq | (vq << 12)` if this part scrolls UVs.
@@ -769,7 +769,8 @@ pub fn texture_paths() -> Vec<String> {
     out.push(book::TEXTURE.to_owned());
     out.push(CONDUIT_TEXTURE.to_owned());
     out.push(BELL_TEXTURE.to_owned());
-    out.push(END_PORTAL_TEXTURE.to_owned());
+    out.push(portal::STARS.to_owned());
+    out.push(portal::SKY.to_owned());
     out.push(DECORATED_POT_BASE_TEXTURE.to_owned());
     out.push(DECORATED_POT_SIDE_TEXTURE.to_owned());
     out.extend(POTTERY_PATTERNS.map(|p| format!("decorated_pot/{p}_pottery_pattern")));
@@ -815,14 +816,17 @@ pub fn painting_atlas(
     })
 }
 
-/// The picture at `path` (below `textures/entity`, without the suffix) as the packs have
-/// it, the highest one's first. How every picture that isn't eager is read, on first sight.
+/// The picture at `path` (below `textures/entity`, without the suffix; `../` is
+/// `textures`) as the packs have it, the highest one's first. How every picture that isn't eager is read, on first sight.
 pub fn entity_picture(
     resources: &ruthenium_assets::Resources,
     path: &str,
     max_side: u32,
 ) -> Option<SkyImage> {
-    let file = format!("{}.png", equipment::under("textures/entity", path));
+    let file = match path.strip_prefix("../") {
+        Some(path) => format!("textures/{path}.png"),
+        None => format!("{}.png", equipment::under("textures/entity", path)),
+    };
     let id = ruthenium_assets::Id::parse(&file)?;
     let img = resources.get(&id)?.image(max_side).ok()?;
     Some(SkyImage {
@@ -1121,39 +1125,6 @@ fn merge_special_textures(
             );
         }
     }
-}
-
-/// Packs normalized linear `[r, g, b]` into a `MODEL_PART` ABGR colour (opaque).
-fn pack_portal_rgb([r, g, b]: [f32; 3]) -> u32 {
-    let ch = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
-    0xFF00_0000 | (ch(b) << 16) | (ch(g) << 8) | ch(r)
-}
-
-/// Builds the opaque base + additive scrolling starfield layers for `EndCubeSpecialRenderer`
-/// (15 portal layers for `Portal`, 16 for `Gateway`, matching `rendertype_end_portal.fsh`).
-fn end_cube_layers(
-    effect: EndCubeEffect,
-    texture: TextureId,
-    elapsed_secs: f32,
-) -> Vec<(u8, TextureId, u32, Glint)> {
-    let count = match effect {
-        EndCubeEffect::Portal => 15,
-        EndCubeEffect::Gateway => 16,
-    };
-    let mut layers = Vec::with_capacity(1 + count);
-    layers.push((
-        SOLID,
-        texture,
-        pack_portal_rgb(END_PORTAL_COLORS[0]),
-        Glint::None,
-    ));
-    for (i, &rgb) in END_PORTAL_COLORS[..count].iter().enumerate() {
-        let layer = (i + 1) as f32;
-        let u = (17.0 / layer).rem_euclid(1.0);
-        let v = ((2.0 + layer / 1.5) * elapsed_secs * 0.005).rem_euclid(1.0);
-        layers.push((PORTAL, texture, pack_portal_rgb(rgb), Glint::scroll(u, v)));
-    }
-    layers
 }
 
 /// The skull model of a kind of head.
@@ -1904,7 +1875,8 @@ const EYES: u8 = 10;
 /// Directionally shaded translucent emissive (`RenderTypes.entityTranslucentEmissive`:
 /// breeze eyes, warden bioluminescent layers), alpha-cutout and translucent without depth write.
 const EMISSIVE: u8 = 11;
-/// Additive starfield layers for `EndCubeSpecialRenderer`.
+/// End portals and gateways (`portal.rs`): opaque, so drawn before all that is seen through
+/// ([`BlockEntityRenderer::submit_batch_runs`]).
 const PORTAL: u8 = 12;
 /// What only leaves its depth (`RenderTypes.waterMask`: a boat's water patch), drawn
 /// apart, just before the translucent terrain ([`BlockEntityRenderer::draw_water_mask`]).
@@ -2784,6 +2756,7 @@ struct CachedSection {
     signs: Vec<CachedSign>,
     enchants: Vec<CachedEnchant>,
     player_skulls: Vec<CachedPlayerSkull>,
+    ends: Vec<portal::CachedEnd>,
 }
 
 impl CachedSection {
@@ -3996,6 +3969,9 @@ pub(crate) struct BlockEntityRenderer {
     worn: Vec<(TextureId, u32)>,
     glint_pictures: [Option<TextureId>; 2],
     started: std::time::Instant,
+    /// The share of the level's day that has passed, in 24 bits
+    /// ([`Self::portal_set_time`]).
+    portal_time: u32,
     /// The glint's strength and speed, as the options have them.
     gui_glint_options: GlintOptions,
     /// Where a shield's picture is in the game's atlas of them.
@@ -4492,6 +4468,7 @@ impl BlockEntityRenderer {
             worn: Vec::new(),
             glint_pictures,
             started: std::time::Instant::now(),
+            portal_time: 0,
             gui_glint_options: GlintOptions::default(),
             gui_glint_shield: assets.gui_glint_shield,
             items,
@@ -5325,7 +5302,6 @@ impl BlockEntityRenderer {
         let sec_z = key[2] << 4;
         let has_lids = !frame.lids.is_empty();
         let has_breaking = marks.is_some() && !frame.breaking.is_empty();
-        let max_dist_sq = VIEW_DISTANCE * VIEW_DISTANCE;
         let chest_row = usize::from(self.christmas);
         if !has_lids && !has_breaking {
             let cached = self.cached_section(key, list, terrain, column, table, textures);
@@ -5351,7 +5327,7 @@ impl BlockEntityRenderer {
             let dy = f64::from(pos[1]) + 0.5 - camera[1];
             let dz = f64::from(pos[2]) + 0.5 - camera[2];
             let away = dx * dx + dy * dy + dz * dz;
-            if away >= max_dist_sq {
+            if away >= portal::reach_sq(Kind::of(u32::from(state))) {
                 continue;
             }
             // Its model reaches a block beyond its own at most, a banner two up.
@@ -5429,6 +5405,11 @@ impl BlockEntityRenderer {
                 self.stats.drawn += 1;
                 continue;
             }
+            if let Kind::EndPortal | Kind::EndGateway = kind {
+                self.add_end_block(kind, state, origin, textures);
+                self.stats.drawn += 1;
+                continue;
+            }
             let usable = |id: Option<TextureId>| id.filter(|t| textures.is_ready(*t));
             let first = self.instances.len();
             match kind {
@@ -5499,7 +5480,7 @@ impl BlockEntityRenderer {
                     self.add(kind, state, model, still, place, layer, texture, WHITE);
                     self.sort(first, layer);
                 }
-                Kind::Sign { .. } => {}
+                Kind::Sign { .. } | Kind::EndPortal | Kind::EndGateway => {}
                 Kind::EnchantingTable => {
                     let at = frame
                         .enchant_tables
@@ -5623,6 +5604,7 @@ impl BlockEntityRenderer {
         let mut signs = Vec::new();
         let mut enchants = Vec::new();
         let mut player_skulls = Vec::new();
+        let mut ends = Vec::new();
 
         for &(at, raw_state) in list {
             let pos = [
@@ -5672,6 +5654,9 @@ impl BlockEntityRenderer {
                 }
                 Kind::EnchantingTable => {
                     enchants.push(CachedEnchant { pos, light });
+                }
+                Kind::EndPortal | Kind::EndGateway => {
+                    ends.push(portal::CachedEnd { pos, kind, state });
                 }
                 Kind::Chest(chest) => {
                     let (model, half) = place::chest_half(state);
@@ -5881,6 +5866,7 @@ impl BlockEntityRenderer {
             signs,
             enchants,
             player_skulls,
+            ends,
         });
         if self.section_cache.len() >= 2048 {
             self.section_cache.clear();
@@ -5984,7 +5970,10 @@ impl BlockEntityRenderer {
             self.block_plan.frame_camera = camera;
             self.block_plan.frame_view = Some(*view);
         }
-        if cached.signs.is_empty() && cached.enchants.is_empty() && cached.player_skulls.is_empty()
+        if cached.signs.is_empty()
+            && cached.enchants.is_empty()
+            && cached.player_skulls.is_empty()
+            && cached.ends.is_empty()
         {
             return;
         }
@@ -6000,12 +5989,12 @@ impl BlockEntityRenderer {
                 pos[2] as f32 + origin_base[2],
             ]
         };
-        let check_visible = |pos: [i32; 3]| -> Option<(f64, [f32; 3])> {
+        let visible_within = |pos: [i32; 3], reach_sq: f64| -> Option<(f64, [f32; 3])> {
             let dx = f64::from(pos[0]) + 0.5 - camera[0];
             let dy = f64::from(pos[1]) + 0.5 - camera[1];
             let dz = f64::from(pos[2]) + 0.5 - camera[2];
             let away = dx * dx + dy * dy + dz * dz;
-            if away >= max_dist_sq {
+            if away >= reach_sq {
                 return None;
             }
             if !all_visible {
@@ -6021,6 +6010,7 @@ impl BlockEntityRenderer {
             }
             Some((away, origin_of(pos)))
         };
+        let check_visible = |pos: [i32; 3]| visible_within(pos, max_dist_sq);
 
         for s in &cached.signs {
             let (away, origin) = if all_visible {
@@ -6067,6 +6057,13 @@ impl BlockEntityRenderer {
                     );
                     self.stats.drawn += 1;
                 }
+            }
+        }
+
+        for e in &cached.ends {
+            if let Some((_, origin)) = visible_within(e.pos, portal::reach_sq(Some(e.kind))) {
+                self.add_end_block(e.kind, e.state, origin, textures);
+                self.stats.drawn += 1;
             }
         }
 
@@ -11483,24 +11480,8 @@ impl BlockEntityRenderer {
                     |name, m| state.pose(name, m),
                 );
             }
-            // `EndCubeSpecialRenderer`: unit cube with unshaded base + additive scrolling
-            // starfield layers (`end_portal`: 15 layers, `end_gateway`: 16 layers).
-            Special::EndCube { effect } => {
-                let Some(t) = self.mob_texture(END_PORTAL_TEXTURE, textures) else {
-                    return;
-                };
-                let elapsed = self.started.elapsed().as_secs_f32();
-                let layers = end_cube_layers(effect, t, elapsed);
-                let portal_light = entities::UNSHADED | record_light(15, 15);
-                self.add_model_layers(
-                    Model::EndCube,
-                    Pose::Rest,
-                    placed,
-                    portal_light,
-                    &layers,
-                    false,
-                );
-            }
+            // `EndCubeSpecialRenderer`.
+            Special::EndCube { effect } => self.add_end_faces(effect, placed, false, textures),
             Special::Other => {}
         }
     }
@@ -14165,11 +14146,15 @@ impl BlockEntityRenderer {
         } else {
             armour.clone()
         };
+        let portals = batch_runs.partition_point(|r| r.layer < PORTAL)
+            ..batch_runs.partition_point(|r| r.layer <= PORTAL);
         let stretches = [
             (0..armour.start, None),
             (armour.clone(), Some(PipelineId::ModelCutout)),
             (armour_backs, Some(PipelineId::ModelCutoutBacks)),
-            (armour.end..batch_runs.len(), None),
+            (portals.clone(), None),
+            (armour.end..portals.start, None),
+            (portals.end..batch_runs.len(), None),
         ];
         debug_assert_eq!(vertices.1 % VERTEX_BYTES as u64, 0);
         let model_base_vertex = (vertices.1 / VERTEX_BYTES as u64) as i32;
@@ -17469,6 +17454,7 @@ mod tests {
             signs: Vec::new(),
             enchants: Vec::new(),
             player_skulls: Vec::new(),
+            ends: Vec::new(),
         };
         let (before, after) = ([([1, 2, 3], 7)], [([1, 2, 3], 7), ([4, 2, 3], 7)]);
         assert!(made(&before).made_from(&column, &before));
@@ -17978,6 +17964,15 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].quads, 6);
         let first = out[0].first_quad as usize;
+        // Its first two faces are its bottom and its top, all that shows of a portal:
+        // where `TheEndPortalRenderer` has its `BOTTOM` and `TOP`.
+        let slab = place::transform(Kind::EndPortal, 0).then_inner(out[0].transform);
+        for (face, height) in set.quads()[first..first + 2].iter().zip([0.375, 0.75]) {
+            for [x, y, z, ..] in face.corners {
+                let p = slab.point([x / 16.0, y / 16.0, z / 16.0]);
+                assert!((p[1] - height).abs() < 1e-6, "{p:?}");
+            }
+        }
         let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         for f in &set.quads()[first..first + 6] {
             for [x, y, z, ..] in f.corners {
@@ -18053,25 +18048,6 @@ mod tests {
     }
 
     #[test]
-    fn end_cube_layers_distinguish_portal_and_gateway_and_scroll_over_time() {
-        let portal_t0 = end_cube_layers(EndCubeEffect::Portal, TextureId::MISSING, 0.0);
-        let portal_t1 = end_cube_layers(EndCubeEffect::Portal, TextureId::MISSING, 10.0);
-        let gateway_t0 = end_cube_layers(EndCubeEffect::Gateway, TextureId::MISSING, 0.0);
-        // 1 solid base + 15/16 additive portal layers.
-        assert_eq!(portal_t0.len(), 16);
-        assert_eq!(gateway_t0.len(), 17);
-        assert_eq!(portal_t0[0].0, SOLID);
-        assert_eq!(portal_t0[0].3, Glint::None);
-        assert!(portal_t0[1..].iter().all(|l| l.0 == PORTAL));
-        assert!(gateway_t0[1..].iter().all(|l| l.0 == PORTAL));
-        // Gateway's 16th layer carries the royal-blue colour from `COLORS[15]`.
-        assert_eq!(gateway_t0[16].2, pack_portal_rgb(END_PORTAL_COLORS[15]));
-        // Scrolling advances `v` over time and keeps `u` distinct across layers.
-        assert_ne!(portal_t0[1].3, portal_t1[1].3);
-        assert_ne!(portal_t0[1].3, portal_t0[2].3);
-    }
-
-    #[test]
     fn custom_special_textures_merge_for_lazy_upload_without_overwriting_existing() {
         let mut waiting = HashMap::new();
         waiting.insert(
@@ -18120,6 +18096,7 @@ mod tests {
             "conduit/base",
             "bell/bell_body",
             "end_portal/end_portal",
+            "../environment/end_sky",
             "decorated_pot/decorated_pot_base",
             "decorated_pot/decorated_pot_side",
             "decorated_pot/angler_pottery_pattern",
@@ -18129,12 +18106,12 @@ mod tests {
         }
         assert!(!paths.iter().any(|p| p == "chest/ender_left"));
         // 22 chests, 17 shulker boxes, 7 skulls, 18 skins (one of which a skull has),
-        // the trident, the enchanting table's book, conduit, bell, end portal, 2+23
+        // the trident, the enchanting table's book, conduit, bell, end portal's two, 2+23
         // decorated pot textures, the other entities', and the boats' and minecarts'.
         let vehicles = vehicles::texture_paths().count();
         assert_eq!(
             paths.len(),
-            22 + 17 + 7 + 17 + 1 + 1 + 1 + 1 + 1 + 2 + 23 + entities::TEXTURES.len() + vehicles
+            22 + 17 + 7 + 17 + 1 + 1 + 1 + 1 + 2 + 2 + 23 + entities::TEXTURES.len() + vehicles
         );
         assert!(paths.iter().any(|p| p == "chest_boat/pale_oak"));
         assert!(paths.iter().any(|p| p == TRIDENT));

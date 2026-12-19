@@ -2480,6 +2480,7 @@ impl Menu {
                 .map(|h| ruthenium_render::HitboxStyle {
                     colour: h.colour,
                     width: h.width,
+                    boxes: h.boxes,
                     eye_line: h.eye_line,
                     look_vector: h.look_vector,
                     category_colours: h.category_colours,

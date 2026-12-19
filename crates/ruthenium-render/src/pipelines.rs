@@ -182,8 +182,8 @@ pub enum PipelineId {
     ModelRepeatTranslucent,
     ModelEyes,
     ModelEmissive,
-    /// Additive repeating starfield layers of an end portal or end gateway cube
-    /// (`EndCubeSpecialRenderer`), drawn over its opaque base cube.
+    /// The faces of end portals and end gateways (`RenderPipelines.END_PORTAL`,
+    /// `END_GATEWAY`).
     ModelPortal,
     /// What only leaves its depth (`RenderPipelines.WATER_MASK`: a boat's water patch,
     /// which keeps the water out of the boat).
@@ -1339,13 +1339,17 @@ impl PipelineId {
                 Depth::Test,
                 false,
             ),
-            PipelineId::ModelPortal => model(
-                "model_portal",
-                &shaders::MODEL_REPEAT_FRAG,
-                Blend::Glow,
-                Depth::Test,
-                true,
-            ),
+            PipelineId::ModelPortal => GraphicsDesc {
+                vertex: shaders::MODEL_PORTAL_VERT.words(),
+                vertex_input: Some(crate::block_entity::renderer::MODEL_PORTAL_VERTEX),
+                ..model(
+                    "model_portal",
+                    &shaders::MODEL_PORTAL_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    true,
+                )
+            },
             // (Depth tested and written, the back culled: `DepthStencilState.DEFAULT` and
             // the pipeline's own culling; its colour target's write mask is none.)
             PipelineId::ModelWaterMask => model(

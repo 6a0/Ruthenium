@@ -240,8 +240,13 @@ fn read_placement(v: Option<&toml::Value>, default: Placement) -> Placement {
 fn read_value(def: &SettingDef, v: &toml::Value) -> Option<usize> {
     match def.kind {
         Kind::Switch => v.as_bool().map(usize::from),
+        // (Or `true` and `false`, as one that was a switch was written.)
         Kind::Choice(options) => {
-            let key = v.as_str()?;
+            let key = match v {
+                toml::Value::Boolean(true) => "on",
+                toml::Value::Boolean(false) => "off",
+                v => v.as_str()?,
+            };
             options.iter().position(|o| o.0 == key)
         }
         Kind::Slider { min, max, step, .. } => {

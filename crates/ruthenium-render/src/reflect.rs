@@ -514,6 +514,7 @@ mod tests {
                 &shaders::MODEL_PLAN_FACES_PLAIN_VERT,
                 &shaders::MODEL_FACES_PLAIN_FRAG,
             ),
+            (&shaders::MODEL_PORTAL_VERT, &shaders::MODEL_PORTAL_FRAG),
         ] {
             let vert = interface(vertex.words());
             let frag = interface(fragment.words());
@@ -615,6 +616,8 @@ mod tests {
             b::MODEL_PUSH_BYTES
         );
         assert_eq!(pushed(&shaders::MODEL_VERT), model_full);
+        assert_eq!(pushed(&shaders::MODEL_PORTAL_VERT), model_full);
+        assert_eq!(pushed(&shaders::MODEL_PORTAL_FRAG), model_frag);
         let mut model_plan_full = model_full.clone();
         model_plan_full.extend([
             (Type::Uint, b::MODEL_PUSH_BYTES as u32),

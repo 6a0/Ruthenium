@@ -3655,6 +3655,7 @@ impl Renderer {
             let started = std::time::Instant::now();
             let mut lap = Lap::start(self.frame_parts);
             models.begin();
+            models.portal_set_time(w.frame.game_time, w.partial_tick);
             if let Some(hud) = &mut self.hud {
                 hud.begin();
             }
