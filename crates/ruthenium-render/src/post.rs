@@ -318,6 +318,25 @@ pub(crate) const OUTLINE_CHAIN: [Step; 4] = [
     Step::new(Mode::Blit, Slot::Swap, false, Slot::Outline).with([1.0; 4]),
 ];
 
+/// The outline's chain as it is drawn: the shapes go into the chain's own target, so
+/// each pass draws into the other of the two and the blurred edges end in the outline's
+/// target with no copy back (vanilla's last pass, which changes nothing).
+pub(crate) fn outline_steps() -> [Step; 3] {
+    let other = |s: Slot| match s {
+        Slot::Outline => Slot::Swap,
+        Slot::Swap => Slot::Outline,
+        s => s,
+    };
+    [OUTLINE_CHAIN[0], OUTLINE_CHAIN[1], OUTLINE_CHAIN[2]].map(|s| Step {
+        src: other(s.src),
+        out: other(s.out),
+        ..s
+    })
+}
+
+/// Where [`outline_steps`] wants the shapes drawn.
+pub(crate) const OUTLINE_SHAPES: Slot = Slot::Swap;
+
 /// Bytes of `post.frag`'s push constants.
 pub(crate) const PUSH: usize = 96;
 
@@ -424,6 +443,20 @@ impl Targets {
         textures: &TextureTable,
         steps: &[Step],
     ) {
+        self.record_within(encoder, pipelines, textures, steps, None);
+    }
+
+    /// [`Self::record`], each pass drawing only inside `within` (rectangles of pixels
+    /// that share none) if that is given: the rest of each target stays as it was, or
+    /// becomes anything.
+    pub fn record_within(
+        &self,
+        encoder: &mut Encoder<'_>,
+        pipelines: &Pipelines,
+        textures: &TextureTable,
+        steps: &[Step],
+        within: Option<&[[i32; 4]]>,
+    ) {
         let ids = |s: Slot| self.get(s).unwrap_or(TextureId::MISSING);
         for step in steps {
             let push = push(step, ids, self.size());
@@ -431,7 +464,18 @@ impl Targets {
             // SAFETY: the push constants are post.frag's, which reads no frame data; the
             // textures it names are these targets, drawn into earlier this frame, and
             // none is the one drawn into (no chain reads what it writes).
-            unsafe { pass.draw(PipelineId::Post.index(), &push, 3, 1) };
+            unsafe {
+                match within {
+                    None => pass.draw(PipelineId::Post.index(), &push, 3, 1),
+                    Some(rects) => {
+                        for &rect in rects {
+                            if pass.set_scissor(rect) {
+                                pass.draw(PipelineId::Post.index(), &push, 3, 1);
+                            }
+                        }
+                    }
+                }
+            };
             pass.finish();
         }
     }
@@ -554,6 +598,24 @@ mod tests {
             }
         }
         assert_eq!(OUTLINE_CHAIN.last().unwrap().out, Slot::Outline);
+        // As drawn: vanilla's passes but the copy back, between the same two targets the
+        // other way round, from where the shapes are to where the outline is read.
+        let drawn = outline_steps();
+        assert_eq!(drawn[0].src, OUTLINE_SHAPES);
+        assert_eq!(drawn.last().unwrap().out, Slot::Outline);
+        assert_eq!(OUTLINE_CHAIN[3].mode, Mode::Blit);
+        assert_eq!(OUTLINE_CHAIN[3].params[0], [1.0; 4]);
+        for (ours, theirs) in drawn.iter().zip(&OUTLINE_CHAIN) {
+            assert_ne!(ours.src, ours.out);
+            assert_eq!(
+                (ours.mode, ours.linear, ours.second, ours.params),
+                (theirs.mode, theirs.linear, theirs.second, theirs.params)
+            );
+            assert_eq!((ours.src, ours.out), (theirs.out, theirs.src));
+        }
+        for pair in drawn.windows(2) {
+            assert_eq!(pair[0].out, pair[1].src);
+        }
     }
 
     #[test]

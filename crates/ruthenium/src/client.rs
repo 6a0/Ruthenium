@@ -343,6 +343,9 @@ pub struct Options {
     pub packs_screen: bool,
     /// Whether post effects and Glowing outlines are drawn (the default) or left out.
     pub post_effects: Option<bool>,
+    /// Whether the Glowing outline's passes are kept to the tiles of the screen its
+    /// shapes reach (the default) or take the whole screen: the same picture.
+    pub outline_regions: Option<bool>,
 }
 
 impl Options {
@@ -471,6 +474,7 @@ impl Options {
             local_packs: None,
             packs_screen: false,
             post_effects: None,
+            outline_regions: None,
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -836,9 +840,9 @@ impl Options {
                 | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
-                | "--local-packs" | "--post-effects" | "--chat-hover" | "--gui-book"
-                | "--advancements" | "--camera-overlays" | "--dialog-blur" | "--gui-entities"
-                | "--map-pictures" | "--item-components" | "--table-book" => {
+                | "--local-packs" | "--post-effects" | "--outline-regions" | "--chat-hover"
+                | "--gui-book" | "--advancements" | "--camera-overlays" | "--dialog-blur"
+                | "--gui-entities" | "--map-pictures" | "--item-components" | "--table-book" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -872,6 +876,7 @@ impl Options {
                         "--particles" => o.particles = Some(on),
                         "--local-packs" => o.local_packs = Some(on),
                         "--post-effects" => o.post_effects = Some(on),
+                        "--outline-regions" => o.outline_regions = Some(on),
                         "--chat-hover" => o.chat_hover = Some(on),
                         "--dialog-blur" => o.dialog_blur = Some(on),
                         "--item-components" => o.item_components = Some(on),
@@ -1638,6 +1643,9 @@ fn run_inner(
     renderer.set_weather_time(opts.weather_time);
     if let Some(on) = opts.post_effects {
         renderer.set_post_effects(on);
+    }
+    if let Some(on) = opts.outline_regions {
+        renderer.set_outline_regions(on);
     }
     if let Some(on) = opts.translucent {
         renderer.set_translucent(on);

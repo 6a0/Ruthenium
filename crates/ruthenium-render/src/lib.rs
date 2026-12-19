@@ -400,6 +400,10 @@ struct Overhead<'a> {
     )>,
 }
 
+/// The outline's picture to lay over the world: the push constants that copy it, and
+/// where it is anything (rectangles of pixels), if not anywhere.
+type OutlineOver<'a> = (&'a [u8; post::PUSH], Option<&'a [[i32; 4]]>);
+
 /// Draws the world and its sky into `pass`, which has a depth attachment, in the order
 /// asked for, and `front` over them.
 ///
@@ -421,7 +425,7 @@ unsafe fn draw_world(
     hand: Option<&View>,
     size: [f32; 2],
     overhead: Overhead<'_>,
-    outline: Option<&[u8; post::PUSH]>,
+    outline: Option<OutlineOver<'_>>,
     probe: &mut Probe<'_>,
     // Development: the solid and cutout terrain and nothing after it (the occlusion
     // probe's frame).
@@ -686,10 +690,22 @@ unsafe fn draw_world(
     draw_marks(pass, frame_data, When::Last);
     // Glowing: the outline's picture over everything drawn of the world, the hands too
     // (`GameRenderer.render`: `blitEntityOutline` after `renderLevel`).
-    if let Some(push) = outline {
+    if let Some((push, shown)) = outline {
         // SAFETY: post.frag's push constants, copying the outline's target, drawn and
         // put through its chain this frame, the size of the target drawn into.
-        unsafe { pass.draw(PipelineId::OutlineComposite.index(), push, 3, 1) };
+        unsafe {
+            match shown {
+                None => pass.draw(PipelineId::OutlineComposite.index(), push, 3, 1),
+                Some(rects) => {
+                    for &rect in rects {
+                        if pass.set_scissor(rect) {
+                            pass.draw(PipelineId::OutlineComposite.index(), push, 3, 1);
+                        }
+                    }
+                    pass.reset_scissor();
+                }
+            }
+        };
     }
 }
 
@@ -1216,6 +1232,9 @@ pub struct Renderer {
     /// targets they draw into while a frame needs them; the ids asked for that have no
     /// native effect, said once.
     post_effects: bool,
+    /// Whether the outline's passes are kept to the tiles of the screen its shapes
+    /// reach (`--outline-regions off` gives them the whole screen).
+    outline_regions: bool,
     post: Option<post::Targets>,
     post_requests: post::Requests,
     /// A target could not be made: said once until one is.
@@ -1417,6 +1436,7 @@ impl Renderer {
             menu_icons_wanted: false,
             glass_fallbacks: 0,
             post_effects: true,
+            outline_regions: true,
             post: None,
             post_requests: post::Requests::default(),
             post_failed: false,
@@ -3141,6 +3161,12 @@ impl Renderer {
         self.post_effects = on;
     }
 
+    /// Whether the Glowing outline's passes are kept to the tiles of the screen its
+    /// shapes reach (they are unless said otherwise; the picture is the same).
+    pub fn set_outline_regions(&mut self, on: bool) {
+        self.outline_regions = on;
+    }
+
     /// The icons' image, while a menu over the world shows items.
     fn update_icons(&mut self, wanted: bool, surface: Option<SwapchainInfo>) {
         let keep = match (&self.icons, surface) {
@@ -3803,7 +3829,9 @@ impl Renderer {
             hud::HudPart::All
         };
         let post_size = self.post.as_ref().map_or([1.0; 2], post::Targets::size);
-        let outline_push = outline.map(|t| post::copy_push(t, post_size));
+        let mut outline_push = outline.map(|t| post::copy_push(t, post_size));
+        // Where the outline is laid over the world, if not everywhere.
+        let mut outline_shown: Option<Vec<[i32; 4]>> = None;
         self.frame_data.begin_frame(ctx.slot());
         // Whether the world's pass may test which terrain sections are hidden (including
         // `Testing::Look` probes), and whether it will actually pause mid-pass for
@@ -3870,37 +3898,76 @@ impl Renderer {
         // The shapes of what glows and the outline's chain, then the world into the post
         // effects' picture and their chains, in the order asked for: before the passes
         // that lay them over the world, or show them.
-        if let (Some(target), Some(seen), Some(world), Some(models), Some(p)) = (
+        if let (Some(_), Some(seen), Some(world), Some(models), Some(p)) = (
             outline,
             &view,
             &self.world,
             &mut self.block_entities,
             &self.post,
         ) && let Some((lightmap, indices)) = world.shared()
+            && let Some(shapes) = p.get(post::OUTLINE_SHAPES)
         {
-            let zone = self.frames.zone_begin(&ctx, "outline");
-            let mut pass =
-                encoder.texture_pass_cleared(&self.pipelines, &self.textures, target, [0.0; 4]);
-            // SAFETY: the world is ready (`view`), and with it what it shares; this
-            // frame's uploads are recorded.
-            unsafe {
-                models.draw_outlines(
-                    &mut pass,
-                    &mut self.frame_data,
-                    &seen.view,
-                    lightmap,
-                    indices,
-                )
-            };
-            pass.finish();
-            p.record(
-                &mut encoder,
-                &self.pipelines,
-                &self.textures,
-                &post::OUTLINE_CHAIN,
+            use block_entity::renderer::OutlineRegion;
+            let region = models.outline_region(
+                &seen.view,
+                [post_size[0] as u32, post_size[1] as u32],
+                self.outline_regions,
             );
-            self.frames.zone_end(&ctx, zone);
+            if region == OutlineRegion::Nothing {
+                // What glows is out of view: nothing to draw, nothing to lay over.
+                outline_push = None;
+            } else {
+                let zone = self.frames.zone_begin(&ctx, "outline");
+                let worked = match &region {
+                    OutlineRegion::Tiles { worked, .. } => Some(worked.as_slice()),
+                    _ => None,
+                };
+                let mut pass = match worked {
+                    None => encoder.texture_pass_cleared(
+                        &self.pipelines,
+                        &self.textures,
+                        shapes,
+                        [0.0; 4],
+                    ),
+                    // Only where the chain reads: the rest of the target is not read
+                    // into anything shown.
+                    Some(rects) => {
+                        let mut pass =
+                            encoder.texture_pass(&self.pipelines, &self.textures, shapes);
+                        for &rect in rects {
+                            pass.clear_color_rect(rect, [0.0; 4]);
+                        }
+                        pass
+                    }
+                };
+                // SAFETY: the world is ready (`view`), and with it what it shares; this
+                // frame's uploads are recorded.
+                unsafe {
+                    models.draw_outlines(
+                        &mut pass,
+                        &mut self.frame_data,
+                        &seen.view,
+                        lightmap,
+                        indices,
+                    )
+                };
+                pass.finish();
+                p.record_within(
+                    &mut encoder,
+                    &self.pipelines,
+                    &self.textures,
+                    &post::outline_steps(),
+                    worked,
+                );
+                self.frames.zone_end(&ctx, zone);
+                if let OutlineRegion::Tiles { shown, .. } = region {
+                    outline_shown = Some(shown);
+                }
+            }
         }
+        let outline_over = outline_push
+            .as_ref()
+            .map(|push| (push, outline_shown.as_deref()));
         let mut post_copy = None;
         if let (Some(main), Some(seen), Some(renderer), Some(depth)) =
             (post_main, &view, &mut self.world, &self.depth)
@@ -3937,7 +4004,7 @@ impl Renderer {
                         weather: self.weather.as_mut(),
                         particles: self.particles.as_mut().map(|p| (p, seen.particles)),
                     },
-                    outline_push.as_ref(),
+                    outline_over,
                     &mut Probe {
                         on: self.frame_parts,
                         frames: &mut self.frames,
@@ -4048,7 +4115,7 @@ impl Renderer {
                                             .as_mut()
                                             .map(|p| (p, seen.particles)),
                                     },
-                                    outline_push.as_ref(),
+                                    outline_over,
                                     &mut Probe {
                                         on: self.frame_parts,
                                         frames: &mut self.frames,
@@ -4326,7 +4393,7 @@ impl Renderer {
                                     weather: self.weather.as_mut(),
                                     particles: self.particles.as_mut().map(|p| (p, seen.particles)),
                                 },
-                                outline_push.as_ref(),
+                                outline_over,
                                 &mut Probe {
                                     on: self.frame_parts,
                                     frames: &mut self.frames,

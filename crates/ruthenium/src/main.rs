@@ -319,6 +319,10 @@ With no command, opens the game window. Options:
                          whether post effects (/posteffect, a spectated creeper's,
                          spider's or enderman's view) and Glowing outlines are drawn
                          (on, the default)
+  --outline-regions <on|off>
+                         whether the Glowing outline's passes are kept to the parts
+                         of the screen its shapes reach (on, the default) or take
+                         the whole screen: the picture is the same
   --light-flicker <on|off>
                          whether block light flickers (on, the default); off, two
                          frames of one place and time are the same picture

@@ -71,6 +71,7 @@ mod special_blocks;
 mod spit_bullet;
 mod vehicles;
 pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
+pub(crate) use outline::OutlineRegion;
 pub(crate) use portal::{FAR_SQ, reaches_far};
 // (The game's numbers as it writes them, in the shapes its cases have.)
 #[cfg(test)]
@@ -4052,6 +4053,9 @@ pub(crate) struct BlockEntityRenderer {
     /// Where the parts of entities with an outline begin and end: from each mark's
     /// instance on, the outline's colour (`0xRRGGBB`), or none.
     outline_marks: Vec<(usize, Option<u32>)>,
+    /// The frame's parts with an outline, listed for their draws, and what is kept of
+    /// their vertices from frame to frame.
+    outlines: outline::Outlines,
     /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks,
     /// conduits' wind, beacons' beams).
     lit_quads: [Vec<LitQuad>; 6],
@@ -4531,6 +4535,7 @@ impl BlockEntityRenderer {
             player_order: Vec::new(),
             player_visible: Vec::new(),
             outline_marks: Vec::new(),
+            outlines: outline::Outlines::default(),
             lit_quads: Default::default(),
             camera_axes: [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             wind_frames: HashMap::new(),
@@ -4785,6 +4790,7 @@ impl BlockEntityRenderer {
         self.items_wanted.clear();
         self.items_copied.clear();
         self.block_meshes.clear();
+        self.outlines.forget();
         self.block_mesh_ids.clear();
         let p = pictures;
         self.skins.set_defaults(p.default_skins);
