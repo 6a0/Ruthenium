@@ -2431,7 +2431,9 @@ dependencies = [
  "ruthenium-render",
  "ruthenium-sim",
  "ruthenium-ui",
+ "ruthenium-update",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
 ]

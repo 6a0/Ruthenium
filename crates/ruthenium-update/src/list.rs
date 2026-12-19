@@ -113,8 +113,7 @@ fn parse(body: &str) -> Result<List, String> {
             size: number(b, "size")?,
             sha256: text(b, "sha256")?,
         };
-        // (The tests' server has no certificate.)
-        if !build.url.starts_with("https://") && !cfg!(test) {
+        if !build.url.starts_with("https://") && !crate::PLAIN_HTTP {
             return Err(format!("{platform}: {} is not https", build.url));
         }
         if build.size == 0 || build.size > MAX_BUILD_BYTES {

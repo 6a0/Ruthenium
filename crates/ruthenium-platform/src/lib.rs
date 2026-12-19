@@ -24,7 +24,9 @@ pub use keyboard::key_name;
 pub use memory::{resident_bytes, system_ram_bytes, tune_allocator};
 #[cfg(target_os = "macos")]
 pub use relocate::signed_like;
-pub use relocate::{Moved, clear_download_mark, copy_program, downloads_folder, move_program};
+pub use relocate::{
+    Moved, clear_download_mark, copy_program, downloads_folder, move_program, replace_program,
+};
 pub use shell::{
     EntryValue, Link, ask, desktop_folder, link_target, remove_after_exit, remove_uninstall_entry,
     set_uninstall_entry, show_error, uninstall_entry_text, write_link,

@@ -178,6 +178,7 @@ impl Installed {
                 &leftovers,
                 std::fs::remove_file(&leftovers),
             );
+            ruthenium_update::clean(folder);
             // (Only if empty.)
             let _ = std::fs::remove_dir(folder);
         }
@@ -223,6 +224,14 @@ mod tests {
             std::fs::create_dir_all(data.join("bin")).unwrap();
             std::fs::write(&what.program, "a program").unwrap();
             std::fs::write(data.join("bin").join(super::super::LEFTOVERS), "").unwrap();
+            // A new version waiting, and half of one.
+            for name in [
+                "ruthenium.new",
+                "ruthenium.new.list",
+                "ruthenium.new.partial",
+            ] {
+                std::fs::write(data.join("bin").join(name), "").unwrap();
+            }
             std::fs::write(data.join("options.toml"), "settings").unwrap();
             let menu = shortcuts::Wanted {
                 menu: true,

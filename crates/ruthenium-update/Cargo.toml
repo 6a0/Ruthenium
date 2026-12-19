@@ -10,6 +10,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Development only: lists and builds from a server on this machine, named by the
+# environment (`Source::from_env`). Only the client's `dev-offline` turns it on, which CI
+# checks is in no release build.
+dev-source = []
+
 [dependencies]
 ring = "0.17"
 serde_json = "1.0.154"

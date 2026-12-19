@@ -56,7 +56,22 @@ impl Source {
             retry_wait: Duration::from_secs(2),
         })
     }
+
+    /// Development: the list at `RUTHENIUM_UPDATE_URL`, signed with the key whose public
+    /// half is `RUTHENIUM_UPDATE_PUBLIC_KEY` (hex).
+    #[cfg(feature = "dev-source")]
+    pub fn from_env() -> Option<Source> {
+        let key = std::env::var("RUTHENIUM_UPDATE_PUBLIC_KEY").ok()?;
+        Some(Source {
+            url: std::env::var("RUTHENIUM_UPDATE_URL").ok()?,
+            keys: vec![unhex(key.trim().as_bytes())?.try_into().ok()?],
+            retry_wait: Duration::from_secs(2),
+        })
+    }
 }
+
+/// Whether addresses without a certificate will do: the tests' servers have none.
+const PLAIN_HTTP: bool = cfg!(any(test, feature = "dev-source"));
 
 #[derive(Debug)]
 pub enum Error {
@@ -250,6 +265,14 @@ pub fn unstage(dir: &Path) {
     }
 }
 
+/// Removes everything this crate puts in `dir`, half a download too (uninstalling).
+pub fn clean(dir: &Path) {
+    unstage(dir);
+    for name in [STAGED_LIST, STAGED] {
+        let _ = std::fs::remove_file(dir.join(format!("{name}.partial")));
+    }
+}
+
 /// Whether `file` is `build`, whole.
 fn is_build(file: &Path, build: &Build) -> Result<bool, Error> {
     let Ok(mut f) = std::fs::File::open(file) else {
@@ -276,7 +299,7 @@ fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_per_read(Some(Duration::from_secs(20)))
-        .https_only(!cfg!(test))
+        .https_only(!PLAIN_HTTP)
         .user_agent(concat!("Ruthenium/", env!("CARGO_PKG_VERSION")))
         .tls_config(tls)
         .build();

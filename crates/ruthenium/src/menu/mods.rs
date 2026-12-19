@@ -698,6 +698,7 @@ const EDIT_ROW: usize = 0;
 const GRID_ROW: usize = 1;
 const GRID_SIZE_ROW: usize = 2;
 const SPACE_ROW: usize = 3;
+const UPDATE_ROW: usize = 4;
 
 /// A key's name as short as a key of the Keystrokes module has room for: mouse buttons
 /// by their letters, a name of several words by its initials (`Left Shift`: `LS`,
@@ -1235,10 +1236,23 @@ impl Menu {
                 .map(|i| i.list.clone())
                 .unwrap_or_default(),
             held_item: self.held_item(),
-            settings: vec![SectionSpec {
-                title: "HUD".into(),
-                settings: hud_settings,
-            }],
+            settings: vec![
+                SectionSpec {
+                    title: "HUD".into(),
+                    settings: hud_settings,
+                },
+                SectionSpec {
+                    title: "Updates".into(),
+                    settings: vec![SettingSpec {
+                        label: "Update on Restart".into(),
+                        detail: "Install a downloaded version the next time Ruthenium starts"
+                            .into(),
+                        control: ControlSpec::Switch,
+                        value: usize::from(self.settings.settings.update_on_restart),
+                        tooltip: None,
+                    }],
+                },
+            ],
             footer: vec![
                 format!(
                     "Ruthenium {} \u{b7} HUD profiles: {kept}",
@@ -1449,6 +1463,13 @@ impl Menu {
                 setting: SPACE_ROW,
                 value,
             }) => self.mods_space_set(value != 0),
+            HubEvent::Setting(SettingsEvent::Changed {
+                setting: UPDATE_ROW,
+                value,
+            }) => {
+                self.settings.settings.update_on_restart = value != 0;
+                self.settings.save();
+            }
             HubEvent::Setting(_) | HubEvent::Turned => {}
             HubEvent::Done => self.close_hub(),
             HubEvent::ModulePressed { module, setting } => self.mod_text_open(module, setting),
@@ -4603,7 +4624,7 @@ mod tests {
         // The Settings tab's HUD section has HUD Editor, Grid and Grid Size matching the
         // HUD editor panel's rows, then the modules' Space Style.
         let spec = m.hub_spec();
-        assert_eq!(spec.settings.len(), 1);
+        assert_eq!(spec.settings.len(), 2);
         assert_eq!(spec.settings[0].title, "HUD");
         let rows = &spec.settings[0].settings;
         assert_eq!(rows.len(), 4);
@@ -4692,6 +4713,15 @@ mod tests {
         assert!(!rounded(&m));
         let saved = std::fs::read_to_string(&settings_path).unwrap();
         assert!(!crate::settings::Settings::parse(&saved).unwrap().mods_space);
+        // Update on Restart, under its own heading, is kept too.
+        assert_eq!(spec.settings[1].settings[0].label, "Update on Restart");
+        let hub = m.mods.hub.as_ref().unwrap();
+        assert_eq!(hub.settings().value(UPDATE_ROW), Some(1));
+        let update_row = hub.settings().row_rect(UPDATE_ROW);
+        click_hub(&mut m, update_row);
+        let saved = std::fs::read_to_string(&settings_path).unwrap();
+        let parsed = crate::settings::Settings::parse(&saved).unwrap();
+        assert!(!parsed.update_on_restart && !parsed.mods_space);
         // A module's own Space Style off keeps it in the game's look with the switch on.
         click_hub(&mut m, space_row);
         assert!(m.settings.settings.mods_space && rounded(&m));

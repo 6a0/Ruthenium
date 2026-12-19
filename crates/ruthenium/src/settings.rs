@@ -511,6 +511,9 @@ pub struct Settings {
     /// their own Space Style is on too (Ruthenium Options' Settings tab). Kept here: the
     /// player's look, whatever profile is in use.
     pub mods_space: bool,
+    /// A new version that is ready is installed when Ruthenium starts (else only on the
+    /// title's Restart to Update).
+    pub update_on_restart: bool,
     /// The resource packs chosen on the packs screen (vanilla's `resourcePacks` and
     /// `incompatibleResourcePacks`; never imported from the launcher's `options.txt`).
     pub resource_packs: crate::local_packs::Selection,
@@ -824,6 +827,7 @@ impl Default for Settings {
             hud_profile: ruthenium_mods::profile::DEFAULT_STEM.into(),
             hud_editor: HudEditorOptions::default(),
             mods_space: true,
+            update_on_restart: true,
             resource_packs: crate::local_packs::Selection::default(),
             language: ruthenium_assets::lang::DEFAULT_CODE.to_owned(),
             force_unicode_font: false,
@@ -1719,6 +1723,7 @@ impl Settings {
             mods_space: get(section("modules"), "space_style")
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(d.mods_space),
+            update_on_restart: flag(section("updates"), "on_restart", d.update_on_restart),
             resource_packs: crate::local_packs::Selection::parse(section("resource_packs")),
             language: get(section("language"), "code")
                 .and_then(toml::Value::as_str)
@@ -2778,8 +2783,12 @@ impl Settings {
                 "\n[modules]\n\
                  # The modules drawn on dark glass in Ruthenium's font where their own Space\n\
                  # Style is on too; off, all of them as the game draws its HUD.\n\
-                 space_style = {}\n",
-                self.mods_space
+                 space_style = {}\n\
+                 \n[updates]\n\
+                 # Install a new version that has been downloaded when Ruthenium starts\n\
+                 # (Update on Restart); off, only when the title screen's button is used.\n\
+                 on_restart = {}\n",
+                self.mods_space, self.update_on_restart
             )
             + &self.resource_packs.toml_section()
             + &self.language_toml()
@@ -3694,6 +3703,7 @@ mod tests {
                 panel: false,
             },
             mods_space: false,
+            update_on_restart: false,
             resource_packs: crate::local_packs::Selection {
                 packs: vec!["file/Old \"quoted\" \u{e9}.zip".into(), "vanilla".into()],
                 incompatible: vec!["file/Old \"quoted\" \u{e9}.zip".into()],

@@ -1030,8 +1030,18 @@ fn pace_deadline(input: Instant, limiter: Option<Duration>, refresh_hz: Option<f
 }
 
 pub fn run(opts: &Options, started: Instant) -> ExitCode {
-    match run_inner(opts, started) {
-        Ok(code) => code,
+    let mut update = None;
+    match run_inner(opts, started, &mut update) {
+        Ok(code) => {
+            // Restart to Update: now that the window and the threads are gone.
+            if let Some(here) = update
+                && let Err(e) = crate::update::on_request(&here)
+            {
+                eprintln!("[ruthenium] couldn't start again: {e}");
+                return ExitCode::FAILURE;
+            }
+            code
+        }
         Err(e) => {
             eprintln!("ruthenium: {e}");
             // (The window is gone by now: the dialog shows alone.)
@@ -1197,7 +1207,13 @@ fn frames_ahead(policy: PresentPolicy, vrr_capped: bool) -> u64 {
     }
 }
 
-fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::error::Error>> {
+/// `update`: set when the player asked for the restart that installs a new version, for
+/// when this has returned.
+fn run_inner(
+    opts: &Options,
+    started: Instant,
+    update: &mut Option<crate::update::Here>,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
     #[cfg(feature = "tracy")]
     profiling::tracy_client::Client::start();
 
@@ -1215,6 +1231,20 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 }
             }
         }
+    }
+    // The installed program: a new version goes in before anything else starts.
+    let mut updater = None;
+    if opts.bare
+        && let Some(here) = crate::update::Here::find(&env)
+    {
+        here.finish(&env);
+        let on = ruthenium_prepare::default_data_dir(&env)
+            .map(|d| SettingsFile::load(SettingsFile::path_in(&d)))
+            .is_none_or(|f| f.settings.update_on_restart);
+        if crate::update::at_start(&here, on) {
+            return Ok(ExitCode::SUCCESS);
+        }
+        updater = Some(crate::update::Updater::new(here, Instant::now()));
     }
     // Development: the offer's screens, installing nothing.
     if let Some(kind) = opts
@@ -2107,6 +2137,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         for action in actions {
             match action {
                 Action::Quit => quit = true,
+                Action::InstallUpdate => {
+                    *update = updater.as_ref().map(|u| u.here().clone());
+                    quit = true;
+                }
                 Action::ChooseFolder => window.choose_folder(menu.setup_folder_hint().as_deref()),
                 other => eprintln!("[ruthenium] {other:?}: not there yet"),
             }
@@ -2394,6 +2428,12 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
 
         // 3. Simulation: nothing yet.
 
+        if let Some(u) = &mut updater
+            && let Some(version) = u.tick(menu.in_session(), Instant::now())
+        {
+            eprintln!("[ruthenium] version {version} is ready to install");
+            menu.offer_update(&version);
+        }
         // 4. Render.
         if std::mem::take(&mut packs_screen) {
             menu.open_packs_screen(window.pixel_size());
@@ -2416,6 +2456,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                     None => crate::menu::sample_conduct(),
                 };
                 menu.open_conduct_named(&text, window.pixel_size());
+            } else if name == "update" {
+                menu.offer_update("9.9.9");
             } else if let Some(stage) = name.strip_prefix("setup-") {
                 menu.preview_setup_sign_in(stage);
             } else if matches!(

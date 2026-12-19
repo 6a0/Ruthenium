@@ -55,6 +55,24 @@ pub fn copy_program(from: &Path, to: &Path) -> io::Result<()> {
     copied
 }
 
+/// Puts the program's file `new` (on the same drive) in the place of `to`, which may be
+/// running. Windows doesn't let a running program's file be replaced or removed, only
+/// renamed: there the old one goes aside, and its path is given, to be removed once it has
+/// stopped. On an error the old program is in its place.
+pub fn replace_program(new: &Path, to: &Path) -> io::Result<Option<PathBuf>> {
+    if !cfg!(windows) || !to.exists() {
+        return std::fs::rename(new, to).map(|()| None);
+    }
+    let old = beside(to, ".old");
+    let _ = remove_any(&old);
+    std::fs::rename(to, &old)?;
+    if let Err(e) = std::fs::rename(new, to) {
+        let _ = std::fs::rename(&old, to);
+        return Err(e);
+    }
+    Ok(Some(old))
+}
+
 /// `path` with `suffix` added to its name.
 fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -259,6 +277,15 @@ mod tests {
                 assert!(run(start(&program, "hello")).contains("hello from the new place"));
                 println!("carried on after the move");
             }
+            Ok("replace") => {
+                let path = |name| PathBuf::from(std::env::var_os(name).expect(name));
+                let (new, own) = (path(MOVE), path(TO));
+                let aside = replace_program(&new, &own).unwrap();
+                assert_eq!(aside.is_some(), cfg!(windows));
+                assert!(!new.exists());
+                assert!(run(start(&own, "hello")).contains("hello from the new place"));
+                println!("carried on after being replaced");
+            }
             Ok("hello") => println!("hello from the new place"),
             _ => {}
         }
@@ -288,6 +315,24 @@ mod tests {
         let from = dir.path().join("Downloads").join(exe("download"));
         let to = dir.path().join("Programs/Ruthenium").join(exe("ruthenium"));
         moves_itself(&from, &from, &to, &to);
+    }
+
+    /// What an update does: the new version takes the running one's place.
+    #[test]
+    fn a_running_program_is_replaced() {
+        let _alone = alone();
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join(exe("ruthenium"));
+        let new = dir.path().join("ruthenium.new");
+        for p in [&own, &new] {
+            std::fs::copy(std::env::current_exe().unwrap(), p).unwrap();
+        }
+        let mut command = start(&own, "replace");
+        command.env(MOVE, &new).env(TO, &own);
+        assert!(run(command).contains("carried on after being replaced"));
+        // Nothing to put there: the old one stays.
+        assert!(replace_program(&new, &own).is_err());
+        assert!(run(start(&own, "hello")).contains("hello from the new place"));
     }
 
     #[test]

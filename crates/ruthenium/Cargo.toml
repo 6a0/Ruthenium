@@ -17,7 +17,7 @@ tracy = ["profiling/profile-with-tracy", "ruthenium-gpu/tracy"]
 sdl-static = ["ruthenium-platform/sdl-static"]
 # Development only (PLAN D3): join offline-mode servers on this machine or the local
 # network as an offline player, without an account. Never in release builds; CI checks.
-dev-offline = ["ruthenium-net/dev-offline"]
+dev-offline = ["ruthenium-net/dev-offline", "ruthenium-update/dev-source"]
 # Release builds: carry the exporter bundle (`cargo xtask exporters`, built first) in the
 # executable, so the one file can prepare the game.
 bundled-exporters = ["ruthenium-prepare/bundled-exporters"]
@@ -41,9 +41,11 @@ ruthenium-protocol = { path = "../ruthenium-protocol" }
 ruthenium-render = { path = "../ruthenium-render" }
 ruthenium-sim = { path = "../ruthenium-sim" }
 ruthenium-ui = { path = "../ruthenium-ui" }
+ruthenium-update = { path = "../ruthenium-update" }
 serde_json = "1.0.154"
 toml = "1.2.1"
 
 [dev-dependencies]
 base64 = "0.22.1"
+sha2 = "0.11.1"
 tempfile = "3.27.0"

@@ -143,6 +143,27 @@ pub fn program_in(to: &Path) -> PathBuf {
     }
 }
 
+/// Where the running program is installed, if that is where it runs from.
+pub fn installed_at(env: &Env) -> Option<PathBuf> {
+    let from = running()?;
+    is_installed(&from, &place(env)?).then_some(from)
+}
+
+/// Whether the program at `from` is an installed one, `to` being where it would go.
+fn is_installed(from: &Path, to: &Path) -> bool {
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    // macOS: an app the player put in an Applications folder is installed.
+    same(from, to)
+        || from.extension().is_some_and(|e| e == "app")
+            && from
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == "Applications")
+}
+
 /// Decides what this start does (see the module docs). Only for a start with no
 /// arguments of a build that installs itself.
 pub fn check(env: &Env) -> Start {
@@ -171,20 +192,7 @@ enum Found {
 
 /// `own`: this program's version.
 fn decide(from: &Path, to: &Path, downloads: Option<&Path>, installed: Found, own: &str) -> Start {
-    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    };
-    if same(from, to) {
-        return Start::Run;
-    }
-    // macOS: an app the player put in an Applications folder is installed.
-    if from.extension().is_some_and(|e| e == "app")
-        && from
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == "Applications")
-    {
+    if is_installed(from, to) {
         return Start::Run;
     }
     let in_downloads = downloads.is_some_and(|d| {
@@ -237,6 +245,11 @@ fn newer(a: &str, b: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether the program at `exe` starts and says it is `version`.
+pub fn says_version(exe: &Path, version: &str) -> bool {
+    installed_version(exe) == Found::Version(version.to_owned())
 }
 
 /// Asks the program at `exe` its version (`ruthenium version`), waiting a few seconds
@@ -323,7 +336,7 @@ pub fn install(plan: &Plan, remove_original: bool, shortcuts: Wanted) -> Result<
 /// Removes `path` now (Unix), or notes it for the program installed at `to` to remove at
 /// its next start (Windows won't remove a running program's file). Whether it is gone or
 /// will be.
-fn remove_later(path: &Path, to: &Path) -> bool {
+pub fn remove_later(path: &Path, to: &Path) -> bool {
     if cfg!(unix) {
         return std::fs::remove_file(path).is_ok();
     }

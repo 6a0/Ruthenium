@@ -422,6 +422,8 @@ pub enum Action {
     RutheniumOptions,
     /// The setup: the client opens the system's folder picker.
     ChooseFolder,
+    /// The title's Restart to Update: the client ends, installs and starts again.
+    InstallUpdate,
 }
 
 /// A pill button.
@@ -1057,7 +1059,11 @@ pub struct TitleScreen {
     version: Text,
     /// The account (or why it isn't signed in): control number `buttons.len()`.
     chip: AccountChip,
+    /// Restart to Update, above the version, once one is ready: the last control.
+    update: Option<(Rect, Text)>,
 }
+
+const UPDATE_H: f32 = 44.0;
 
 impl TitleScreen {
     pub const BUTTON_WIDTH: f32 = 300.0;
@@ -1116,19 +1122,47 @@ impl TitleScreen {
             logo,
             buttons,
             chip: AccountChip::new(fonts, &scale, "Sign in"),
+            update: None,
         }
     }
 
-    /// How many controls take pointer and keyboard focus: the pills, then the chip.
+    /// Offers the restart that installs a new version.
+    pub fn offer_update(&mut self, fonts: &Fonts) {
+        let s = &self.scale;
+        let label = Text::new(
+            fonts,
+            "Restart to Update",
+            s,
+            CHIP_SIZE,
+            Weight::SEMIBOLD,
+            0.01,
+        );
+        let rect = Rect {
+            x: 16.0,
+            y: s.height - 16.0 - SMALL_SIZE - 14.0 - UPDATE_H,
+            w: label.width(s) + 2.0 * CHIP_END,
+            h: UPDATE_H,
+        };
+        self.update = Some((rect, label));
+    }
+
+    /// Where Restart to Update is, if it is offered.
+    pub fn update_rect(&self) -> Option<Rect> {
+        self.update.as_ref().map(|u| u.0)
+    }
+
+    /// How many controls take pointer and keyboard focus: the pills, the chip, then
+    /// Restart to Update if it is offered.
     pub fn controls(&self) -> usize {
-        self.buttons.len() + 1
+        self.buttons.len() + 1 + usize::from(self.update.is_some())
     }
 
     /// What control `i` does.
     pub fn action(&self, i: usize) -> Option<Action> {
         match self.buttons.get(i) {
             Some(b) => Some(b.action),
-            None => (i == self.buttons.len()).then_some(Action::Accounts),
+            None if i == self.buttons.len() => Some(Action::Accounts),
+            None => (i < self.controls()).then_some(Action::InstallUpdate),
         }
     }
 
@@ -1192,7 +1226,37 @@ impl TitleScreen {
         after_chip
     }
 
-    /// The index of the control at `(x, y)` (UI units): a pill, or the chip.
+    /// Adds Restart to Update over the rest, if it is offered, come in as far as `shown`
+    /// (0 to 1).
+    pub fn draw_update(
+        &self,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+        atlas: Option<&GlyphAtlas>,
+        states: &ButtonStates,
+        shown: f32,
+    ) {
+        let Some((rect, label)) = &self.update else {
+            return;
+        };
+        let (from, text_from) = (shapes.shapes().len(), text.quads().len());
+        let i = self.buttons.len() + 1;
+        draw_button(
+            shapes,
+            text,
+            atlas,
+            &self.scale,
+            *rect,
+            label,
+            states.look(i),
+            states.enabled(i),
+        );
+        shapes.fade_from(from, shown);
+        text.fade_from(text_from, shown);
+    }
+
+    /// The index of the control at `(x, y)` (UI units): a pill, the chip, or Restart to
+    /// Update.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         self.buttons
             .iter()
@@ -1202,6 +1266,11 @@ impl TitleScreen {
                     .rect()
                     .contains(x, y)
                     .then_some(self.buttons.len())
+            })
+            .or_else(|| {
+                self.update_rect()?
+                    .contains(x, y)
+                    .then_some(self.buttons.len() + 1)
             })
     }
 }

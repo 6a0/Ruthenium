@@ -502,6 +502,8 @@ pub struct Menu {
     game_files_ready: bool,
     /// The title's buttons coming in around the logo after the setup.
     title_reveal: Option<Ease>,
+    /// The new version that is ready to install, and the title's button for it coming in.
+    update: Option<(String, Ease)>,
     screen: Screen,
     /// The server list, while it or one of its forms shows.
     servers: Option<Servers>,
@@ -861,6 +863,7 @@ impl Menu {
             installed_toast: None,
             game_files_ready: false,
             title_reveal: None,
+            update: None,
             screen: Screen::Title,
             servers: None,
             servers_path,
@@ -2597,7 +2600,15 @@ impl Menu {
         self.scale = Some(scale);
         self.fonts_revision = revision;
         let version = concat!("Ruthenium ", env!("CARGO_PKG_VERSION"));
-        let title = TitleScreen::new(scale, &self.fonts, version);
+        let title = match &self.update {
+            Some((new, _)) => {
+                let line = format!("{version} \u{b7} {new} is ready");
+                let mut title = TitleScreen::new(scale, &self.fonts, &line);
+                title.offer_update(&self.fonts);
+                title
+            }
+            None => TitleScreen::new(scale, &self.fonts, version),
+        };
         if title.controls() != self.title_states.len() {
             self.title_states = ButtonStates::new(title.controls());
         }
@@ -2632,6 +2643,13 @@ impl Menu {
             form.layout(scale, &self.fonts);
         }
         scale
+    }
+
+    /// Version `new` is ready to install: the title offers the restart.
+    pub fn offer_update(&mut self, new: &str) {
+        self.update = Some((new.to_owned(), Ease::default()));
+        // Laid out again in the next frame, as for new fonts.
+        self.fonts_revision = !self.fonts_revision;
     }
 
     /// Takes in the accounts' news and brings the screens up to date with it: the title's
@@ -2916,7 +2934,7 @@ impl Menu {
                 self.servers = Some(Servers::open(self.servers_path.clone(), scale, &self.fonts));
                 self.screen = Screen::Servers;
             }
-            (Screen::Title, Action::Quit) => return Some(Action::Quit),
+            (Screen::Title, Action::Quit | Action::InstallUpdate) => return Some(action),
             (Screen::Title, Action::Accounts) => self.open_accounts(scale),
             (Screen::Title, Action::Settings) => self.open_settings(scale, SettingsOf::Title),
             (Screen::Title, Action::RutheniumOptions) => self.open_hub_from_title(scale),
@@ -4556,6 +4574,19 @@ impl Menu {
                     face,
                     &self.title_states,
                 );
+                if let Some((_, shown)) = &mut self.update {
+                    if self.settings.settings.reduce_motion {
+                        shown.value = 1.0;
+                    }
+                    shown.step(1.0, dt, TITLE_REVEAL_TAU, TITLE_REVEAL_TAU);
+                    title.draw_update(
+                        &mut self.shapes,
+                        &mut self.text,
+                        atlas,
+                        &self.title_states,
+                        shown.value,
+                    );
+                }
                 // After the setup: all but the logo and the account chip, which it showed,
                 // comes in around them.
                 if let Some(reveal) = &mut self.title_reveal {
@@ -5627,6 +5658,32 @@ mod tests {
             |m| matches!(m.accounts.status(), AccountStatus::SignedIn { name, .. } if name == "Alex"),
         );
         assert!(m.title_states.enabled(0));
+    }
+
+    #[test]
+    fn a_ready_update_is_offered_on_the_title() {
+        let clip = FakeClipboard::default();
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.layout((1600, 900));
+        assert!(m.title.as_ref().unwrap().update_rect().is_none());
+        m.offer_update("1.1.0");
+        m.layout((1600, 900));
+        // It stays through a new layout, clear of the pills and the chip.
+        m.layout((1280, 720));
+        let title = m.title.as_ref().unwrap();
+        let r = title.update_rect().unwrap();
+        for b in &title.buttons {
+            assert!(r.x + r.w < b.rect.x);
+        }
+        assert_eq!(m.title_states.len(), title.controls());
+        let i = title.hit(r.x + 5.0, r.y + 0.5 * r.h).unwrap();
+        assert_eq!(title.action(i), Some(Action::InstallUpdate));
+        assert_eq!(title.action(i - 1), Some(Action::Accounts));
+        assert_eq!(title.action(i + 1), None);
+        assert_eq!(
+            m.act(Action::InstallUpdate, None, &clip),
+            Some(Action::InstallUpdate)
+        );
     }
 
     #[test]
