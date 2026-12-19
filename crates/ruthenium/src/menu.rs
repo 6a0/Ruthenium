@@ -471,7 +471,7 @@ struct SessionSyncKey {
     bed_screen_keys: Option<ruthenium_sim::player::Keys>,
     fov_effects: u32,
     particles: (ruthenium_protocol::packets::ParticleStatus, bool),
-    weather_radius: u32,
+    weather: (u32, bool),
     operator_items_tab: bool,
     sprint_window: u32,
     auto_jump: bool,
@@ -1982,7 +1982,7 @@ impl Menu {
                 bed_screen_keys,
                 fov_effects: set.game.fov_effects,
                 particles: (set.game.particles, self.particles_on),
-                weather_radius: set.game.weather_radius,
+                weather: (set.game.weather_radius, set.game.weather),
                 operator_items_tab: set.operator_items_tab,
                 sprint_window: set.sprint_window,
                 auto_jump: set.auto_jump,
@@ -2010,6 +2010,7 @@ impl Menu {
                     bed_screen_keys,
                     fov_effects: set.game.fov_effects as f32 / 100.0,
                     particles: (set.game.particles, self.particles_on),
+                    weather: set.game.weather,
                     weather_radius: set.game.weather_radius as i32,
                     operator_items_tab: set.operator_items_tab,
                     sprint_window: set.sprint_window as i32,
@@ -2521,6 +2522,7 @@ impl Menu {
             apart: crate::settings::GAME_APART,
         };
         let mut screen = OptionsWindow::new(scale, fonts, spec);
+        screen.set_conditions(crate::settings::row_conditions(&GAME));
         screen.set_embedded(GAME.iter().position(|g| g.0 == "Resources"));
         screen.set_reduce_motion(self.settings.settings.reduce_motion);
         self.settings_screen = Some(screen);

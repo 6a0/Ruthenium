@@ -80,6 +80,8 @@ pub struct Ambient {
     pub(crate) rain_sound_time: i32,
     /// The Weather Radius option (3 to 10): the rain's square around the camera.
     pub weather_radius: i32,
+    /// Ruthenium's Weather option is off: the rain makes no splashes (its sound stays).
+    pub weather_hidden: bool,
     /// Block entities' own state between ticks.
     pub(crate) entities: super::ambient_entities::EntityState,
 }
@@ -555,7 +557,7 @@ impl ParticleEngine {
     /// the square: where rain reaches the column's top within ten blocks of the camera's
     /// height, a splash on it, or smoke on lava, magma and lit campfires. At Minimal only
     /// the first such column is found and nothing is made. The generator is seeded by the
-    /// game time.
+    /// game time. With Ruthenium's Weather option off it goes as at Minimal.
     pub fn tick_rain(&mut self, world: &World<'_>, ambient: &mut Ambient, around: &Around<'_>) {
         use ruthenium_protocol::packets::ParticleStatus;
         let Some(env) = &world.env else {
@@ -596,7 +598,7 @@ impl ParticleEngine {
             }
             let pos = [x, top - 1, z];
             found = Some(pos);
-            if status == ParticleStatus::Minimal {
+            if status == ParticleStatus::Minimal || ambient.weather_hidden {
                 break;
             }
             let block_x = random.next_double();

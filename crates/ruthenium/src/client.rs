@@ -1069,6 +1069,7 @@ fn apply_cli_game_overrides(game: &mut GameOptions, opts: &Options) {
         game.chunk_fade = f64::from(ms) / 1000.0;
     }
     game.cloud_distance = opts.cloud_distance.unwrap_or(game.cloud_distance);
+    game.weather = opts.weather.unwrap_or(game.weather);
 }
 
 /// Resolves the active graphics quality tier. Benchmarks and screenshots without an
@@ -1120,6 +1121,7 @@ fn apply_game_options(renderer: &mut Renderer, game: &crate::settings::GameOptio
         mode: game.clouds,
         range: game.cloud_distance,
     });
+    renderer.set_weather(game.weather);
     renderer.set_weather_radius(game.weather_radius);
     renderer.set_view_options(ruthenium_render::ViewOptions {
         bobbing: game.view_bobbing,
@@ -1629,9 +1631,6 @@ fn run_inner(
         renderer.set_sky_order(order);
     }
     renderer.set_cloud_time(opts.cloud_time);
-    if let Some(on) = opts.weather {
-        renderer.set_weather(on);
-    }
     if let Some(on) = opts.particles {
         renderer.set_particles(on);
         menu.set_particles_on(on);

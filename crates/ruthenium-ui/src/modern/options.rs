@@ -26,7 +26,7 @@ use super::search::{Query, SearchField, Searched};
 use super::settings::{CRIMSON, HAIRLINE, ORANGE, smooth};
 use super::symbol::Symbol;
 use super::{
-    ButtonStates, Ease, EditKey, Key, Rect, SectionSpec, SettingSpec, SettingsEvent,
+    ButtonStates, Ease, EditKey, Key, Rect, RowWhen, SectionSpec, SettingSpec, SettingsEvent,
     SettingsScreen, ShapeList, Text, UiScale, WHITE_TEXT, mix,
 };
 use crate::text::{Fonts, GlyphAtlas, TextList, Weight};
@@ -86,6 +86,28 @@ pub struct OptionsSpec {
 struct Found {
     screen: SettingsScreen,
     settings: Vec<usize>,
+    /// How many of them show, as the line beside the title says.
+    matches: usize,
+}
+
+impl Found {
+    /// How many of the rows show now (see [`OptionsWindow::set_conditions`]).
+    fn count(&self) -> usize {
+        (0..self.settings.len())
+            .filter(|&k| self.screen.row_shown(k))
+            .count()
+    }
+
+    /// Says beside the title how many show.
+    fn title(&mut self, fonts: &Fonts) {
+        self.matches = self.count();
+        let sub = match self.matches {
+            0 => String::new(),
+            1 => "1 match".to_owned(),
+            n => format!("{n} matches"),
+        };
+        self.screen.set_title("Search", &sub, fonts);
+    }
 }
 
 /// See the module docs.
@@ -109,6 +131,8 @@ pub struct OptionsWindow {
     /// The search field has the keys.
     searching: bool,
     screen: SettingsScreen,
+    /// When settings show: see [`Self::set_conditions`].
+    conditions: Vec<RowWhen>,
     found: Option<Found>,
     /// Where the highlight is (its top) and how much of it shows.
     glide: Ease,
@@ -153,6 +177,7 @@ impl OptionsWindow {
             search: SearchField::new(scale, fonts, SEARCH_HINT),
             searching: false,
             screen,
+            conditions: Vec::new(),
             found: None,
             glide: Ease::default(),
             lit: Ease { value: 1.0 },
@@ -314,6 +339,14 @@ impl OptionsWindow {
 
     pub fn is_empty(&self) -> bool {
         self.screen.is_empty()
+    }
+
+    /// Settings that show only while others have some values (see
+    /// [`SettingsScreen::set_conditions`]), in their section and where a search finds
+    /// them.
+    pub fn set_conditions(&mut self, conditions: Vec<RowWhen>) {
+        self.conditions = conditions.clone();
+        self.screen.set_conditions(conditions);
     }
 
     /// The rows that show: the search's, or the section's.
@@ -725,10 +758,19 @@ impl OptionsWindow {
             seen.push(key);
             new
         });
+        // (One that does not show now is found only beside the option it waits for, and
+        // comes and goes with that one's value there too.)
+        let found: Vec<usize> = hits.iter().map(|h| h.1).collect();
+        hits.retain(|h| {
+            self.screen.row_shown(h.1)
+                || self
+                    .conditions
+                    .iter()
+                    .any(|c| c.row == h.1 && found.contains(&c.on))
+        });
         hits.sort_by_key(|h| (h.0, h.1));
         let settings: Vec<usize> = hits.iter().map(|h| h.1).collect();
         let tags: Vec<Option<String>> = hits.iter().map(|h| Some(h.3.clone())).collect();
-        let n = hits.len();
         let section = SectionSpec {
             title: String::new(),
             settings: hits.into_iter().map(|h| h.2).collect(),
@@ -739,12 +781,15 @@ impl OptionsWindow {
         screen.set_switch_on_row(false);
         screen.set_reduce_motion(self.still);
         screen.set_tags(tags, fonts);
-        let sub = match n {
-            0 => String::new(),
-            1 => "1 match".to_owned(),
-            n => format!("{n} matches"),
-        };
-        screen.set_title("Search", &sub, fonts);
+        let at = |i: usize| settings.iter().position(|&s| s == i);
+        let conditions = self.conditions.iter().filter_map(|c| {
+            Some(RowWhen {
+                row: at(c.row)?,
+                on: at(c.on)?,
+                values: c.values.clone(),
+            })
+        });
+        screen.set_conditions(conditions.collect());
         let words = format!(
             "No options match \u{201c}{}\u{201d}",
             self.search.value().trim()
@@ -759,7 +804,13 @@ impl OptionsWindow {
         if self.found.is_none() {
             screen.fade_in();
         }
-        self.found = Some(Found { screen, settings });
+        let mut found = Found {
+            screen,
+            settings,
+            matches: 0,
+        };
+        found.title(fonts);
+        self.found = Some(found);
     }
 
     /// Advances the motion by `dt` seconds.
@@ -780,6 +831,9 @@ impl OptionsWindow {
         self.screen.prepare(fonts);
         self.screen.update(dt);
         if let Some(f) = &mut self.found {
+            if f.count() != f.matches {
+                f.title(fonts);
+            }
             f.screen.prepare(fonts);
             f.screen.update(dt);
         }
@@ -996,6 +1050,46 @@ mod tests {
         assert_eq!(a.y, b.y);
         assert!(b.x > a.x + a.w);
         assert!(w.screen.row_rect(0).y < a.y, "the heading is over them");
+    }
+
+    #[test]
+    fn an_option_that_waits_for_another_comes_and_goes_with_it_in_a_search_too() {
+        let (mut w, fonts) = window();
+        // Brightness shows while VSync (a switch) is on.
+        let when = |row, on, values: &[usize]| RowWhen {
+            row,
+            on,
+            values: values.to_vec(),
+        };
+        w.set_conditions(vec![when(2, 1, &[1])]);
+        assert!(w.screen.row_shown(2));
+        w.set_value(1, 0);
+        assert!(!w.screen.row_shown(2) && w.screen.row_shown(3));
+        // A search for it alone finds nothing; with VSync on again it is found.
+        w.search_edit(&fonts, |f| f.insert("brightness"));
+        assert!(w.found.as_ref().unwrap().settings.is_empty());
+        w.set_value(1, 1);
+        w.search_edit(&fonts, |f| {
+            f.select_all();
+            f.insert("brightness");
+        });
+        w.find_again(&fonts);
+        assert_eq!(w.found.as_ref().unwrap().settings, [2]);
+        // Found beside the one it waits for (both are Video's), it follows that one.
+        w.search_edit(&fonts, |f| {
+            f.select_all();
+            f.insert("video");
+        });
+        let found = w.found.as_ref().unwrap();
+        let at = |i: usize| found.settings.iter().position(|&s| s == i).unwrap();
+        let (on, row) = (at(1), at(2));
+        assert!(found.screen.row_shown(row));
+        let before = found.matches;
+        w.set_value(1, 0);
+        w.update(0.02, &fonts);
+        let found = w.found.as_ref().unwrap();
+        assert!(!found.screen.row_shown(row) && found.screen.row_shown(on));
+        assert_eq!(found.matches, before - 1);
     }
 
     #[test]

@@ -1553,6 +1553,20 @@ pub struct GlyphQuad {
     pub clip: crate::Clip,
 }
 
+impl GlyphQuad {
+    /// The part of it at `rect` (inside its own), with its part of the atlas.
+    fn part(&self, rect: [f32; 4]) -> GlyphQuad {
+        let ([x0, y0, x1, y1], [u0, v0, u1, v1]) = (self.rect, self.uv);
+        let u = |x: f32| u0 + (u1 - u0) * (x - x0) / (x1 - x0);
+        let v = |y: f32| v0 + (v1 - v0) * (y - y0) / (y1 - y0);
+        GlyphQuad {
+            rect,
+            uv: [u(rect[0]), v(rect[1]), u(rect[2]), v(rect[3])],
+            ..*self
+        }
+    }
+}
+
 /// Glyph quads for one frame.
 #[derive(Debug)]
 pub struct TextList {
@@ -1655,6 +1669,41 @@ impl TextList {
         });
         for q in self.quads.iter_mut().skip(from) {
             q.clip.opacity *= k;
+        }
+    }
+
+    /// For a card drawn over what is there so far, this opaque: as text is drawn after
+    /// every shape, the parts of the glyphs under `cover` (pixels: left, top, right,
+    /// bottom) fade by its `opacity`, and go under an opaque one. A glyph that reaches
+    /// out of it is cut at its edge.
+    pub fn cover(&mut self, cover: [f32; 4], opacity: f32) {
+        let seen = 1.0 - opacity.clamp(0.0, 1.0);
+        for i in 0..self.quads.len() {
+            let q = self.quads[i];
+            let [x0, y0, x1, y1] = q.rect;
+            let (cx0, cy0) = (x0.max(cover[0]), y0.max(cover[1]));
+            let (cx1, cy1) = (x1.min(cover[2]), y1.min(cover[3]));
+            if cx0 >= cx1 || cy0 >= cy1 {
+                continue;
+            }
+            // What sticks out of it: over and under it, then beside it.
+            let parts = [
+                [x0, y0, x1, cy0],
+                [x0, cy1, x1, y1],
+                [x0, cy0, cx0, cy1],
+                [cx1, cy0, x1, cy1],
+            ];
+            for part in parts {
+                if part[0] < part[2] && part[1] < part[3] {
+                    self.quads.push(q.part(part));
+                }
+            }
+            let mut under = q.part([cx0, cy0, cx1, cy1]);
+            under.clip.opacity *= seen;
+            self.quads[i] = under;
+        }
+        if seen <= 0.0 {
+            self.quads.retain(|q| q.clip.opacity > 0.0);
         }
     }
 
@@ -2630,6 +2679,54 @@ E000:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
             .collect();
         let full = crate::Clip::NONE.opacity;
         assert_eq!(left, [(100.0, full), (0.0, 0.5 * full), (90.0, 0.5 * full)]);
+    }
+
+    #[test]
+    fn a_card_cuts_the_glyphs_under_it_at_its_edge_and_fades_them_as_it_comes() {
+        let glyph = |x: f32, y: f32| GlyphQuad {
+            rect: [x, y, x + 10.0, y + 10.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+            range: 1.0,
+            clip: crate::Clip::NONE,
+        };
+        let with = |glyphs: &[GlyphQuad], opacity: f32| {
+            let mut text = TextList::new();
+            text.quads.extend(glyphs);
+            text.cover([100.0, 100.0, 200.0, 200.0], opacity);
+            text
+        };
+        // Beside it (touching its edge), and half under its left edge.
+        let (out, half) = (glyph(90.0, 120.0), glyph(95.0, 120.0));
+        let text = with(&[out, half, glyph(150.0, 150.0)], 1.0);
+        assert_eq!(text.quads().len(), 2, "{:?}", text.quads());
+        assert_eq!(text.quads()[0], out);
+        let cut = text.quads()[1];
+        assert_eq!(cut.rect, [95.0, 120.0, 100.0, 130.0]);
+        assert_eq!(cut.uv, [0.0, 0.0, 0.5, 1.0]);
+        // Half there: what is under it shows half, what is not as it was.
+        let text = with(&[half], 0.5);
+        let shown: Vec<_> = text
+            .quads()
+            .iter()
+            .map(|q| (q.rect[0], q.rect[2], q.clip.opacity))
+            .collect();
+        assert_eq!(shown, [(100.0, 105.0, 0.5), (95.0, 100.0, 1.0)]);
+        // A glyph round the whole card keeps its four sides.
+        let around = GlyphQuad {
+            rect: [50.0, 50.0, 250.0, 250.0],
+            ..out
+        };
+        let text = with(&[around], 1.0);
+        let area: f32 = text
+            .quads()
+            .iter()
+            .map(|q| (q.rect[2] - q.rect[0]) * (q.rect[3] - q.rect[1]))
+            .sum();
+        assert_eq!(
+            (text.quads().len(), area),
+            (4, 200.0 * 200.0 - 100.0 * 100.0)
+        );
     }
 
     fn obf_style(size: f32) -> TextStyle {

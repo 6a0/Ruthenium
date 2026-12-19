@@ -293,7 +293,12 @@ const TIP_GAP: f32 = 8.0;
 const TIP_RADIUS: f32 = 12.0;
 const TIP_DELAY: f32 = 0.08;
 const TIP_FADE: f32 = 0.10;
-const TIP_TINT: [f32; 4] = [0.06, 0.07, 0.14, 0.86];
+/// How far right of (or left of), under and over the pointer it stands.
+const TIP_BESIDE: f32 = 12.0;
+const TIP_UNDER: f32 = 18.0;
+const TIP_OVER: f32 = 8.0;
+/// (Opaque: nothing under it shows through.)
+const TIP_FILL: [f32; 4] = [0.06, 0.07, 0.14, 1.0];
 const TIP_RING: [f32; 4] = [1.0, 1.0, 1.0, 0.16];
 const TIP_BODY: [f32; 4] = [0.93, 0.94, 0.98, 0.90];
 
@@ -836,6 +841,9 @@ pub struct SettingsScreen {
     tip_row: Option<usize>,
     tip_wait: f32,
     tip_alpha: f32,
+    /// Where the pointer was when it last rested on the row: the tooltip stands by it,
+    /// and stays there as it fades.
+    tip_at: Option<(f32, f32)>,
     /// A click anywhere on a switch's row flips it (else only on the switch).
     switch_on_row: bool,
     /// What a page without rows says, if not [`NOTHING`].
@@ -992,6 +1000,7 @@ impl SettingsScreen {
             tip_row: None,
             tip_wait: 0.0,
             tip_alpha: 0.0,
+            tip_at: None,
             switch_on_row: true,
             nothing_words: None,
             tags: Vec::new(),
@@ -2549,6 +2558,7 @@ impl SettingsScreen {
                     self.tip_row = Some(i);
                     self.tip_wait = 0.0;
                 }
+                self.tip_at = self.pointer.or(self.tip_at);
                 self.tip_wait += dt;
                 if self.still {
                     self.tip_alpha = 1.0;
@@ -2710,7 +2720,28 @@ impl SettingsScreen {
         self.draw_tooltip(shapes, text, atlas);
     }
 
-    /// Floating glass tooltip showing performance impact when hovering over a quality setting.
+    /// Where a tooltip of `w` x `h` stands for a pointer at `(px, py)`: under it to the
+    /// right; to the left where the right has no room, and over it where there is none
+    /// under it.
+    fn tooltip_place(&self, (px, py): (f32, f32), w: f32, h: f32) -> Rect {
+        const EDGE: f32 = 8.0;
+        let s = &self.scale;
+        let right = px + TIP_BESIDE;
+        let x = if right + w <= s.width - EDGE {
+            right
+        } else {
+            (px - TIP_BESIDE - w).max(EDGE)
+        };
+        let under = py + TIP_UNDER;
+        let y = if under + h <= s.height - EDGE {
+            under
+        } else {
+            (py - TIP_OVER - h).max(EDGE)
+        };
+        Rect { x, y, w, h }
+    }
+
+    /// The tooltip by the pointer that tells a setting's performance impact.
     fn draw_tooltip(
         &self,
         shapes: &mut ShapeList,
@@ -2721,7 +2752,7 @@ impl SettingsScreen {
         if alpha <= 0.0 {
             return;
         }
-        let (Some(i), Some(atlas)) = (self.tip_row, atlas) else {
+        let (Some(i), Some(at), Some(atlas)) = (self.tip_row, self.tip_at, atlas) else {
             return;
         };
         let Some(row) = self.rows.get(i) else {
@@ -2747,21 +2778,13 @@ impl SettingsScreen {
             TIP_GAP + tip.lines.len() as f32 * TIP_LINE - 3.0
         };
         let h = TIP_PAD + TIP_BADGE_H + body_h + TIP_PAD;
-        let anchor_x = self
-            .pointer
-            .map_or(r.x + 12.0, |(px, _)| px - 24.0)
-            .clamp(r.x, (r.x + r.w - w).max(r.x));
-        let x = anchor_x.clamp(8.0, (s.width - 8.0 - w).max(8.0));
-        let below = r.y + r.h + 8.0;
-        let y = if below + h <= s.height - 8.0 {
-            below
-        } else {
-            (r.y - 8.0 - h).max(8.0)
-        };
-        let box_rect = Rect { x, y, w, h };
-        let mut tint = TIP_TINT;
-        tint[3] *= alpha;
-        shapes.glass_rect(s, box_rect, TIP_RADIUS, tint, 0.72 * alpha);
+        let box_rect = self.tooltip_place(at, w, h);
+        let Rect { x, y, .. } = box_rect;
+        // (Text is drawn after every shape: what is under the tooltip would show on it.)
+        text.cover(px_rect(s, box_rect), alpha);
+        let mut fill = TIP_FILL;
+        fill[3] *= alpha;
+        shapes.rounded(s, box_rect, TIP_RADIUS, fill);
         let mut ring = TIP_RING;
         ring[3] *= alpha;
         shapes.ring(s, box_rect, TIP_RADIUS, 1.0, ring);
@@ -4523,6 +4546,35 @@ mod tests {
         let (tip_shapes, tip_glyphs) = count_draw(&sc);
         assert!(tip_shapes > base_shapes, "expected tooltip shapes");
         assert!(tip_glyphs > base_glyphs, "expected tooltip glyphs");
+
+        // It stands under the pointer to its right, opaque, and follows it.
+        let card = |sc: &SettingsScreen| {
+            let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+            sc.draw(&mut shapes, &mut text, Some(&atlas));
+            let px = sc.scale.px;
+            let fill = shapes.shapes().iter().find(|s| s.fill == TIP_FILL);
+            fill.expect("an opaque card").rect.map(|v| v / px)
+        };
+        for dx in [20.0, 60.0] {
+            let (px, py) = (r0.x + dx, r0.y + 0.5 * r0.h);
+            sc.pointer(Some((px, py)));
+            sc.update(0.02);
+            let [x, y, ..] = card(&sc);
+            assert!((x - px - TIP_BESIDE).abs() < 0.1 && (y - py - TIP_UNDER).abs() < 0.1);
+        }
+        // Near the right edge it is left of the pointer, near the bottom over it, and
+        // on the screen wherever the pointer is.
+        let (w, h) = (sc.scale.width, sc.scale.height);
+        let near = sc.tooltip_place((w - 30.0, 100.0), 200.0, 80.0);
+        assert_eq!(
+            (near.x, near.y),
+            (w - 30.0 - TIP_BESIDE - 200.0, 100.0 + TIP_UNDER)
+        );
+        let low = sc.tooltip_place((100.0, h - 30.0), 200.0, 80.0);
+        assert_eq!(
+            (low.x, low.y),
+            (100.0 + TIP_BESIDE, h - 30.0 - TIP_OVER - 80.0)
+        );
 
         // Moving to a row without a tooltip fades it back out.
         sc.pointer(Some((r1.x + 20.0, r1.y + 0.5 * r1.h)));

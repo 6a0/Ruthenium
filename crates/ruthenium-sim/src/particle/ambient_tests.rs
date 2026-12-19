@@ -737,4 +737,23 @@ fn rain_splashes_on_the_tops_around_the_camera() {
     engine.set_status(ParticleStatus::Minimal);
     engine.tick_rain(&world, &mut ambient, &around);
     assert!(engine.heard().is_empty());
+    // With the Weather option off there are none at All either, and the rain is heard
+    // when it is at Minimal.
+    engine.take_rain_sound();
+    let mut sounds = |status, hidden| {
+        let mut ambient = Ambient::new();
+        (ambient.weather_radius, ambient.weather_hidden) = (3, hidden);
+        engine.set_status(status);
+        let heard: Vec<bool> = (0..20)
+            .map(|_| {
+                engine.tick_rain(&world, &mut ambient, &around);
+                assert!(engine.heard().is_empty());
+                engine.take_rain_sound().is_some()
+            })
+            .collect();
+        heard
+    };
+    let minimal = sounds(ParticleStatus::Minimal, false);
+    assert!(minimal.contains(&true));
+    assert_eq!(sounds(ParticleStatus::All, true), minimal);
 }

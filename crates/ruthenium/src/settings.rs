@@ -19,7 +19,9 @@ use ruthenium_sim::keybinds::{self, Action, Category, Key, KeyBinds};
 use ruthenium_ui::hud::{AttackIndicator, ChatOptions};
 use ruthenium_ui::lang::tr_with;
 use ruthenium_ui::modern::colour_picker::RECENT;
-use ruthenium_ui::modern::{ControlSpec, Impact, SectionSpec, SettingSpec, SettingTooltip};
+use ruthenium_ui::modern::{
+    ControlSpec, Impact, RowWhen, SectionSpec, SettingSpec, SettingTooltip,
+};
 
 use crate::vanilla_options::VanillaOptions;
 
@@ -240,6 +242,9 @@ pub struct GameOptions {
     /// Clouds: off, flat or with sides; and how far out, in chunks.
     pub clouds: CloudMode,
     pub cloud_distance: u32,
+    /// Rain and snow are drawn, and the rain's splashes (Ruthenium's own option; the sky
+    /// and the sounds are as the weather has them either way).
+    pub weather: bool,
     /// How far from the camera rain and snow fall, in blocks.
     pub weather_radius: u32,
     /// Particles: all of them, fewer, or the least.
@@ -334,6 +339,7 @@ impl Default for GameOptions {
             glint_strength: GLINT_STRENGTH,
             clouds: CloudMode::Fancy,
             cloud_distance: CLOUD_DISTANCE_MAX,
+            weather: true,
             weather_radius: weather::MAX_RADIUS,
             particles: ParticleStatus::All,
             render_distance: RENDER_DISTANCE,
@@ -866,6 +872,7 @@ pub enum Row {
     GlintStrength,
     Clouds,
     CloudDistance,
+    Weather,
     WeatherRadius,
     MenuBackgroundBlur,
     Particles,
@@ -1053,6 +1060,7 @@ pub const GAME: [Group; 9] = [
             Row::BiomeBlend,
             Row::SmoothLighting,
             Row::EntityShadows,
+            Row::Weather,
             Row::WeatherRadius,
             Row::ChunkFade,
             Row::Group("Interface"),
@@ -1167,6 +1175,28 @@ pub fn rows_of(groups: &[Group]) -> Vec<Row> {
     groups.iter().flat_map(|g| g.1).copied().collect()
 }
 
+/// The rows of some groups that show only while another has some values, counted as
+/// [`rows_of`] does: how far out the clouds and the weather go, while there are any.
+pub fn row_conditions(groups: &[Group]) -> Vec<RowWhen> {
+    // (Clouds: any of its choices but Off, the first.)
+    let shown_when: [(Row, Row, &[usize]); 2] = [
+        (Row::CloudDistance, Row::Clouds, &[1, 2]),
+        (Row::WeatherRadius, Row::Weather, &[1]),
+    ];
+    let rows = rows_of(groups);
+    let place = |row| rows.iter().position(|&r| r == row);
+    shown_when
+        .iter()
+        .filter_map(|&(row, on, values)| {
+            Some(RowWhen {
+                row: place(row)?,
+                on: place(on)?,
+                values: values.to_vec(),
+            })
+        })
+        .collect()
+}
+
 /// The frame-rate slider's steps: 10, 20, ... 250, then Unlimited.
 const FPS_STEPS: usize = (FPS_MAX / FPS_STEP) as usize + 1;
 
@@ -1206,6 +1236,8 @@ fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
         Row::GlintStrength => "options.glintStrength",
         Row::Clouds => "options.renderClouds",
         Row::CloudDistance => "options.renderCloudsDistance",
+        // (Vanilla has no such option; its word for the weather's sounds says it.)
+        Row::Weather => "soundCategory.weather",
         Row::WeatherRadius => "options.weatherRadius",
         Row::MenuBackgroundBlur => "options.accessibility.menu_background_blurriness",
         Row::Particles => "options.particles",
@@ -1417,6 +1449,10 @@ fn row_tooltip(row: Row) -> Option<SettingTooltip> {
             Impact::Low,
             "Soft shadow quads beneath nearby entities; minor fillrate cost in large crowds.",
         ),
+        Row::Weather => (
+            Impact::Moderate,
+            "Draws falling rain and snow and the splashes of rain. Off saves fillrate during storms.",
+        ),
         Row::WeatherRadius => (
             Impact::Moderate,
             "Rain and snow column count around the camera; noticeable fillrate cost during storms.",
@@ -1555,6 +1591,7 @@ impl Settings {
                 CLOUD_DISTANCE_MIN..=CLOUD_DISTANCE_MAX,
                 g.cloud_distance,
             ),
+            weather: flag(game, "weather", g.weather),
             weather_radius: number(
                 "weather_radius",
                 weather::MIN_RADIUS..=weather::MAX_RADIUS,
@@ -2018,6 +2055,7 @@ impl Settings {
                         .collect(),
                 ),
             ),
+            Row::Weather => ("Weather", "Rain and snow falling around you", Switch),
             Row::WeatherRadius => (
                 "Weather Effect Radius",
                 "How far around you rain and snow fall",
@@ -2413,6 +2451,7 @@ impl Settings {
                 .cloud_distance
                 .clamp(CLOUD_DISTANCE_MIN, CLOUD_DISTANCE_MAX)
                 .abs_diff(CLOUD_DISTANCE_MIN) as usize,
+            Row::Weather => g.weather.into(),
             Row::WeatherRadius => g
                 .weather_radius
                 .clamp(weather::MIN_RADIUS, weather::MAX_RADIUS)
@@ -2547,6 +2586,7 @@ impl Settings {
             Row::CloudDistance => {
                 g.cloud_distance = (CLOUD_DISTANCE_MIN + value as u32).min(CLOUD_DISTANCE_MAX);
             }
+            Row::Weather => g.weather = value != 0,
             Row::WeatherRadius => {
                 g.weather_radius = (weather::MIN_RADIUS + value as u32).min(weather::MAX_RADIUS);
             }
@@ -2692,7 +2732,8 @@ impl Settings {
              # \"off\", \"fast\" or \"fancy\"; {CLOUD_DISTANCE_MIN} to {CLOUD_DISTANCE_MAX} chunks.\n\
              clouds = \"{}\"\n\
              cloud_distance = {}\n\
-             # {} to {} blocks.\n\
+             # Whether rain and snow are drawn; how far around, {} to {} blocks.\n\
+             weather = {}\n\
              weather_radius = {}\n\
              # \"all\", \"decreased\" or \"minimal\".\n\
              particles = \"{}\"\n\
@@ -2756,6 +2797,7 @@ impl Settings {
             self.game.cloud_distance,
             weather::MIN_RADIUS,
             weather::MAX_RADIUS,
+            self.game.weather,
             self.game.weather_radius,
             PARTICLES[self.get(Row::Particles)].1,
             self.save_chat_drafts,
@@ -3622,6 +3664,7 @@ mod tests {
                 glint_strength: 0,
                 clouds: CloudMode::Fast,
                 cloud_distance: 12,
+                weather: false,
                 weather_radius: 5,
                 particles: ParticleStatus::Decreased,
                 render_distance: 7,
@@ -4750,6 +4793,42 @@ vsync = true
         assert_eq!(s.game.clouds, CloudMode::Fancy);
         assert!(s.game.vignette);
         assert!(s.game.smooth_lighting);
+    }
+
+    #[test]
+    fn how_far_clouds_and_weather_go_shows_only_while_they_do() {
+        let rows = rows_of(&GAME);
+        let conditions = row_conditions(&GAME);
+        let of = |row: Row| {
+            let at = rows.iter().position(|&r| r == row).unwrap();
+            let c: Vec<_> = conditions.iter().filter(|c| c.row == at).collect();
+            assert_eq!(c.len(), 1, "{row:?}");
+            (rows[c[0].on], c[0].values.clone())
+        };
+        let mut s = Settings::default();
+        for (row, on) in [
+            (Row::CloudDistance, Row::Clouds),
+            (Row::WeatherRadius, Row::Weather),
+        ] {
+            let (waits_for, values) = of(row);
+            assert_eq!(waits_for, on);
+            // Every value but the first, which is off.
+            let steps = match s.spec(on).control {
+                ControlSpec::Switch => 2,
+                ControlSpec::Choice(l) => l.len(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(values, (1..steps).collect::<Vec<_>>());
+        }
+        s.set(Row::Clouds, 0);
+        assert_eq!(s.game.clouds, CloudMode::Off);
+        // The weather is drawn unless it is turned off; how far it goes is kept.
+        assert!(s.game.weather);
+        s.set(Row::WeatherRadius, 2);
+        s.set(Row::Weather, 0);
+        let kept = Settings::parse(&s.to_toml()).unwrap().game;
+        assert!(!kept.weather);
+        assert_eq!(kept.weather_radius, 5);
     }
 
     #[test]

@@ -228,16 +228,20 @@ impl Game {
         self.particles.followed.clear();
         self.particles.block_effects.clear();
         // A new `ClientLevel`: its rain's sound time and its block entities start anew.
-        let radius = self.particles.ambient.ambient.weather_radius;
+        let old = &self.particles.ambient.ambient;
+        let (radius, hidden) = (old.weather_radius, old.weather_hidden);
         self.particles.ambient.ambient = crate::particle::Ambient::new();
         self.particles.ambient.ambient.weather_radius = radius;
+        self.particles.ambient.ambient.weather_hidden = hidden;
         self.particles.creatures.clear();
         self.particles.local_splash = false;
     }
 
-    /// The Weather Radius option, kept to vanilla's 3 to 10.
-    pub(super) fn ambient_weather_radius(&mut self, radius: i32) {
+    /// The Weather Radius option, kept to vanilla's 3 to 10, and whether rain and snow
+    /// are drawn at all (Ruthenium's Weather option).
+    pub(super) fn ambient_weather(&mut self, radius: i32, on: bool) {
         self.particles.ambient.ambient.weather_radius = radius.clamp(3, 10);
+        self.particles.ambient.ambient.weather_hidden = !on;
     }
 
     /// `handleParticleEvent`.

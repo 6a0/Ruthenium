@@ -373,6 +373,9 @@ pub struct FrameOptions {
     pub bed_screen_keys: Option<Keys>,
     pub fov_effects: f32,
     pub particles: (ruthenium_protocol::packets::ParticleStatus, bool),
+    /// Ruthenium's Weather option (rain and snow, and the rain's splashes) and vanilla's
+    /// Weather Radius.
+    pub weather: bool,
     pub weather_radius: i32,
     pub operator_items_tab: bool,
     pub sprint_window: i32,
@@ -495,8 +498,9 @@ struct FrameInput {
     drag: bool,
     /// What the creative inventory reads of the window.
     creative: creative::CreativeInput,
-    /// The Weather Radius option (3 to 10), when it was set this frame.
-    ambient_weather_radius: Option<i32>,
+    /// The Weather Radius option (3 to 10) and whether the weather is drawn at all, when
+    /// they were set this frame.
+    ambient_weather: Option<(i32, bool)>,
     /// Presses of Toggle Perspective (F5), and the view a new session starts with.
     perspective_clicks: u32,
     perspective: Option<crate::perspective::CameraType>,
@@ -643,7 +647,7 @@ impl FrameInput {
             || self.drag
             || self.creative.language.is_some()
             || self.creative.operator_tab.is_some()
-            || self.ambient_weather_radius.is_some()
+            || self.ambient_weather.is_some()
             || self.perspective_clicks != 0
             || self.perspective.is_some()
             || !self.debug_actions.is_empty()
@@ -1338,7 +1342,7 @@ impl Session {
         input.bed_screen_keys = opts.bed_screen_keys;
         input.fov_effects = Some(opts.fov_effects.clamp(0.0, 1.0));
         input.particles = Some(opts.particles);
-        input.ambient_weather_radius = Some(opts.weather_radius);
+        input.ambient_weather = Some((opts.weather_radius, opts.weather));
         input.creative.operator_tab = Some(opts.operator_items_tab);
         input.sprint_window = Some(opts.sprint_window);
         input.auto_jump = Some(opts.auto_jump);
@@ -1399,9 +1403,9 @@ impl Session {
     }
 
     /// The Weather Radius option (3 to 10): the square around the camera where rain
-    /// splashes, from the next tick on.
-    pub fn ambient_set_weather_radius(&self, radius: i32) {
-        lock(&self.input).ambient_weather_radius = Some(radius);
+    /// splashes; and whether it does at all (the Weather option), from the next tick on.
+    pub fn ambient_set_weather(&self, radius: i32, on: bool) {
+        lock(&self.input).ambient_weather = Some((radius, on));
     }
 
     /// The options were saved (`Options.save`, `broadcastOptions`): the first-person
@@ -3117,8 +3121,8 @@ impl Game {
         if let Some((status, on)) = input.particles {
             self.particle_options(status, on);
         }
-        if let Some(radius) = input.ambient_weather_radius {
-            self.ambient_weather_radius(radius);
+        if let Some((radius, on)) = input.ambient_weather {
+            self.ambient_weather(radius, on);
         }
         if let Some(information) = &input.information {
             self.options_information(information.clone());
