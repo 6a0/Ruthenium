@@ -8,6 +8,9 @@
 //!   chests, shulker boxes, banners, heads, signs with text, bells, pots.
 //! - `crowd`: 400 players (mannequins) in armour with trims and glint, holding items,
 //!   each with a name on a team and a hologram riding on its head; half of them walk.
+//! - `glow1`, `glow10`, `glow100`, `glow400`: the crowd with that many of its players
+//!   glowing, each in its team's colour, and nothing else changed: the outline's cost
+//!   is a scene's frame less the crowd's, and what of it grows with the number.
 //!
 //! Two are meant to be what a player meets:
 //! - `lobby`: a server's hub on a platform in the sky: sixty players standing and
@@ -30,7 +33,9 @@
 //! for what varies, so a scene is the same commands every time.
 
 /// The scenes this module builds, in the order reports list them.
-pub const NAMES: &[&str] = &["blocks", "crowd", "lobby", "base"];
+pub const NAMES: &[&str] = &[
+    "blocks", "crowd", "glow1", "glow10", "glow100", "glow400", "lobby", "base",
+];
 
 #[derive(Debug, Clone)]
 pub struct Scene {
@@ -56,7 +61,11 @@ pub fn scene(name: &str, spawn: [f64; 3]) -> Option<Scene> {
     let spawn = [spawn[0] as i32, spawn[1] as i32, spawn[2] as i32];
     match name {
         "blocks" => Some(blocks(spawn)),
-        "crowd" => Some(crowd(spawn)),
+        "crowd" => Some(crowd(spawn, "crowd", 0)),
+        "glow1" => Some(crowd(spawn, "glow1", 1)),
+        "glow10" => Some(crowd(spawn, "glow10", 10)),
+        "glow100" => Some(crowd(spawn, "glow100", 100)),
+        "glow400" => Some(crowd(spawn, "glow400", 400)),
         "lobby" => Some(lobby(spawn)),
         "base" => Some(base(spawn)),
         _ => None,
@@ -436,12 +445,26 @@ fn blocks(spawn: [i32; 3]) -> Scene {
     }
 }
 
+/// The crowd's players in the order they come to glow: the first stands in its middle,
+/// and every further one a step that is no divisor's multiple on, so that any number of
+/// them is spread over the rows and the columns, the walking and the standing, and a
+/// larger number glows where a smaller one did.
+fn glow_order() -> impl Iterator<Item = u32> {
+    (0..CROWD).map(|k| (190 + k * 157) % CROWD)
+}
+
+const CROWD: u32 = 400;
+
 /// 400 players twenty abreast under a camera hovering before them; every second one
-/// walks a small circle.
-fn crowd(spawn: [i32; 3]) -> Scene {
+/// walks a small circle. The first `glowing` of [`glow_order`] glow.
+fn crowd(spawn: [i32; 3], name: &'static str, glowing: u32) -> Scene {
     let mut b = Build::new([spawn[0], spawn[1] + 49, spawn[2]], 0xC0DE);
     b.fill([-18, -1, 0], [18, -1, 36], "minecraft:polished_andesite");
-    for n in 0..400u32 {
+    let mut glows = [false; CROWD as usize];
+    for n in glow_order().take(glowing as usize) {
+        glows[n as usize] = true;
+    }
+    for n in 0..CROWD {
         let (row, column) = (n / 20, n % 20);
         let p = [
             f64::from(column) * 1.7 - 15.65,
@@ -449,13 +472,24 @@ fn crowd(spawn: [i32; 3]) -> Scene {
             2.5 + f64::from(row) * 1.7,
         ];
         let walks = (row + column) % 2 == 0;
-        let tags: &[&str] = if walks { &["walk"] } else { &[] };
+        let tags: &[&str] = match (walks, glows[n as usize]) {
+            (true, true) => &["walk", "glow"],
+            (true, false) => &["walk"],
+            (false, true) => &["glow"],
+            (false, false) => &[],
+        };
         figure(&mut b, n, p, 180.0, tags, true);
     }
     teams(&mut b);
+    if glowing > 0 {
+        // After the teams: the outline's colour is the team's.
+        b.raw(
+            "execute as @e[type=minecraft:mannequin,tag=glow] run data merge entity @s {Glowing:1b}",
+        );
+    }
     let origin = b.origin;
     Scene {
-        name: "crowd",
+        name,
         motion: "idle",
         start: [
             f64::from(origin[0]) + 0.5,
@@ -1176,6 +1210,44 @@ mod tests {
         assert_eq!(count(&crowd, "summon minecraft:mannequin"), 400);
         assert_eq!(count(&crowd, "minecraft:text_display"), 400);
         assert_eq!(count(&crowd, "\"walk\""), 200);
+        assert_eq!(count(&crowd, "Glowing"), 0);
+        // The glowing crowds are the crowd but for who glows: the same players, of whom
+        // a larger number holds a smaller one's, half of them walking.
+        let mut before: Vec<usize> = Vec::new();
+        for (name, n) in [
+            ("glow1", 1),
+            ("glow10", 10),
+            ("glow100", 100),
+            ("glow400", 400),
+        ] {
+            let s = scene(name, SPAWN).unwrap();
+            assert_eq!(s.name, name);
+            assert_eq!(
+                (s.start, s.motion, &s.tick),
+                (crowd.start, crowd.motion, &crowd.tick)
+            );
+            let plain: Vec<String> = s.setup.iter().map(|c| c.replace(",\"glow\"", "")).collect();
+            assert_eq!(plain[..plain.len() - 1], crowd.setup[..], "{name}");
+            assert!(plain[plain.len() - 1].ends_with("{Glowing:1b}"), "{name}");
+            let who: Vec<usize> = (0..s.setup.len())
+                .filter(|&i| s.setup[i].contains("\"glow\""))
+                .collect();
+            assert_eq!(who.len(), n, "{name}");
+            assert!(before.iter().all(|i| who.contains(i)), "{name}");
+            let walking = who
+                .iter()
+                .filter(|&&i| s.setup[i].contains("\"walk\""))
+                .count();
+            assert!(
+                walking.abs_diff(n - walking) <= 1,
+                "{name}: {walking} of {n} walk"
+            );
+            before = who;
+        }
+        let mut order: Vec<u32> = glow_order().collect();
+        assert_eq!(order[0], 190);
+        order.sort_unstable();
+        assert!(order.iter().copied().eq(0..CROWD));
         let blocks = scene("blocks", SPAWN).unwrap();
         // 25 rows of 53; the wall rows are four commands a place, the hanging two.
         assert_eq!(count(&blocks, "setblock"), 25 * 53 + 2 * 53 * 3 + 2 * 53);
