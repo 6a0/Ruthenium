@@ -20,6 +20,7 @@ use ruthenium_assets::font::Glyph;
 use ruthenium_protocol::nbt::Tag;
 use ruthenium_protocol::text::{Active, Style};
 
+use super::font_of;
 use super::text::TextLine;
 
 /// A 2D pose (`Matrix3x2f`: `x' = m00 x + m10 y + m20`, `y' = m01 x + m11 y + m21`).
@@ -130,7 +131,7 @@ impl HitLine {
             chars: line
                 .chars
                 .iter()
-                .map(|&(c, s)| (font.glyph(c), s))
+                .map(|&(c, s)| (font_of(font, s).glyph(c), s))
                 .collect(),
             actives: line.actives.clone(),
         })

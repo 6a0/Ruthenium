@@ -7,8 +7,9 @@ use ruthenium_assets::Font;
 use ruthenium_assets::font::Glyph;
 use ruthenium_gpu::{Arrival, ImageRegion, TextureDesc, TextureId, TextureTable, UploadRing};
 use ruthenium_protocol::nbt;
-use ruthenium_protocol::text::{Lang, Style, StyledText};
+use ruthenium_protocol::text::{FontName, Lang, Style, StyledText};
 use ruthenium_shaders::interface::GLYPH;
+use ruthenium_ui::hud::font_of;
 
 use super::place;
 
@@ -16,9 +17,14 @@ use super::place;
 const OBFUSCATED: usize = 512;
 /// Lines on one side of a sign.
 const LINES: usize = 4;
-/// How far inside the edge of its texels a glyph's picture is sampled, in texels
-/// (`FontTexture`'s nudge; the world's text has its own in `sign_vert.glsl`).
-const INSIDE: f32 = 0.01;
+/// How far past the edge of its texels a pixel of a GUI's glyph reads its picture, in
+/// texels. A glyph half a GUI unit along (after a bold Unifont one) at an odd scale has
+/// its pixels' centres right on the edges between texels: each reads the texel right of
+/// and below it, as the pixels a quad covers are those whose centre is on its left and top
+/// edge but not on the others. (`FontTexture` nudges both edges inwards instead, which
+/// moves a glyph's last columns a pixel along. The cells it draws have room for that; the
+/// quads here end at the ink, and lost that pixel.)
+const PAST_EDGE: f32 = 1.0 / 64.0;
 /// How far bold glyphs reach over their box on every side.
 pub(crate) const BOLD_EDGE: f32 = 0.1;
 /// How much nearer the second copy of a bold glyph lies, and how much nearer a bar.
@@ -102,10 +108,25 @@ impl SignText {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Ink {
     Char(char),
+    /// A character of the font a component names.
+    Named(FontName, char),
     /// A character of the `minecraft:alt` font (an enchanting table's words).
     Alt(char),
     /// Filled: underlines and strikes.
     Bar,
+    /// A sprite marked on maps, by its name ([`GlyphPages::mark`]).
+    Mark(&'static str),
+}
+
+impl Ink {
+    /// What `c` is drawn from in `style`.
+    pub fn of(c: char, style: Style) -> Ink {
+        if style.font == FontName::DEFAULT {
+            Ink::Char(c)
+        } else {
+            Ink::Named(style.font, c)
+        }
+    }
 }
 
 /// One quad of a side's text, in the text's space.
@@ -143,7 +164,7 @@ fn first_piece<'a>(line: &'a [(char, Style)], font: &Font, width: f32) -> &'a [(
         if *c == ' ' {
             space = Some(i);
         }
-        let advance = font.glyph(*c).advance(style.bold);
+        let advance = font_of(font, *style).glyph(*c).advance(style.bold);
         taken += advance;
         // What has no width never begins an overflow, and one character always fits.
         if wide && taken > width {
@@ -200,7 +221,7 @@ fn put(out: &mut Vec<TextQuad>, ink: char, glyph: &Glyph, style: Style, at: [f32
             nearer,
             colour,
             alpha: u8::MAX,
-            ink: Ink::Char(ink),
+            ink: Ink::of(ink, style),
             around: glyph.shadow_offset,
         });
     };
@@ -213,7 +234,7 @@ fn put(out: &mut Vec<TextQuad>, ink: char, glyph: &Glyph, style: Style, at: [f32
 /// How wide a line is: what its characters move the pen by.
 pub(crate) fn width(line: &[(char, Style)], font: &Font) -> f32 {
     line.iter()
-        .map(|(c, s)| font.glyph(*c).advance(s.bold))
+        .map(|(c, s)| font_of(font, *s).glyph(*c).advance(s.bold))
         .sum()
 }
 
@@ -232,6 +253,7 @@ pub(crate) fn line(
     let mut before = None;
     for &(c, style) in line {
         out.obfuscated |= style.obfuscated && c != ' ';
+        let font = font_of(font, style);
         let c = drawn(c, style, font, pick);
         let glyph = font.glyph(c);
         let advance = glyph.advance(style.bold);
@@ -284,6 +306,27 @@ pub(crate) fn layout(
 
 /// Words of a glyph's record, without its texture and its sign.
 pub(crate) const GLYPH_WORDS: usize = GLYPH.words() as usize;
+
+/// The record of a picture drawn whole: its left, top, right and bottom, how far in front
+/// of its space it lies, its first column and row on its texture and its size there.
+pub(crate) fn picture_record(
+    place: [f32; 4],
+    nearer: f32,
+    [x, y]: [u32; 2],
+    [width, height]: [u32; 2],
+) -> [u32; GLYPH_WORDS] {
+    let mut r = [0u32; GLYPH_WORDS];
+    let mut put = |field: &str, words: &[u32]| {
+        let at = GLYPH.offset(field) as usize;
+        r[at..at + words.len()].copy_from_slice(words);
+    };
+    put("box", &place.map(f32::to_bits));
+    put("nearer", &[nearer.to_bits()]);
+    put("texels", &[x | y << 16]);
+    put("size", &[width | height << 16]);
+    put("colour", &[u32::MAX]);
+    r
+}
 
 /// A side's quads as records, and the newest picture they need: their texture word holds
 /// their page's number until they are written for a frame. With `arrived_only` the quads
@@ -340,9 +383,10 @@ pub(crate) fn records(
 }
 
 /// Side of a page of glyphs' pictures, in texels.
-const PAGE: u32 = 512;
-/// Pages at most; characters beyond them are not drawn.
-const MAX_PAGES: usize = 16;
+pub(crate) const PAGE: u32 = 512;
+/// Pages at most; characters beyond them are not drawn. A server's picture made of
+/// characters may take eight.
+const MAX_PAGES: usize = 32;
 /// Pictures staged at once.
 const STAGED_AT_ONCE: usize = 256;
 
@@ -359,6 +403,14 @@ pub(crate) struct Slot {
     pub trim: [f32; 4],
     /// Pictures are staged in the order of their serials.
     pub serial: u64,
+}
+
+impl Slot {
+    /// Where its picture is read on its page by a GUI's quad: left, top, right, bottom.
+    fn uv(&self) -> [f32; 4] {
+        let (right, bottom) = (self.x + self.width, self.y + self.height);
+        [self.x, self.y, right, bottom].map(|c| (c as f32 + PAST_EDGE) / PAGE as f32)
+    }
 }
 
 struct Page {
@@ -440,8 +492,14 @@ impl GlyphPages {
         }
         let (width, height, texels, trim, glyph_binary) = match ink {
             Ink::Bar => (5, 8, vec![255; 5 * 8 * 4], [0.0, 0.0, 1.0, 1.0], true),
-            // (`font` is the one the ink is of.)
-            Ink::Char(c) | Ink::Alt(c) => {
+            // (None of that name was given.)
+            Ink::Mark(_) => (0, 0, Vec::new(), [0.0; 4], true),
+            // (`font` is the one the ink is of, or holds it.)
+            Ink::Char(c) | Ink::Alt(c) | Ink::Named(_, c) => {
+                let font = match ink {
+                    Ink::Named(name, _) => name.name().map_or(font, |n| font.named(n)),
+                    _ => font,
+                };
                 // Reject glyphs too large for a page before copying/converting their pixels.
                 let fits = font
                     .glyph(c)
@@ -501,11 +559,24 @@ impl GlyphPages {
                 }
             }
         };
-        let slot = (width > 0 && height > 0)
+        let slot = self.keep((width, height), texels, trim, glyph_binary);
+        self.slots.insert(ink, slot);
+        slot
+    }
+
+    /// Gives a picture a place on a page, and has it staged.
+    fn keep(
+        &mut self,
+        (width, height): (u32, u32),
+        texels: Vec<u8>,
+        trim: [f32; 4],
+        binary: bool,
+    ) -> Option<Slot> {
+        (width > 0 && height > 0)
             .then(|| self.room(width, height))
             .flatten()
             .map(|(page, x, y)| {
-                self.pages[page].binary_alpha &= glyph_binary;
+                self.pages[page].binary_alpha &= binary;
                 self.serial += 1;
                 self.pending.push_back(Pending {
                     serial: self.serial,
@@ -528,9 +599,29 @@ impl GlyphPages {
                     trim,
                     serial: self.serial,
                 }
-            });
+            })
+    }
+
+    /// Takes in the sprite `name` marked on maps, the first time it is needed: its size
+    /// and its texels.
+    pub fn mark(
+        &mut self,
+        name: &'static str,
+        sprite: impl FnOnce() -> Option<(u32, u32, Vec<u8>)>,
+    ) {
+        let ink = Ink::Mark(name);
+        if self.slots.contains_key(&ink) {
+            return;
+        }
+        let slot = sprite().and_then(|(width, height, texels)| {
+            let binary = texels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|t| matches!(t[3], 0 | 255));
+            self.keep((width, height), texels, [0.0, 0.0, 1.0, 1.0], binary)
+        });
         self.slots.insert(ink, slot);
-        slot
     }
 
     /// Makes the pages and stages the pictures that wait for it: before the frame's
@@ -592,12 +683,7 @@ impl GlyphPages {
     pub fn picture(&mut self, ink: Ink, font: &Font) -> Option<(u32, [f32; 4], [f32; 4])> {
         let slot = self.slot(ink, font).filter(|s| self.arrived(s.serial))?;
         let texture = self.pages.get(slot.page)?.texture?.index();
-        let side = PAGE as f32;
-        let (x, y) = (slot.x as f32, slot.y as f32);
-        let (right, bottom) = (x + slot.width as f32, y + slot.height as f32);
-        // A little inside the edge of its texels, as the game's are.
-        let uv = [x + INSIDE, y + INSIDE, right - INSIDE, bottom - INSIDE].map(|c| c / side);
-        Some((texture, uv, slot.trim))
+        Some((texture, slot.uv(), slot.trim))
     }
 
     /// Whether the pictures up to `serial` can be sampled.
@@ -1087,6 +1173,115 @@ mod tests {
             false,
         );
         assert!(l.obfuscated);
+    }
+
+    /// Each column of a glyph is as many pixels wide as the GUI is scaled, also where it
+    /// begins on half a pixel (the `n` after a bold Unifont character at scale 3, whose
+    /// right leg was two pixels wide).
+    #[test]
+    fn a_glyphs_columns_are_all_as_wide() {
+        for (width, x) in [(1, 0), (5, 7), (8, 300), (16, 490)] {
+            let slot = Slot {
+                page: 0,
+                x,
+                y: 0,
+                width,
+                height: 8,
+                trim: [0.0, 0.0, 1.0, 1.0],
+                serial: 0,
+            };
+            let [u0, _, u1, _] = slot.uv();
+            for (scale, texel) in [(1, 1.0), (2, 1.0), (3, 1.0), (3, 0.5), (4, 1.0), (12, 1.0)] {
+                // Pixels a texel is wide: a bitmap's is a GUI unit, Unifont's half of one.
+                let wide = scale as f32 * texel;
+                for half in [0.0f32, 0.5] {
+                    let left = 40.0 + half * scale as f32;
+                    let right = left + width as f32 * wide;
+                    let mut columns = vec![0; width as usize];
+                    // A pixel is covered if its centre is on the left edge or between it and
+                    // the right one.
+                    for pixel in 0..1000 {
+                        let centre = pixel as f32 + 0.5;
+                        if centre < left || centre >= right {
+                            continue;
+                        }
+                        let u = u0 + (u1 - u0) * (centre - left) / (right - left);
+                        columns[(u * PAGE as f32).floor() as usize - x as usize] += 1;
+                    }
+                    let (least, most) = (wide.floor() as i32, wide.ceil() as i32);
+                    assert!(
+                        columns.iter().all(|c| (least..=most).contains(c)),
+                        "{width} at {scale}, {half}: {columns:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A server's map made of characters: each is drawn from, and as wide as, the glyph of
+    /// the font its component names, not the default font's.
+    #[test]
+    fn characters_are_of_the_font_their_component_names() {
+        let dir = std::env::temp_dir().join(format!("ruthenium-sign-font-{}", std::process::id()));
+        let put = |path: &str, bytes: &[u8]| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let picture = |side: u32| {
+            let mut image = ruthenium_assets::image::Image::new(side, side);
+            image.pixels.fill(u32::MAX);
+            image.encode_png()
+        };
+        put(
+            "pack.mcmeta",
+            br#"{"pack":{"description":"","min_format":97,"max_format":97}}"#,
+        );
+        put("assets/minecraft/textures/small.png", &picture(8));
+        put("assets/lobby/textures/map.png", &picture(200));
+        put(
+            "assets/minecraft/font/default.json",
+            br#"{"providers":[{"type":"bitmap","file":"small.png","ascent":7,"chars":["m"]}]}"#,
+        );
+        put(
+            "assets/lobby/font/map.json",
+            br#"{"providers":[{"type":"bitmap","file":"lobby:map.png","height":200,"ascent":190,"chars":["m"]},{"type":"space","advances":{"<":-1}}]}"#,
+        );
+        let pack = ruthenium_assets::Pack::open(&dir).unwrap();
+        let font = Font::load_all(
+            &ruthenium_assets::Resources::new(vec![pack]),
+            ruthenium_assets::font::FontOptions::default(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(font.warnings.is_empty(), "{:?}", font.warnings);
+
+        let chars = |json: serde_json::Value| -> Vec<(char, Style)> {
+            StyledText::from_json(&json)
+                .spans
+                .iter()
+                .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
+                .collect()
+        };
+        let map = chars(serde_json::json!({"text": "m<m", "font": "lobby:map"}));
+        assert_eq!(width(&map, &font), 201.0 - 1.0 + 201.0);
+        let mut out = TextLayout::default();
+        line(&mut out, &map, &font, &mut |_| 0, [0.0, 0.0], 0xFFFFFF);
+        let places: Vec<_> = out.text.iter().map(|q| q.place).collect();
+        assert_eq!(
+            places,
+            [[0.0, -183.0, 200.0, 17.0], [200.0, -183.0, 400.0, 17.0]]
+        );
+        let mut pages = GlyphPages::default();
+        let mut size = |ink| {
+            let slot = pages.slot(ink, &font).unwrap();
+            (slot.width, slot.height)
+        };
+        assert_eq!(size(out.text[0].ink), (200, 200));
+        // The same character without the font, and with one that is not there.
+        assert_eq!(size(Ink::Char('m')), (8, 8));
+        let gone = chars(serde_json::json!({"text": "m", "font": "lobby:gone"}));
+        assert_eq!(size(Ink::of(gone[0].0, gone[0].1)), (5, 8));
+        assert_eq!(width(&gone, &font), Glyph::MISSING.advance);
     }
 
     #[test]

@@ -568,7 +568,7 @@ fn entity_shade(n: [f32; 3], cardinal: CardinalLight) -> f32 {
 
 /// `ItemFrameRenderer.submit`: moves from the entity's wall-attached centre back to its
 /// block centre (`+dir * 0.46875`) and rotates to face `direction` (`0..=5`: D, U, N, S, W, E).
-fn item_frame_transform(base: Affine, direction: u8) -> Affine {
+pub(super) fn item_frame_transform(base: Affine, direction: u8) -> Affine {
     let dir = usize::from(direction.min(5));
     let step = STEPS[dir];
     let (x_rot, y_rot) = match dir {
@@ -742,7 +742,7 @@ fn wrap_text(
     font: &Font,
 ) -> Vec<(Vec<(char, Style)>, f32)> {
     let max_width = max_width.max(1.0);
-    let char_w = |c: char, style: Style| font.glyph(c).advance(style.bold);
+    let char_w = |c: char, style: Style| font_of(font, style).glyph(c).advance(style.bold);
     let mut lines: Vec<(Vec<(char, Style)>, f32)> = Vec::new();
     let mut push = |line: &[(char, Style)]| lines.push((line.to_vec(), sign::width(line, font)));
     let mut rest = chars;
@@ -1992,16 +1992,16 @@ impl BlockEntityRenderer {
                         frame_light
                     };
                     let invisible = e.flags & shared::INVISIBLE != 0;
+                    let map = self.framed_map(item, &frame.maps);
                     if !invisible && let Some(items) = self.items.take() {
-                        // `ItemFrameRenderer` takes the map frame (slots 1 and 3) only once the
-                        // map's data is known, and no map data is kept yet: the plain frame.
-                        let frame_slot = if *glow { 2 } else { 0 };
+                        // (The map frame once the map's data is known.)
+                        let frame_slot = if *glow { 2 } else { 0 } + usize::from(map.is_some());
                         if let Some(mesh_id) = items.frame_meshes[frame_slot]
                             && let Some(model) = items.mesh(mesh_id)
                         {
                             let mut placed = frame_at.translate([-0.5, -0.5, -0.5]);
                             for row in &mut placed.0 {
-                                *row = row.map(|c| c * TOWARDS_CAMERA);
+                                *row = row.map(|c| c * AWAY_FROM_CAMERA);
                             }
                             self.add_item(
                                 mesh_id,
@@ -2016,8 +2016,16 @@ impl BlockEntityRenderer {
                         }
                         self.items = Some(items);
                     }
-                    if !item.is_empty() {
-                        let z_off = if invisible { 0.5 } else { 0.4375 };
+                    let z_off = if invisible { 0.5 } else { 0.4375 };
+                    if let Some((id, data)) = map {
+                        let at = super::maps::on_frame(frame_at, z_off, *rotation);
+                        let light = if *glow {
+                            super::maps::GLOWING
+                        } else {
+                            frame_light
+                        };
+                        self.add_map(id, &data, at, light);
+                    } else if !item.is_empty() {
                         let item_at = frame_at
                             .translate([0.0, 0.0, z_off])
                             .rotate_z(f32::from(*rotation) * 45.0 * DEGREES)
@@ -2151,7 +2159,7 @@ impl BlockEntityRenderer {
                     let rot = Affine::IDENTITY.rotate_y(y_rot * DEGREES);
                     let mut paint_at = base.then_inner(rot);
                     for row in &mut paint_at.0 {
-                        *row = row.map(|c| c * TOWARDS_CAMERA);
+                        *row = row.map(|c| c * AWAY_FROM_CAMERA);
                     }
                     let front = self
                         .painting_sprites

@@ -33,6 +33,7 @@ use ruthenium_sim::scene::{EntityRecord, Frame, SectionKey, Terrain};
 use ruthenium_sim::scoreboard::{NameRecord, NameText};
 use ruthenium_ui::NO_TEXTURE;
 use ruthenium_ui::Quad;
+use ruthenium_ui::hud::font_of;
 use ruthenium_ui::hud::{ExtraItem, HudFace, HudItem, HudLayout, HudText};
 
 use super::FastMap;
@@ -61,6 +62,7 @@ mod display_block;
 mod entities;
 mod gui_entity;
 pub mod lightning;
+mod maps;
 mod mob_anims;
 mod mobs;
 mod outline;
@@ -195,8 +197,9 @@ pub(crate) const MODEL_PUSH_BYTES: usize = 112;
 const VIEW_DISTANCE: f64 = 64.0;
 /// How far a section has to have faded in for its block entities to be drawn.
 pub(crate) const MIN_VISIBILITY: f32 = 0.3;
-/// Skulls/paintings drawn this much nearer to the camera (`LitQuad` / item-frame CPU path).
-const TOWARDS_CAMERA: f32 = 1.0 - 1.0 / 4096.0;
+/// Item frames and paintings are drawn this much farther from the camera
+/// (`VIEW_OFFSET_Z_LAYERING_FORWARD`: a map stays in front of its frame at any distance).
+const AWAY_FROM_CAMERA: f32 = 1.0 + 1.0 / 4096.0;
 /// Bit 20 of `Instance::light` (`pack_light_rgb` shifts it to GPU bit 28 = `0x1000_0000u`):
 /// `model_fast_vert.glsl` and `model.vert` scale `position *= 1.0 - 1.0 / 4096.0` in VS.
 const LIGHT_NEARER: u32 = 1 << 20;
@@ -3931,7 +3934,7 @@ pub(crate) struct BlockEntityRenderer {
     /// probes on steady frames).
     name_stable_ids: Vec<(i32, u8)>,
     /// Persistent initial-back-to-front layout rank `entity_id -> rank` for opaque+bg split
-    /// `TextDisplay` background quads so `NameTagBg` collapses to 1 instanced draw when order holds.
+    /// `TextDisplay` background quads so `DisplayTextBg` collapses to 1 instanced draw when order holds.
     display_bg_rank: FastMap<i32, u32>,
     /// Cached input `entity_id` order and rank-sorted permutation for `draw_display_texts`
     /// (0 `FastMap` probes and 0 sorts on steady frames).
@@ -4078,6 +4081,8 @@ pub(crate) struct BlockEntityRenderer {
     display_laid_arena: Vec<LaidDisplayText>,
     display_rev: u64,
     display_glyph_buf: CachedGlyphBuf,
+    /// The maps in item frames.
+    maps: maps::FramedMaps,
     over_displays: Option<DeferredTextDraw>,
     /// The boats' water patches, drawn apart.
     water_mask: Option<WaterMask>,
@@ -4542,6 +4547,7 @@ impl BlockEntityRenderer {
             display_laid_arena: Vec::new(),
             display_rev: 1,
             display_glyph_buf: CachedGlyphBuf::default(),
+            maps: maps::FramedMaps::default(),
             over_displays: None,
             water_mask: None,
             hand: Vec::new(),
@@ -4727,6 +4733,7 @@ impl BlockEntityRenderer {
             self.signs.clear();
             self.sign_arena.clear();
             self.sign_rev = self.sign_rev.wrapping_add(1);
+            self.maps.forget_marks();
         }
     }
 
@@ -4891,6 +4898,8 @@ impl BlockEntityRenderer {
         self.display_glyph_buf.invalidate();
         self.name_runs.clear();
         self.display_texts.clear();
+        self.maps.forget_marks();
+        self.maps.clear_runs();
         self.runs.clear();
     }
 
@@ -5221,6 +5230,7 @@ impl BlockEntityRenderer {
         self.bolt_quads.clear();
         self.world_lines.clear();
         self.display_texts.clear();
+        self.maps.clear_runs();
         if self.display_laid.len() >= KEPT_DISPLAY_TEXTS {
             self.display_laid.clear();
             self.display_laid_arena.clear();
@@ -11902,6 +11912,8 @@ impl BlockEntityRenderer {
         // SAFETY: the caller's.
         unsafe { self.draw_signs(pass, frame_data, view, fog, lightmap, indices) };
         // SAFETY: the caller's.
+        unsafe { self.draw_maps(pass, frame_data, view, fog, lightmap, indices) };
+        // SAFETY: the caller's.
         unsafe { self.draw_names(pass, frame_data, view, fog, lightmap, indices) };
         // SAFETY: the caller's.
         unsafe { self.draw_display_texts(pass, frame_data, view, fog, lightmap, indices) };
@@ -12055,6 +12067,7 @@ impl BlockEntityRenderer {
         self.display_laid.clear();
         self.display_laid_arena.clear();
         self.display_rev = self.display_rev.wrapping_add(1);
+        self.maps.forget_marks();
         true
     }
 
@@ -12388,11 +12401,6 @@ impl BlockEntityRenderer {
         let mut pick = |below: usize| next_random(random, below);
         let font = if text.alt { &self.alt_font } else { &self.font };
         let pages = &mut self.pages;
-        let ink = if text.alt {
-            sign::Ink::Alt
-        } else {
-            sign::Ink::Char
-        };
         let mut pen = Pen {
             at: [text.x, text.y],
             scale: text.scale,
@@ -12403,9 +12411,15 @@ impl BlockEntityRenderer {
             bars: Vec::new(),
         };
         let mut put = |c: char, style: Style| {
-            let c = sign::drawn(c, style, font, &mut pick);
-            let glyph = font.glyph(c);
-            let picture = glyph.picture.and_then(|_| pages.picture(ink(c), font));
+            let own = font_of(font, style);
+            let c = sign::drawn(c, style, own, &mut pick);
+            let glyph = own.glyph(c);
+            let ink = if text.alt {
+                sign::Ink::Alt(c)
+            } else {
+                sign::Ink::of(c, style)
+            };
+            let picture = glyph.picture.and_then(|_| pages.picture(ink, font));
             pen.put(&glyph, style, picture, out);
         };
         match &text.line {
@@ -14669,7 +14683,9 @@ impl BlockEntityRenderer {
     }
 
     /// Draws gathered `TextDisplay` entities (normal depth-tested ones here, see-through
-    /// ones saved for [`Self::draw_over`]).
+    /// ones saved for [`Self::draw_over`]). As the text on signs, drawn a little nearer
+    /// than they are (`DisplayRenderer.TextDisplayRenderer`: `DisplayMode.POLYGON_OFFSET`):
+    /// servers lay them flat on walls.
     ///
     /// # Safety
     /// As [`Self::draw`].
@@ -14780,8 +14796,8 @@ impl BlockEntityRenderer {
         if here_opaque_split {
             // Two-pass opaque-text + untextured-bg split (100% pixel-exact):
             //   Pass 1: all opaque binary-alpha text+shadow glyphs FRONT-TO-BACK in 1 instanced
-            //           draw/page (`NameTagOpaque[NoFog]`, maximum Early-Z rejection).
-            //   Pass 2: all background quads BACK-TO-FRONT in 1 `NameTagBg` draw (untextured,
+            //           draw/page (`SignTextOpaque[NoFog]`, maximum Early-Z rejection).
+            //   Pass 2: all background quads BACK-TO-FRONT in 1 `DisplayTextBg` draw (untextured,
             //           no `discard`, early-Z rejected behind Pass 1 text).
             let texts = &self.display_texts;
             let in_matches = self.display_bg_in_ids.len() == here_len
@@ -14967,9 +14983,9 @@ impl BlockEntityRenderer {
                 // Pass 1: opaque text + shadow glyphs (1 instanced draw per font page).
                 if !slot.runs.is_empty() {
                     let text_pipe = if fog_free {
-                        PipelineId::NameTagOpaqueNoFog
+                        PipelineId::SignTextOpaqueNoFog
                     } else {
-                        PipelineId::NameTagOpaque
+                        PipelineId::SignTextOpaque
                     };
                     for &(tex, start, count) in &slot.runs {
                         let p: &[u8] = if !full_pushed {
@@ -14984,12 +15000,12 @@ impl BlockEntityRenderer {
                         self.stats.draws += 1;
                     }
                 }
-                // Pass 2: untextured background bars back-to-front (`NameTagBg[NoFog]`, no discard).
+                // Pass 2: untextured background bars back-to-front (`DisplayTextBg[NoFog]`, no discard).
                 if bg_count > 0 {
                     let bg_pipe = if fog_free {
-                        PipelineId::NameTagBgNoFog.index()
+                        PipelineId::DisplayTextBgNoFog.index()
                     } else {
-                        PipelineId::NameTagBg.index()
+                        PipelineId::DisplayTextBg.index()
                     };
                     let bg_push: &[u8] = if !full_pushed { &push } else { &[] };
                     if bg_already_ordered {
@@ -15211,7 +15227,7 @@ impl BlockEntityRenderer {
                                 &[]
                             };
                             pass.draw_indexed_indirect(
-                                PipelineId::NameTag.index(),
+                                PipelineId::SignText.index(),
                                 p,
                                 frame_data.buffer(),
                                 cmd_offset,
@@ -15394,7 +15410,7 @@ impl BlockEntityRenderer {
                         &[]
                     };
                     pass.draw_indexed_instances(
-                        PipelineId::NameTag.index(),
+                        PipelineId::SignText.index(),
                         p,
                         6,
                         0,

@@ -1633,6 +1633,7 @@ impl Renderer {
             _ => None,
         };
         if let Some(b) = &mut self.block_entities {
+            b.map_sprites_set(rest.map_decorations.clone());
             b.set_shadows(self.entity_shadows);
             b.set_cull_model_backs(self.cull_model_backs);
             b.enchant_set_book_shown(self.enchant_book_shown);
@@ -1775,6 +1776,9 @@ impl Renderer {
         let vignette = assets.vignette.take();
         let containers = std::mem::take(&mut assets.containers);
         let map_decorations = assets.map_decorations.take();
+        if let Some(b) = &mut self.block_entities {
+            b.map_sprites_set(map_decorations.clone());
+        }
         let hud_resources = assets.resources.clone();
         let old = self.hud.take();
         self.hud = assets.gui.take().map(|atlas| {
@@ -1939,7 +1943,7 @@ impl Renderer {
         self.show_block_entities
     }
 
-    /// Whether the maps a GUI shows (the cartography table's) are drawn: their pictures
+    /// Whether maps are drawn, in item frames and in a GUI (the cartography table's): their pictures
     /// made and their decorations laid out (they are unless said otherwise).
     pub fn set_map_pictures(&mut self, on: bool) {
         self.map_pictures = on;
@@ -3367,6 +3371,12 @@ impl Renderer {
                 // and the terrain's meshes are larger.
                 if let Some(models) = &mut self.block_entities {
                     models.stage(&mut self.textures, &mut self.uploads);
+                    models.maps_stage(
+                        &w.frame.maps,
+                        self.map_pictures,
+                        &mut self.textures,
+                        &mut self.uploads,
+                    );
                 }
                 if let Some(hud) = &mut self.hud {
                     hud.stage(&mut self.textures, &mut self.uploads);

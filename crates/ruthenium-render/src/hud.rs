@@ -1398,7 +1398,11 @@ fn all_hud_glyphs_cacheable(
             };
             let copies = u32::from(shadow_alpha >= SEEN) + u32::from((color >> 24) >= SEEN);
             if copies > 0 {
-                if f.glyph(c).picture.is_some() {
+                if ruthenium_ui::hud::font_of(f, style)
+                    .glyph(c)
+                    .picture
+                    .is_some()
+                {
                     expected += copies * (1 + u32::from(style.bold));
                 }
                 expected += copies * (u32::from(style.strikethrough) + u32::from(style.underlined));

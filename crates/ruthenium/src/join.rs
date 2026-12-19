@@ -717,11 +717,7 @@ fn block_entity_assets(
             Some((path, VillagerHat::parse(hat)))
         })
         .collect();
-    let font = Font::load_with(
-        resources,
-        &Id::minecraft("default").expect("a valid id"),
-        crate::language::font_options(),
-    );
+    let font = Font::load_all(resources, crate::language::font_options());
     for w in &font.warnings {
         eprintln!("[ruthenium] {w}");
     }

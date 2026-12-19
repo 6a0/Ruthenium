@@ -775,6 +775,15 @@ fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> u32 {
     byte(r) << 16 | byte(g) << 8 | byte(b)
 }
 
+/// The font a character of `style` is drawn with (`Font.getGlyphSource`): the one it
+/// names, of those read with the default one, `font`.
+pub fn font_of(font: &Font, style: ruthenium_protocol::text::Style) -> &Font {
+    match style.font.name() {
+        None => font,
+        Some(name) => font.named(name),
+    }
+}
+
 /// `Font.width` of plain text.
 pub fn text_width(font: &Font, text: &str) -> i32 {
     let width: f32 = text.chars().map(|c| font.glyph(c).advance(false)).sum();

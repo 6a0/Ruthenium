@@ -85,8 +85,8 @@ use ruthenium_sim::hud_text::{CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, 
 
 use super::{
     BLACK, ChatHits, ChatInput, ChatPart, ChatPose, ChatShown, ChatStamps, ChatTip, ChatTooltip,
-    EditShown, Heart, HitLine, HudLayout, HudSprites, HudView, ListPing, WHITE, hsv_to_rgb,
-    text_width, white,
+    EditShown, Heart, HitLine, HudLayout, HudSprites, HudView, ListPing, WHITE, font_of,
+    hsv_to_rgb, text_width, white,
 };
 
 /// Room between lines' tops.
@@ -169,7 +169,7 @@ impl TextLine {
     fn new(chars: Vec<(char, Style)>, font: &Font) -> TextLine {
         let width: f32 = chars
             .iter()
-            .map(|(c, s)| font.glyph(*c).advance(s.bold))
+            .map(|(c, s)| font_of(font, *s).glyph(*c).advance(s.bold))
             .sum();
         TextLine {
             chars,
@@ -230,7 +230,7 @@ fn characters_active(
 /// spaces where there are any, and whether each goes on from the one before it.
 fn split(chars: &[(char, Style)], width: i32, font: &Font) -> Vec<(Vec<(char, Style)>, bool)> {
     crate::split::split_lines(chars, width as f32, usize::MAX, |c, style| {
-        font.glyph(c).advance(style.bold)
+        font_of(font, *style).glyph(c).advance(style.bold)
     })
 }
 

@@ -205,13 +205,14 @@ pub enum PipelineId {
     SignOutlineNoFog,
     SignOutlineOpaque,
     SignOutlineOpaqueNoFog,
-    /// The names over heads: where nothing is in front of them, their background bars,
-    /// and seen through everything.
+    /// The names over heads: where nothing is in front of them, and (text displays' too)
+    /// seen through everything.
     NameTag,
     NameTagOpaque,
     NameTagOpaqueNoFog,
-    NameTagBg,
-    NameTagBgNoFog,
+    /// The grounds of text displays, whose text is drawn as signs' is.
+    DisplayTextBg,
+    DisplayTextBgNoFog,
     NameTagSheer,
     /// The shadows under entities, blended over the ground they lie on.
     Shadow,
@@ -413,8 +414,8 @@ impl PipelineId {
         PipelineId::NameTag,
         PipelineId::NameTagOpaque,
         PipelineId::NameTagOpaqueNoFog,
-        PipelineId::NameTagBg,
-        PipelineId::NameTagBgNoFog,
+        PipelineId::DisplayTextBg,
+        PipelineId::DisplayTextBgNoFog,
         PipelineId::NameTagSheer,
         PipelineId::Shadow,
         PipelineId::Crack,
@@ -1485,16 +1486,16 @@ impl PipelineId {
                     Depth::TestAndWrite,
                 )
             },
-            PipelineId::NameTagBg => GraphicsDesc {
+            PipelineId::DisplayTextBg => GraphicsDesc {
                 fragment: shaders::NAMETAG_BG_FRAG.words(),
-                ..sign("name_tag_bg", &shaders::SIGN_TEXT_VERT, Depth::TestAndWrite)
+                ..sign("display_text_bg", &shaders::SIGN_TEXT_VERT, Depth::Decal)
             },
-            PipelineId::NameTagBgNoFog => GraphicsDesc {
+            PipelineId::DisplayTextBgNoFog => GraphicsDesc {
                 fragment: shaders::NAMETAG_BG_NOFOG_FRAG.words(),
                 ..sign(
-                    "name_tag_bg_nofog",
+                    "display_text_bg_nofog",
                     &shaders::NAMETAG_BG_NOFOG_VERT,
-                    Depth::TestAndWrite,
+                    Depth::Decal,
                 )
             },
             PipelineId::NameTagSheer => GraphicsDesc {
@@ -1787,6 +1788,21 @@ mod tests {
         assert_eq!(emissive.blend, Blend::Alpha);
         assert_eq!(emissive.depth, Depth::Test);
         assert!(!emissive.cull_back);
+    }
+
+    /// Text displays lie flat on walls (a server's map): without the offset that signs'
+    /// text has, they and the wall fight over each pixel.
+    #[test]
+    fn text_displays_are_drawn_over_the_wall_they_lie_on() {
+        for id in [
+            PipelineId::SignText,
+            PipelineId::SignTextOpaque,
+            PipelineId::SignTextOpaqueNoFog,
+            PipelineId::DisplayTextBg,
+            PipelineId::DisplayTextBgNoFog,
+        ] {
+            assert_eq!(id.desc().depth, Depth::Decal, "{id:?}");
+        }
     }
 
     #[test]

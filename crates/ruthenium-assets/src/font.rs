@@ -6,12 +6,15 @@
 //! (GNU Unifont's format, zipped) or a reference to another font. Lengths are in the
 //! font's units: a line of text is nine high.
 //!
+//! Text may name any font of the packs: the default one holds the others
+//! ([`Font::load_all`], [`Font::named`]).
+//!
 //! TrueType providers are left out: no font of the game's own has one, and a pack's is
 //! skipped with a warning (no font file of a pack is ever parsed).
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use serde_json::Value;
 
@@ -37,6 +40,8 @@ const MAX_ADVANCE: f32 = 16384.0;
 fn clamp_advance(v: f32) -> f32 {
     v.clamp(-MAX_ADVANCE, MAX_ADVANCE)
 }
+/// Fonts besides the default one that are read. Plugin packs have some dozens.
+const MAX_NAMED_FONTS: usize = 4096;
 /// Size overrides of a unihex provider: every glyph read is looked up in them, so a pack
 /// with a million could make reading Unifont take hours. The game's have 2 and 9.
 const MAX_SIZE_OVERRIDES: usize = 1024;
@@ -230,17 +235,28 @@ pub struct Font {
     limits: Limits,
     glyphs: usize,
     bitmap_texels: u64,
-    /// The characters by their advance rounded up, for obfuscated text.
-    by_advance: HashMap<i32, Vec<u32>>,
+    /// The characters by their advance rounded up, for obfuscated text: made when first
+    /// asked for in a font other than the default one.
+    by_advance: OnceLock<ByAdvance>,
     /// For a font of more than [`LINEAR_PROVIDERS`] providers, the provider of each
     /// character (`FontSet`'s glyph cache, made at load): asking thousands of providers
     /// for every character of every frame's text would be the frame's whole time.
     first: Option<HashMap<u32, u32>>,
     /// The font options its providers were chosen by.
     options: FontOptions,
+    /// The packs' other fonts by their whole names (`minecraft:alt`), of the default one
+    /// read with [`Font::load_all`].
+    named: HashMap<String, Font>,
     /// What could not be read.
     pub warnings: Vec<String>,
 }
+
+/// Characters by their advance rounded up.
+type ByAdvance = HashMap<i32, Vec<u32>>;
+
+/// What stands for a font that is not there (`FontManager.missingFontSet`): every
+/// character is the hollow box.
+static NO_FONT: LazyLock<Font> = LazyLock::new(|| Font::of_providers(Vec::new()));
 
 impl std::fmt::Debug for Font {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -281,80 +297,148 @@ impl Font {
 
     /// The font `id` with the font options `options` (`FontManager.updateOptions`).
     pub fn load_with(res: &Resources, id: &Id, options: FontOptions) -> Font {
+        let mut font = Font::read(res, id, options, (0, 0), &mut HashMap::new());
+        font.index_checked(true, &|| res.cancelled());
+        font
+    }
+
+    /// The default font with the packs' others in it (`FontManager.prepare` reads every
+    /// `font/<name>.json`). Together they are held to the limits of one font, the default
+    /// one first; what several refer to is read once.
+    pub fn load_all(res: &Resources, options: FontOptions) -> Font {
+        let mut read = HashMap::new();
+        let default = Id::minecraft("default").expect("a valid id");
+        let mut font = Font::read(res, &default, options, (0, 0), &mut read);
+        font.index_checked(true, &|| res.cancelled());
+        let mut used = (font.glyphs, font.bitmap_texels);
+        let files = res.list("font", |p| p.ends_with(".json"));
+        for file in files.keys() {
+            if res.cancelled() {
+                break;
+            }
+            let path = file.path().strip_prefix("font/");
+            let Some(path) = path.and_then(|p| p.strip_suffix(".json")) else {
+                continue;
+            };
+            let id = file.with_path(path);
+            if id == default {
+                continue;
+            }
+            if font.named.len() == MAX_NAMED_FONTS {
+                font.warnings
+                    .push(format!("more fonts than are read ({MAX_NAMED_FONTS})"));
+                break;
+            }
+            let mut other = Font::read(res, &id, options, used, &mut read);
+            other.index_checked(false, &|| res.cancelled());
+            used = (other.glyphs, other.bitmap_texels);
+            font.warnings.append(&mut other.warnings);
+            font.named.insert(id.to_string(), other);
+        }
+        font
+    }
+
+    /// The font called `name` (`minecraft:alt`) of those read with this one; one without
+    /// any character if there is none (`FontManager.getFontSetRaw`).
+    pub fn named(&self, name: &str) -> &Font {
+        self.named.get(name).unwrap_or(&NO_FONT)
+    }
+
+    /// Reads a font that is not listed by its characters yet. `used` are the glyphs and
+    /// bitmap texels taken before it, `read` the fonts read before it.
+    fn read(
+        res: &Resources,
+        id: &Id,
+        options: FontOptions,
+        used: (usize, u64),
+        read: &mut HashMap<Id, Vec<Arc<Provider>>>,
+    ) -> Font {
         let mut font = Font {
             options,
-            providers: Vec::new(),
             limits: *res.limits(),
-            glyphs: 0,
-            bitmap_texels: 0,
-            by_advance: HashMap::new(),
-            first: None,
-            warnings: Vec::new(),
+            glyphs: used.0,
+            bitmap_texels: used.1,
+            ..Font::of_providers(Vec::new())
         };
-        font.add(res, id, &mut Vec::new(), &mut HashMap::new());
+        font.add(res, id, &mut Vec::new(), read);
         // Deduplicate shared provider Arcs (preserving first occurrence) so reference DAGs
         // cannot multiply indexing or lookup work.
         let mut seen_ptrs: std::collections::HashSet<*const Provider> =
             std::collections::HashSet::with_capacity(font.providers.len());
         font.providers.retain(|p| seen_ptrs.insert(Arc::as_ptr(p)));
-        if !res.cancelled() {
-            font.index_checked(&|| res.cancelled());
-        }
         font
     }
 
-    /// Lists the characters by their advance.
-    /// With more than [`LINEAR_PROVIDERS`] providers, also which provider has each
-    /// character.
-    fn index(&mut self) {
-        self.index_checked(&|| false);
+    /// A font of `providers`, nothing listed.
+    fn of_providers(providers: Vec<Arc<Provider>>) -> Font {
+        Font {
+            options: FontOptions::default(),
+            providers,
+            limits: Limits::trusted(),
+            glyphs: 0,
+            bitmap_texels: 0,
+            by_advance: OnceLock::new(),
+            first: None,
+            named: HashMap::new(),
+            warnings: Vec::new(),
+        }
     }
 
-    fn index_checked(&mut self, cancelled: &dyn Fn() -> bool) {
+    /// Lists the characters by their advance if `by_advance` says so, and with more than
+    /// [`LINEAR_PROVIDERS`] providers which provider has each.
+    fn index_checked(&mut self, by_advance: bool, cancelled: &dyn Fn() -> bool) {
+        let many = self.providers.len() > LINEAR_PROVIDERS;
+        if !by_advance && !many {
+            return;
+        }
+        let Some((mut first, widths)) = self.characters(cancelled) else {
+            return;
+        };
+        if by_advance {
+            self.by_advance = OnceLock::from(widths);
+        }
+        if many {
+            first.shrink_to_fit();
+            self.first = Some(first);
+        }
+    }
+
+    /// The provider of each character, and the characters by their advance rounded up.
+    /// Nothing once `cancelled`.
+    fn characters(&self, cancelled: &dyn Fn() -> bool) -> Option<(HashMap<u32, u32>, ByAdvance)> {
         let mut seen: HashMap<u32, u32> = HashMap::new();
+        let mut by_advance = ByAdvance::new();
         for (i, p) in self.providers.iter().enumerate() {
             if cancelled() {
-                return;
+                return None;
             }
             for (step, c) in p.characters().enumerate() {
                 if step & 1023 == 0 && cancelled() {
-                    return;
+                    return None;
                 }
                 if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(c)
                     && let Some(g) = p.glyph(c)
                 {
                     e.insert(i as u32);
                     let width = g.advance.ceil() as i32;
-                    self.by_advance.entry(width).or_default().push(c);
+                    by_advance.entry(width).or_default().push(c);
                 }
             }
         }
-        if self.providers.len() > LINEAR_PROVIDERS {
-            seen.shrink_to_fit();
-            self.first = Some(seen);
-        }
         // In an order that does not change from run to run.
-        for list in self.by_advance.values_mut() {
+        for list in by_advance.values_mut() {
             list.sort_unstable();
         }
+        Some((seen, by_advance))
     }
 
     /// A font of made-up glyphs without pictures: for tests of what is laid out.
     #[doc(hidden)]
     pub fn of_glyphs(glyphs: impl IntoIterator<Item = (char, Glyph)>) -> Font {
-        let mut font = Font {
-            options: FontOptions::default(),
-            providers: vec![Arc::new(Provider::Fixed(
-                glyphs.into_iter().map(|(c, g)| (u32::from(c), g)).collect(),
-            ))],
-            limits: Limits::trusted(),
-            glyphs: 0,
-            bitmap_texels: 0,
-            by_advance: HashMap::new(),
-            first: None,
-            warnings: Vec::new(),
-        };
-        font.index();
+        let mut font = Font::of_providers(vec![Arc::new(Provider::Fixed(
+            glyphs.into_iter().map(|(c, g)| (u32::from(c), g)).collect(),
+        ))]);
+        font.index_checked(true, &|| false);
         font
     }
 
@@ -598,17 +682,8 @@ impl Font {
             usize::MAX,
             &|| false,
         )?;
-        let mut font = Font {
-            options: FontOptions::default(),
-            providers: vec![Arc::new(Provider::Unihex(Arc::new(unihex)))],
-            limits: Limits::trusted(),
-            glyphs: 0,
-            bitmap_texels: 0,
-            by_advance: HashMap::new(),
-            first: None,
-            warnings: Vec::new(),
-        };
-        font.index();
+        let mut font = Font::of_providers(vec![Arc::new(Provider::Unihex(Arc::new(unihex)))]);
+        font.index_checked(true, &|| false);
         Ok(font)
     }
 
@@ -630,7 +705,10 @@ impl Font {
     /// The characters whose advance, rounded up, is `advance`: what obfuscated text draws
     /// for one that has it.
     pub fn of_advance(&self, advance: i32) -> &[u32] {
-        self.by_advance.get(&advance).map_or(&[], Vec::as_slice)
+        self.by_advance
+            .get_or_init(|| self.characters(&|| false).unwrap_or_default().1)
+            .get(&advance)
+            .map_or(&[], Vec::as_slice)
     }
 }
 

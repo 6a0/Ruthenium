@@ -19,6 +19,9 @@
 //! there, and vanilla's codecs read any number as a boolean (non-zero is true) in either
 //! form.
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
+
 use serde_json::Value;
 
 use crate::nbt::Tag;
@@ -306,6 +309,74 @@ pub const NAMED_COLORS: [(&str, u32); 16] = [
     ("white", 0xFFFFFF),
 ];
 
+/// Names of fonts held at once: what a server sends is kept for good, so a component
+/// naming one past them is drawn as with a font that is not there.
+const MAX_FONT_NAMES: usize = 4096;
+/// Bytes of a font's name that are read; longer ones count as names past
+/// [`MAX_FONT_NAMES`].
+const MAX_FONT_NAME: usize = 256;
+
+/// The names met so far, by [`FontName`] less one.
+static FONT_NAMES: [OnceLock<Box<str>>; MAX_FONT_NAMES] =
+    [const { OnceLock::new() }; MAX_FONT_NAMES];
+/// Which of [`FONT_NAMES`] each is.
+static FONT_NUMBERS: Mutex<BTreeMap<&'static str, u16>> = Mutex::new(BTreeMap::new());
+
+/// The font a component names (`Style.getFont`), as a small number: styles are copied
+/// for every character.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FontName(u16);
+
+impl FontName {
+    /// `minecraft:default`, which text has unless it says otherwise.
+    pub const DEFAULT: FontName = FontName(0);
+    /// One of more names than are kept: no font has it.
+    const UNKNOWN: FontName = FontName(u16::MAX);
+
+    /// The font `id` (`namespace:path`, or a path in `minecraft`); nothing if that is no
+    /// identifier.
+    pub fn parse(id: &str) -> Option<FontName> {
+        let (namespace, path) = match id.split_once(':') {
+            Some((namespace, path)) if !namespace.is_empty() => (namespace, path),
+            Some((_, path)) => ("minecraft", path),
+            None => ("minecraft", id),
+        };
+        let word = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.');
+        if !namespace.bytes().all(word) || !path.bytes().all(|b| word(b) || b == b'/') {
+            return None;
+        }
+        if (namespace, path) == ("minecraft", "default") {
+            return Some(FontName::DEFAULT);
+        }
+        if namespace.len() + path.len() >= MAX_FONT_NAME {
+            return Some(FontName::UNKNOWN);
+        }
+        let name = format!("{namespace}:{path}");
+        let mut numbers = FONT_NUMBERS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(number) = numbers.get(name.as_str()) {
+            return Some(FontName(*number));
+        }
+        let Some(free) = FONT_NAMES.get(numbers.len()) else {
+            return Some(FontName::UNKNOWN);
+        };
+        let number = numbers.len() as u16 + 1;
+        numbers.insert(free.get_or_init(|| name.into()), number);
+        Some(FontName(number))
+    }
+
+    /// Its whole name (`minecraft:alt`); nothing for [`FontName::DEFAULT`].
+    pub fn name(self) -> Option<&'static str> {
+        let i = usize::from(self.0).checked_sub(1)?;
+        // (No font has an empty name.)
+        Some(
+            FONT_NAMES
+                .get(i)
+                .and_then(OnceLock::get)
+                .map_or("", |n| &**n),
+        )
+    }
+}
+
 /// A span's look. `color` is `0xRRGGBB`; `None` takes the drawer's default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Style {
@@ -317,6 +388,7 @@ pub struct Style {
     pub underlined: bool,
     pub strikethrough: bool,
     pub obfuscated: bool,
+    pub font: FontName,
     /// What the text does (its click and hover events and insertion): a row of its
     /// text's [`StyledText::actives`], when it was read with them.
     pub active: Option<u32>,
@@ -332,6 +404,7 @@ struct Partial {
     underlined: Option<bool>,
     strikethrough: Option<bool>,
     obfuscated: Option<bool>,
+    font: Option<FontName>,
 }
 
 impl Partial {
@@ -351,6 +424,10 @@ impl Partial {
             underlined: flag("underlined"),
             strikethrough: flag("strikethrough"),
             obfuscated: flag("obfuscated"),
+            font: o
+                .get("font")
+                .and_then(Value::as_str)
+                .and_then(FontName::parse),
         }
     }
 
@@ -378,6 +455,7 @@ impl Partial {
             underlined: flag("underlined"),
             strikethrough: flag("strikethrough"),
             obfuscated: flag("obfuscated"),
+            font: str_field("font").and_then(FontName::parse),
         }
     }
 
@@ -390,6 +468,7 @@ impl Partial {
             underlined: self.underlined.unwrap_or(parent.underlined),
             strikethrough: self.strikethrough.unwrap_or(parent.strikethrough),
             obfuscated: self.obfuscated.unwrap_or(parent.obfuscated),
+            font: self.font.unwrap_or(parent.font),
             active: parent.active,
         }
     }
@@ -745,6 +824,7 @@ impl StyledText {
                 c @ ('0'..='9' | 'a'..='f') => Style {
                     color: Some(NAMED_COLORS[c.to_digit(16).unwrap() as usize].1),
                     shadow: style.shadow,
+                    font: style.font,
                     active: style.active,
                     ..Style::default()
                 },
@@ -1166,6 +1246,36 @@ mod tests {
         assert_eq!(s.plain(), "Abc");
         // (The component's own colour stays: only the codes go.)
         assert!(s.spans.iter().all(|sp| sp.style.color == Some(0x5555FF)));
+    }
+
+    #[test]
+    fn fonts_are_inherited_and_kept_through_legacy_codes() {
+        let font = |id| FontName::parse(id).unwrap();
+        let t = StyledText::from_json(&serde_json::json!({
+            "text": "a§cb§rc", "font": "lobby:map", "extra": [
+                "d", {"text": "e", "font": "alt"}, {"text": "f", "font": "minecraft:default"},
+                {"text": "g", "font": "Not An Id"}
+            ]
+        }));
+        let fonts: String = t
+            .spans
+            .iter()
+            .map(|s| format!("{}={} ", s.text, s.style.font.name().unwrap_or("-")))
+            .collect();
+        assert_eq!(
+            fonts,
+            "a=lobby:map b=lobby:map cd=lobby:map e=minecraft:alt f=- g=lobby:map "
+        );
+        let mut c = crate::nbt::Compound::new();
+        c.put("text", Tag::String("a".into()));
+        c.put("font", Tag::String("lobby:map".into()));
+        let t = StyledText::from_nbt_in(&Tag::Compound(c), &());
+        assert_eq!(t.spans[0].style.font, font("lobby:map"));
+
+        assert_eq!(font("alt"), font("minecraft:alt"));
+        assert_eq!(font(":default"), FontName::DEFAULT);
+        assert_eq!(font(&"x".repeat(300)).name(), Some(""));
+        assert_eq!(FontName::parse("a b:c"), None);
     }
 
     #[test]

@@ -75,6 +75,19 @@ impl MapDecorationSprites {
         (self.by_name.get(&id)).or_else(|| self.by_name.get("minecraft:missingno"))
     }
 
+    /// A sprite's size and its texels as bytes of red, green, blue and alpha, its last row
+    /// first: the way up `MapRenderer` draws it in the world.
+    pub fn upside_down(&self, name: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let t = self.get(name)?;
+        let rows = t.argb.chunks_exact(t.width.max(1) as usize);
+        let texels = rows
+            .rev()
+            .flatten()
+            .flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8])
+            .collect();
+        Some((t.width, t.height, texels))
+    }
+
     /// Sprites of these names and texels (tests).
     #[cfg(test)]
     pub(in crate::hud) fn of(sprites: &[(&str, u32, u32, Vec<u32>)]) -> MapDecorationSprites {
