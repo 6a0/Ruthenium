@@ -2,8 +2,9 @@
 //! moving pistons (`PistonMovingBlockEntity`: a block on its way, with the shape it has
 //! part of the way there) and shulker boxes (`ShulkerBoxBlockEntity`: the lid, which
 //! changes the box's shape as it opens); and enchanting tables, whose book the client
-//! ticks itself (`EnchantingTableBlockEntity.bookAnimationTick`) for drawing. Other
-//! block entities don't change how anything collides, so they aren't kept.
+//! ticks itself (`EnchantingTableBlockEntity.bookAnimationTick`) for drawing, as it does
+//! beacons (their beams) and conduits ([`drawn`]). Other block entities don't change how
+//! anything collides, so they aren't kept.
 //!
 //! Where they live and tick follows `LevelChunk` and `Level`: setting a block removes
 //! the block entity of the block it replaced and makes a new one for a block that has
@@ -22,6 +23,12 @@ use ruthenium_javamath::random::{LegacyRandom, unique_seed};
 use crate::direction::Direction;
 use crate::shape::{Aabb, Axis, Shape};
 
+mod drawn;
+pub use drawn::{
+    Beacon, BeaconRecord, BeamSection, BellRecord, Conduit, ConduitRecord, PotWobble, Surroundings,
+    beam_dye,
+};
+
 pub type Pos = [i32; 3];
 
 /// The kinds of block entity the client keeps.
@@ -30,6 +37,8 @@ pub enum Kind {
     MovingPiston,
     ShulkerBox,
     EnchantingTable,
+    Beacon,
+    Conduit,
 }
 
 /// The kind of block entity a state's block has, of those kept.
@@ -46,6 +55,10 @@ pub fn kind_of(state: u32) -> Option<Kind> {
                     2
                 } else if name == "minecraft:enchanting_table" {
                     3
+                } else if name == "minecraft:beacon" {
+                    4
+                } else if name == "minecraft:conduit" {
+                    5
                 } else {
                     0
                 }
@@ -56,6 +69,8 @@ pub fn kind_of(state: u32) -> Option<Kind> {
         Some(1) => Some(Kind::MovingPiston),
         Some(2) => Some(Kind::ShulkerBox),
         Some(3) => Some(Kind::EnchantingTable),
+        Some(4) => Some(Kind::Beacon),
+        Some(5) => Some(Kind::Conduit),
         _ => None,
     }
 }
@@ -65,7 +80,7 @@ pub fn kind_of(state: u32) -> Option<Kind> {
 pub fn made_on_load(state: u32) -> bool {
     matches!(
         kind_of(state),
-        Some(Kind::ShulkerBox | Kind::EnchantingTable)
+        Some(Kind::ShulkerBox | Kind::EnchantingTable | Kind::Beacon | Kind::Conduit)
     )
 }
 
@@ -413,6 +428,8 @@ pub enum Data {
     Piston(MovingPiston),
     Shulker(ShulkerBox),
     EnchantingTable(EnchantTable),
+    Beacon(Beacon),
+    Conduit(Conduit),
 }
 
 impl Data {
@@ -421,6 +438,8 @@ impl Data {
             Data::Piston(_) => Kind::MovingPiston,
             Data::Shulker(_) => Kind::ShulkerBox,
             Data::EnchantingTable(_) => Kind::EnchantingTable,
+            Data::Beacon(_) => Kind::Beacon,
+            Data::Conduit(_) => Kind::Conduit,
         }
     }
 }
@@ -449,6 +468,11 @@ pub struct BlockEntities {
     entries: HashMap<Pos, Entry>,
     /// The chests whose lids are not shut.
     lids: HashMap<Pos, ChestLid>,
+    /// The bells that swing: the ticks since each was rung, and the way it was pushed.
+    bells: HashMap<Pos, (i32, Direction)>,
+    /// The decorated pots that wobble: when each started, and whether it is the wobble
+    /// for something put in.
+    wobbles: HashMap<Pos, (i64, bool)>,
     next_id: u64,
     /// `LevelChunk.tickersInLevel`: the ticker of each position.
     tickers_at: HashMap<Pos, u64>,
@@ -608,6 +632,8 @@ impl BlockEntities {
     pub fn clear_chunk(&mut self, cx: i32, cz: i32) {
         let in_chunk = |p: &Pos| p[0] >> 4 == cx && p[2] >> 4 == cz;
         self.lids.retain(|p, _| !in_chunk(p));
+        self.bells.retain(|p, _| !in_chunk(p));
+        self.wobbles.retain(|p, _| !in_chunk(p));
         let gone: Vec<Pos> = self
             .entries
             .keys()
@@ -622,12 +648,15 @@ impl BlockEntities {
 
     /// `LevelChunk.setBlockState`'s part for block entities, after the block at `pos`
     /// went from `old` to `new`: a different block loses the old one's block entity;
-    /// a block that has one gets one if it has none (shulker boxes, enchanting tables; a moving piston waits
-    /// for its piston) or keeps it with the new state.
+    /// a block that has one gets one if it has none (shulker boxes, enchanting tables,
+    /// beacons, conduits; a moving piston waits for its piston) or keeps it with the new
+    /// state.
     pub fn on_block_changed(&mut self, pos: Pos, old: u32, new: u32) {
         let block_changed = crate::blocks::block_of(old) != crate::blocks::block_of(new);
         if block_changed {
             self.lids.remove(&pos);
+            self.bells.remove(&pos);
+            self.wobbles.remove(&pos);
         }
         if block_changed && kind_of(old).is_some() {
             self.remove(pos);
@@ -656,6 +685,12 @@ impl BlockEntities {
                 }
                 if kind == Kind::EnchantingTable {
                     self.add(pos, Data::EnchantingTable(EnchantTable::default()));
+                }
+                if kind == Kind::Beacon {
+                    self.add(pos, Data::Beacon(Beacon::default()));
+                }
+                if kind == Kind::Conduit {
+                    self.add(pos, Data::Conduit(Conduit::default()));
                 }
             }
         }

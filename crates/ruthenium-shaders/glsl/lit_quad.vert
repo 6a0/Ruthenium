@@ -1,7 +1,8 @@
 #version 460
 // Ruthenium: dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
 // Each quad is one instance of six vertices reading its corners, UVs, colours, lights and
-// texture from a LIT_QUAD record in the frame's data.
+// texture from a LIT_QUAD record in the frame's data. A corner whose light is all ones is
+// drawn in its colour as it is (a beacon's beam).
 
 #include "push.glsl"
 #include "textures.glsl"
@@ -54,7 +55,7 @@ void main() {
     gl_Position = world_matrix_view_projection(pc.matrix) * vec4(position, 1.0);
     vec2 light = vec2(packed_light & 0xFFu, (packed_light >> 8u) & 0xFFu);
     vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
-    vec4 lit = textureLod(
+    vec4 lit = packed_light == 0xFFFFu ? vec4(1.0) : textureLod(
         sampler2D(u_textures[world_lightmap(pc.world)], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
     vec4 color = unpackUnorm4x8(col) * lit;

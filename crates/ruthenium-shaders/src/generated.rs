@@ -238,6 +238,9 @@ pub static MODEL_SOLID_PLAIN_FRAG: Spirv = crate::spirv!("model_solid_plain.frag
 /// `glsl/model_solid_plain_nofog.frag`
 pub static MODEL_SOLID_PLAIN_NOFOG_FRAG: Spirv = crate::spirv!("model_solid_plain_nofog.frag");
 
+/// `glsl/model_solid_repeat.frag`
+pub static MODEL_SOLID_REPEAT_FRAG: Spirv = crate::spirv!("model_solid_repeat.frag");
+
 /// `glsl/nametag_bg.frag`
 pub static NAMETAG_BG_FRAG: Spirv = crate::spirv!("nametag_bg.frag");
 
@@ -493,6 +496,7 @@ pub static ALL: &[&Spirv] = &[
     &MODEL_SOLID_MIXED_PLAIN_NOFOG_FRAG,
     &MODEL_SOLID_PLAIN_FRAG,
     &MODEL_SOLID_PLAIN_NOFOG_FRAG,
+    &MODEL_SOLID_REPEAT_FRAG,
     &NAMETAG_BG_FRAG,
     &NAMETAG_BG_NOFOG_FRAG,
     &NAMETAG_BG_NOFOG_VERT,

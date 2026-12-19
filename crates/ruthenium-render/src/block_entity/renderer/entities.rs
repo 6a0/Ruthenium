@@ -512,7 +512,7 @@ fn crystal_beam_quads(
 }
 
 /// Vanilla two-light entity diffuse factor (`model.vert` / `Lighting.ENTITY`).
-fn entity_diffuse_shade(n: [f32; 3], cardinal: CardinalLight) -> f32 {
+pub(super) fn entity_diffuse_shade(n: [f32; 3], cardinal: CardinalLight) -> f32 {
     let norm = |[x, y, z]: [f32; 3]| {
         let l = (x * x + y * y + z * z).sqrt();
         [x / l, y / l, z / l]

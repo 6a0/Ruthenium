@@ -62,7 +62,7 @@ fn event(f: &mut Fixture, pos: Pos, b0: u8, b1: u8) {
         &f.entities,
         &f.fluid_shapes,
     )
-    .block_event(pos, b0, b1);
+    .block_event(pos, b0, b1, 0);
 }
 
 /// `ticks` game ticks of the block entities, from game time 1.

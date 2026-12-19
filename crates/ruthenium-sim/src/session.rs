@@ -2980,6 +2980,11 @@ impl Game {
                 w.destruction.stages(&mut f.breaking);
                 w.level.block_entities.lids(&mut f.lids);
                 w.level.block_entities.enchant_tables(&mut f.enchant_tables);
+                w.level.block_entities.bells(&mut f.bells);
+                w.level.block_entities.pot_wobbles(&mut f.pot_wobbles);
+                w.level
+                    .block_entities
+                    .conduits_and_beacons(&mut f.conduits, &mut f.beacons);
                 let ent_key = (w.ticks, p.spectator, hud_hidden, highlight_players);
                 if self.entities_dirty || self.entities_snapshot_key != ent_key {
                     let list = Arc::make_mut(&mut self.entities_snapshot);
@@ -4763,11 +4768,12 @@ impl Game {
                     }
                 }
             }
-            // `handleBlockEvent`: pistons move, shulker boxes open.
+            // `handleBlockEvent`: pistons move, shulker boxes open, bells swing.
             play::Clientbound::BlockEvent { pos, b0, b1, .. } => {
                 if let Some(w) = &mut self.world
                     && let Some(physics) = &self.physics
                 {
+                    let game_time = w.game_time;
                     interact::World::new(
                         &mut w.level,
                         &mut w.predictions,
@@ -4776,7 +4782,7 @@ impl Game {
                         &w.entities,
                         &w.fluid_shapes,
                     )
-                    .block_event(pos, b0, b1);
+                    .block_event(pos, b0, b1, game_time);
                 }
             }
             play::Clientbound::BlockChangedAck { sequence } => {

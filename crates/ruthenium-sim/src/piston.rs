@@ -15,7 +15,7 @@
 use crate::block::state;
 use crate::block::{Class, Pos};
 use crate::block_entity::{
-    Data, Lid, MovingPiston, nearest_player, progress_delta_aabb, shape_max,
+    Data, Lid, MovingPiston, Surroundings, nearest_player, progress_delta_aabb, shape_max,
 };
 use crate::blocks::AIR;
 use crate::direction::Direction;
@@ -153,10 +153,49 @@ fn level_players<'a>(
     local.into_iter().chain(remote)
 }
 
+/// The level's blocks, as [`Surroundings`].
+struct Around<'a> {
+    level: &'a crate::world::Level,
+    blocks: &'a crate::blocks::Blocks,
+    tags: &'a crate::blocks::BlockTags,
+}
+
+impl Surroundings for Around<'_> {
+    fn state(&self, [x, y, z]: Pos) -> u32 {
+        self.level.block(x, y, z)
+    }
+
+    fn surface(&self, x: i32, z: i32) -> i32 {
+        crate::weather::Sky {
+            level: self.level,
+            weather: crate::weather::Weather::default(),
+            blocks: self.blocks,
+            tags: self.tags,
+        }
+        .world_surface_height(x, z)
+    }
+
+    fn min_y(&self) -> i32 {
+        self.level.min_y()
+    }
+
+    fn in_tag(&self, state: u32, tag: &str) -> bool {
+        self.tags.is(state, tag)
+    }
+
+    fn light_dampening(&self, state: u32) -> u8 {
+        self.blocks.light_dampening(state)
+    }
+
+    fn is_water(&self, state: u32) -> bool {
+        self.blocks.fluid(state).fluid.is_water()
+    }
+}
+
 impl World<'_> {
     /// `ClientLevel.blockEvent`: the event goes to whatever block is at `pos` now
     /// (pistons and shulker boxes are the ones that move anything).
-    pub fn block_event(&mut self, pos: Pos, b0: u8, b1: u8) {
+    pub fn block_event(&mut self, pos: Pos, b0: u8, b1: u8, game_time: i64) {
         let s = self.get(pos);
         if self.blocks.is_class(s, Class::PistonBaseBlock) {
             self.piston_event(s, pos, b0, b1);
@@ -170,6 +209,10 @@ impl World<'_> {
             }
         } else if crate::block_entity::is_chest(s) {
             self.level.block_entities.chest_event(pos, b0, b1);
+        } else if self.blocks.is_class(s, Class::BellBlock) {
+            self.level.block_entities.bell_event(pos, b0, b1);
+        } else if self.blocks.is_class(s, Class::DecoratedPotBlock) {
+            self.level.block_entities.pot_event(pos, b0, b1, game_time);
         }
     }
 
@@ -245,11 +288,37 @@ impl World<'_> {
                         .block_entities
                         .tick_enchanting_table(pos, nearest);
                 }
+                Some(Data::Beacon(_)) if self.blocks.is_class(s, Class::BeaconBlock) => {
+                    if let Some(mut beacon) = self.level.block_entities.take_beacon(pos) {
+                        beacon.tick(pos, game_time, &self.surroundings());
+                        self.level
+                            .block_entities
+                            .put_back(pos, Data::Beacon(beacon));
+                    }
+                }
+                Some(Data::Conduit(_)) if self.blocks.is_class(s, Class::ConduitBlock) => {
+                    if let Some(mut conduit) = self.level.block_entities.conduit(pos) {
+                        conduit.tick(pos, game_time, &self.surroundings());
+                        self.level
+                            .block_entities
+                            .put_back(pos, Data::Conduit(conduit));
+                    }
+                }
                 _ => {}
             }
         }
         self.level.block_entities.end_ticking();
         self.level.block_entities.tick_lids();
+        self.level.block_entities.tick_swings(game_time);
+    }
+
+    /// The level as a beacon and a conduit read it.
+    fn surroundings(&self) -> Around<'_> {
+        Around {
+            level: &*self.level,
+            blocks: self.blocks,
+            tags: self.tags,
+        }
     }
 
     // --- Pistons ---------------------------------------------------------------------

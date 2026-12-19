@@ -67,6 +67,7 @@ mod mob_anims;
 mod mobs;
 mod outline;
 mod portal;
+mod special_blocks;
 mod spit_bullet;
 mod vehicles;
 pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
@@ -768,6 +769,7 @@ pub fn texture_paths() -> Vec<String> {
     out.push(TRIDENT.to_owned());
     out.push(book::TEXTURE.to_owned());
     out.push(CONDUIT_TEXTURE.to_owned());
+    out.extend(special_blocks::TEXTURES.map(str::to_owned));
     out.push(BELL_TEXTURE.to_owned());
     out.push(portal::STARS.to_owned());
     out.push(portal::SKY.to_owned());
@@ -1913,11 +1915,16 @@ const LIT_SOLID: usize = 0;
 const LIT_CUTOUT: usize = 1;
 const LIT_CUTOUT_REPEAT: usize = 2;
 const LIT_TRANSLUCENT: usize = 3;
-const LIT_PIPELINES: [PipelineId; 4] = [
+/// A beacon's beam, and after it what is seen through around it.
+const LIT_BEAM: usize = 4;
+const LIT_BEAM_GLOW: usize = 5;
+const LIT_PIPELINES: [PipelineId; 6] = [
     PipelineId::LitQuadSolid,
     PipelineId::LitQuadCutout,
     PipelineId::LitQuadCutoutRepeat,
     PipelineId::LitQuadTranslucent,
+    PipelineId::LitQuadBeam,
+    PipelineId::LitQuadBeamGlow,
 ];
 
 /// One dynamic quad with per-corner position, UV, colour and light (end crystal beams,
@@ -1927,7 +1934,8 @@ struct LitQuad {
     corners: [[f32; 3]; 4],
     uvs: [[f32; 2]; 4],
     colours: [u32; 4],
-    /// Per-corner packed light: low byte block (0..240), high byte sky (0..240).
+    /// Per-corner packed light: low byte block (0..240), high byte sky (0..240); all
+    /// ones for a corner drawn in its colour as it is, whatever the light.
     lights: [u16; 4],
     texture: TextureId,
 }
@@ -2757,6 +2765,7 @@ struct CachedSection {
     enchants: Vec<CachedEnchant>,
     player_skulls: Vec<CachedPlayerSkull>,
     ends: Vec<portal::CachedEnd>,
+    specials: Vec<special_blocks::CachedSpecial>,
 }
 
 impl CachedSection {
@@ -4043,8 +4052,14 @@ pub(crate) struct BlockEntityRenderer {
     /// Where the parts of entities with an outline begin and end: from each mark's
     /// instance on, the outline's colour (`0xRRGGBB`), or none.
     outline_marks: Vec<(usize, Option<u32>)>,
-    /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
-    lit_quads: [Vec<LitQuad>; 4],
+    /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks,
+    /// conduits' wind, beacons' beams).
+    lit_quads: [Vec<LitQuad>; 6],
+    /// Which way the camera looks, has to its right and has above it
+    /// ([`Self::set_camera_axes`]).
+    camera_axes: [[f32; 3]; 3],
+    /// How many frames the pictures of conduits' wind have, by their textures.
+    wind_frames: HashMap<TextureId, u32>,
     /// The lightning bolts' quads, from the camera ([`lightning::bolt_quads`]).
     bolt_quads: Vec<[[f32; 3]; 4]>,
     /// World-space screen-width lines (fishing hook lines).
@@ -4516,7 +4531,9 @@ impl BlockEntityRenderer {
             player_order: Vec::new(),
             player_visible: Vec::new(),
             outline_marks: Vec::new(),
-            lit_quads: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            lit_quads: Default::default(),
+            camera_axes: [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            wind_frames: HashMap::new(),
             bolt_quads: Vec::new(),
             world_lines: Vec::new(),
             display_texts: Vec::new(),
@@ -4976,6 +4993,7 @@ impl BlockEntityRenderer {
                             ArmourTextureAlpha::analyze(&self.models, i.width, i.height, &i.rgba),
                         );
                     }
+                    self.note_strip(&path, id, i.width, i.height);
                     self.textures.insert(path, id);
                     self.banner_pictures = None;
                     self.villager_clothes_cache.clear();
@@ -5481,6 +5499,11 @@ impl BlockEntityRenderer {
                     self.sort(first, layer);
                 }
                 Kind::Sign { .. } | Kind::EndPortal | Kind::EndGateway => {}
+                Kind::Bell | Kind::Conduit | Kind::DecoratedPot | Kind::CopperGolemStatue(_) => {
+                    let special =
+                        special_blocks::CachedSpecial::of(pos, state, kind, place.light, column);
+                    self.add_special_block(&special, origin, frame, partial, textures);
+                }
                 Kind::EnchantingTable => {
                     let at = frame
                         .enchant_tables
@@ -5605,6 +5628,7 @@ impl BlockEntityRenderer {
         let mut enchants = Vec::new();
         let mut player_skulls = Vec::new();
         let mut ends = Vec::new();
+        let mut specials = Vec::new();
 
         for &(at, raw_state) in list {
             let pos = [
@@ -5657,6 +5681,11 @@ impl BlockEntityRenderer {
                 }
                 Kind::EndPortal | Kind::EndGateway => {
                     ends.push(portal::CachedEnd { pos, kind, state });
+                }
+                Kind::Bell | Kind::Conduit | Kind::DecoratedPot | Kind::CopperGolemStatue(_) => {
+                    specials.push(special_blocks::CachedSpecial::of(
+                        pos, state, kind, light, column,
+                    ));
                 }
                 Kind::Chest(chest) => {
                     let (model, half) = place::chest_half(state);
@@ -5867,6 +5896,7 @@ impl BlockEntityRenderer {
             enchants,
             player_skulls,
             ends,
+            specials,
         });
         if self.section_cache.len() >= 2048 {
             self.section_cache.clear();
@@ -5974,6 +6004,7 @@ impl BlockEntityRenderer {
             && cached.enchants.is_empty()
             && cached.player_skulls.is_empty()
             && cached.ends.is_empty()
+            && cached.specials.is_empty()
         {
             return;
         }
@@ -6063,6 +6094,13 @@ impl BlockEntityRenderer {
         for e in &cached.ends {
             if let Some((_, origin)) = visible_within(e.pos, portal::reach_sq(Some(e.kind))) {
                 self.add_end_block(e.kind, e.state, origin, textures);
+                self.stats.drawn += 1;
+            }
+        }
+
+        for s in &cached.specials {
+            if let Some((_, origin)) = check_visible(s.pos) {
+                self.add_special_block(s, origin, frame, partial, textures);
                 self.stats.drawn += 1;
             }
         }
@@ -11380,46 +11418,9 @@ impl BlockEntityRenderer {
             // `DecoratedPotSpecialRenderer`: base (`neck`, `top`, `bottom`) + 4 sides
             // textured from `pot_decorations` (`[back, left, right, front]`).
             Special::DecoratedPot => {
-                if let Some(base_tex) = self.mob_texture(DECORATED_POT_BASE_TEXTURE, textures) {
-                    self.add_layer_parts(
-                        DECORATED_POT_BASE_LAYER,
-                        placed,
-                        light,
-                        SOLID,
-                        base_tex,
-                        WHITE,
-                        Glint::None,
-                        |_, _| true,
-                    );
-                }
-                let sides = pot_decorations(stack);
-                for (part_name, pat) in [
-                    ("back", sides[0]),
-                    ("left", sides[1]),
-                    ("right", sides[2]),
-                    ("front", sides[3]),
-                ] {
-                    let tex = pat
-                        .and_then(|p| {
-                            self.mob_texture(
-                                &format!("decorated_pot/{p}_pottery_pattern"),
-                                textures,
-                            )
-                        })
-                        .or_else(|| self.mob_texture(DECORATED_POT_SIDE_TEXTURE, textures));
-                    if let Some(t) = tex {
-                        self.add_layer_parts(
-                            DECORATED_POT_SIDES_LAYER,
-                            placed,
-                            light,
-                            SOLID,
-                            t,
-                            WHITE,
-                            Glint::None,
-                            |name, _| name.is_empty() || name == part_name,
-                        );
-                    }
-                }
+                let sides =
+                    pot_decorations(stack).map(|p| p.and_then(special_blocks::pattern_index));
+                self.add_pot(placed, light, sides, textures);
             }
             // `CopperGolemStatueSpecialRenderer`: `CopperGolemStatueModel` (`entityCutout`,
             // root y=0, zRot=PI).
@@ -17455,6 +17456,7 @@ mod tests {
             enchants: Vec::new(),
             player_skulls: Vec::new(),
             ends: Vec::new(),
+            specials: Vec::new(),
         };
         let (before, after) = ([([1, 2, 3], 7)], [([1, 2, 3], 7), ([4, 2, 3], 7)]);
         assert!(made(&before).made_from(&column, &before));
@@ -18101,17 +18103,22 @@ mod tests {
             "decorated_pot/decorated_pot_side",
             "decorated_pot/angler_pottery_pattern",
             "decorated_pot/snort_pottery_pattern",
+            "conduit/cage",
+            "conduit/wind_vertical",
+            "conduit/open_eye",
+            "beacon/beacon_beam",
         ] {
             assert!(paths.iter().any(|q| q == p), "{p}");
         }
         assert!(!paths.iter().any(|p| p == "chest/ender_left"));
         // 22 chests, 17 shulker boxes, 7 skulls, 18 skins (one of which a skull has),
-        // the trident, the enchanting table's book, conduit, bell, end portal's two, 2+23
-        // decorated pot textures, the other entities', and the boats' and minecarts'.
+        // the trident, the enchanting table's book, conduit, an active conduit's five and
+        // the beacon's beam, bell, end portal's two, 2+23 decorated pot textures, the
+        // other entities', and the boats' and minecarts'.
         let vehicles = vehicles::texture_paths().count();
         assert_eq!(
             paths.len(),
-            22 + 17 + 7 + 17 + 1 + 1 + 1 + 1 + 2 + 2 + 23 + entities::TEXTURES.len() + vehicles
+            22 + 17 + 7 + 17 + 1 + 1 + 1 + 6 + 1 + 2 + 2 + 23 + entities::TEXTURES.len() + vehicles
         );
         assert!(paths.iter().any(|p| p == "chest_boat/pale_oak"));
         assert!(paths.iter().any(|p| p == TRIDENT));

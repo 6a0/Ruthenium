@@ -768,7 +768,7 @@ fn handle(
                 &c.entities,
                 &fluid_shapes,
             )
-            .block_event(pos, b0, b1);
+            .block_event(pos, b0, b1, 0);
         }
         Clientbound::BlockChangedAck { sequence } => {
             l.predictions

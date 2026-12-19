@@ -3656,6 +3656,7 @@ impl Renderer {
             let mut lap = Lap::start(self.frame_parts);
             models.begin();
             models.portal_set_time(w.frame.game_time, w.partial_tick);
+            models.set_camera_axes(w.camera.axes());
             if let Some(hud) = &mut self.hud {
                 hud.begin();
             }
@@ -3680,6 +3681,14 @@ impl Renderer {
                     w.partial_tick,
                     w.camera.position,
                     view,
+                    &self.textures,
+                );
+                models.gather_beams(
+                    w.frame,
+                    w.partial_tick,
+                    w.camera.position,
+                    view,
+                    w.view_distance,
                     &self.textures,
                 );
             }

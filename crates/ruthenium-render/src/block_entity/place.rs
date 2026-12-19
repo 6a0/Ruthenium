@@ -1,8 +1,11 @@
 //! Which block states are drawn as block entities, from which model, texture and place.
 //! (Beds and sign boards are ordinary block models in 26.3: the mesher draws them.)
+//! A beacon is not among them: its beam is drawn from the beams the frame lists,
+//! wherever the camera looks.
 
 use std::sync::OnceLock;
 
+use ruthenium_assets::item::CopperGolemPose;
 use ruthenium_data::v26_3::blocks::{BlockState, STATE_COUNT};
 use ruthenium_sim::block::state::{get, get_dir, get_int};
 use ruthenium_sim::direction::Direction;
@@ -72,6 +75,23 @@ pub enum Kind {
     /// (`TheEndGatewayRenderer`).
     EndPortal,
     EndGateway,
+    /// Its body (`BellRenderer`): what it hangs from is an ordinary block model.
+    Bell,
+    Conduit,
+    DecoratedPot,
+    /// How far it has weathered, 0 to 3; its pose is its state's ([`statue_pose`]).
+    CopperGolemStatue(u8),
+}
+
+/// The pose of a copper golem statue's state (`CopperGolemStatueBlock.POSE`).
+pub fn statue_pose(state: u32) -> Option<CopperGolemPose> {
+    match get(state, "copper_golem_pose")? {
+        "standing" => Some(CopperGolemPose::Standing),
+        "sitting" => Some(CopperGolemPose::Sitting),
+        "running" => Some(CopperGolemPose::Running),
+        "star" => Some(CopperGolemPose::Star),
+        _ => None,
+    }
 }
 
 impl Kind {
@@ -87,9 +107,16 @@ impl Kind {
             "enchanting_table" => return Some(Kind::EnchantingTable),
             "end_portal" => return Some(Kind::EndPortal),
             "end_gateway" => return Some(Kind::EndGateway),
+            "bell" => return Some(Kind::Bell),
+            "conduit" => return Some(Kind::Conduit),
+            "decorated_pot" => return Some(Kind::DecoratedPot),
             _ => {}
         }
         match name.strip_prefix("waxed_").unwrap_or(name) {
+            "copper_golem_statue" => return Some(Kind::CopperGolemStatue(0)),
+            "exposed_copper_golem_statue" => return Some(Kind::CopperGolemStatue(1)),
+            "weathered_copper_golem_statue" => return Some(Kind::CopperGolemStatue(2)),
+            "oxidized_copper_golem_statue" => return Some(Kind::CopperGolemStatue(3)),
             "copper_chest" => return chest(Chest::Copper(0)),
             "exposed_copper_chest" => return chest(Chest::Copper(1)),
             "weathered_copper_chest" => return chest(Chest::Copper(2)),
@@ -254,7 +281,20 @@ pub fn transform(kind: Kind, state: u32) -> Affine {
         }
         Kind::Sign { hanging, wall } => sign_text(state, hanging, wall, true),
         // (Its renderer places the book itself: [`super::book::table_transform`].)
-        Kind::EnchantingTable | Kind::EndGateway => i,
+        Kind::EnchantingTable | Kind::EndGateway | Kind::Bell => i,
+        // `ConduitRenderer.DEFAULT_TRANSFORMATION`.
+        Kind::Conduit => i.translate([0.5; 3]),
+        // `DecoratedPotRenderer.modelTransformation`: turned about the block's middle.
+        Kind::DecoratedPot => {
+            let angle = (180.0 - facing.unwrap_or(Direction::North).to_y_rot()).to_radians();
+            i.translate([0.5; 3]).rotate_y(angle).translate([-0.5; 3])
+        }
+        // `CopperGolemStatueBlockRenderer.modelTransformation`.
+        Kind::CopperGolemStatue(_) => {
+            let facing = facing.unwrap_or(Direction::North);
+            i.translate([0.5, 0.0, 0.5])
+                .rotate_y(turned(facing.opposite().to_y_rot()))
+        }
         // `TheEndPortalRenderer.TRANSFORMATION`.
         Kind::EndPortal => i.translate([0.0, 0.375, 0.0]).scale([1.0, 0.375, 1.0]),
         Kind::Banner { wall, .. } => {
@@ -345,6 +385,16 @@ mod tests {
         assert_eq!(of("enchanting_table"), Some(Kind::EnchantingTable));
         assert_eq!(of("end_portal"), Some(Kind::EndPortal));
         assert_eq!(of("end_gateway"), Some(Kind::EndGateway));
+        assert_eq!(of("bell"), Some(Kind::Bell));
+        assert_eq!(of("conduit"), Some(Kind::Conduit));
+        assert_eq!(of("decorated_pot"), Some(Kind::DecoratedPot));
+        assert_eq!(of("copper_golem_statue"), Some(Kind::CopperGolemStatue(0)));
+        assert_eq!(
+            of("waxed_weathered_copper_golem_statue"),
+            Some(Kind::CopperGolemStatue(2))
+        );
+        // (Its beam is not its section's to draw.)
+        assert_eq!(of("beacon"), None);
         // (Its block model is all there is of it.)
         assert_eq!(of("end_portal_frame"), None);
         assert_eq!(of("white_bed"), None);
@@ -369,8 +419,9 @@ mod tests {
             .collect();
         blocks.dedup();
         // 3 chests and 8 copper ones, 17 shulker boxes, 14 skulls, 32 banners, four
-        // signs of each of 13 woods, the enchanting table, the end portal and gateway.
-        assert_eq!(blocks.len(), 3 + 8 + 17 + 14 + 32 + 52 + 1 + 2);
+        // signs of each of 13 woods, the enchanting table, the end portal and gateway,
+        // the bell, the conduit, the decorated pot and 8 copper golem statues.
+        assert_eq!(blocks.len(), 3 + 8 + 17 + 14 + 32 + 52 + 1 + 2 + 3 + 8);
     }
 
     #[test]

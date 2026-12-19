@@ -31,7 +31,7 @@ fn event(f: &mut Fixture, b0: u8, b1: u8) {
         &f.entities,
         &f.fluid_shapes,
     )
-    .block_event(POS, b0, b1);
+    .block_event(POS, b0, b1, 0);
 }
 
 /// A game tick of the block entities.
@@ -170,7 +170,7 @@ fn an_open_boxs_pieces_come_off_its_lid() {
             &f.entities,
             &f.fluid_shapes,
         )
-        .block_event(pos, 1, 1);
+        .block_event(pos, 1, 1, 0);
     }
     for t in 1..=10 {
         tick(&mut f, t);

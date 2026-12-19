@@ -9,14 +9,9 @@
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use ruthenium_assets::item::{CopperGolemPose, EndCubeEffect};
-use ruthenium_data::v26_3::blocks::BlockState;
-use ruthenium_sim::block::state::{get, get_dir};
-use ruthenium_sim::direction::Direction;
-
-use super::entities::DEGREES;
 use super::*;
 use crate::terrain::table::StateInfo;
+use ruthenium_assets::item::{CopperGolemPose, EndCubeEffect};
 
 /// A model `BuiltInBlockModels` draws for a block state beside its block model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,7 +38,7 @@ pub(super) enum DisplaySpecial {
 
 /// The copper golem statues' pictures below `textures/entity`, by how far they have
 /// weathered (`CopperGolemOxidationLevels`).
-const COPPER_GOLEMS: [&str; 4] = [
+pub(super) const COPPER_GOLEMS: [&str; 4] = [
     "copper_golem/copper_golem",
     "copper_golem/copper_golem_exposed",
     "copper_golem/copper_golem_weathered",
@@ -55,8 +50,9 @@ const COPPER_GOLEMS: [&str; 4] = [
 /// has one (`BuiltInBlockModels.addDefaults`).
 pub(super) fn display_special(state: u32) -> Option<(DisplaySpecial, Affine)> {
     let i = Affine::IDENTITY;
-    if let Some(kind) = Kind::of(state) {
-        let special = match kind {
+    let kind = Kind::of(state)?;
+    let special = {
+        match kind {
             Kind::Skull {
                 skull: Skull::Player,
                 ..
@@ -73,46 +69,18 @@ pub(super) fn display_special(state: u32) -> Option<(DisplaySpecial, Affine)> {
             }
             Kind::EndPortal => DisplaySpecial::EndCube(EndCubeEffect::Portal),
             Kind::EndGateway => DisplaySpecial::EndCube(EndCubeEffect::Gateway),
+            Kind::Bell => DisplaySpecial::Bell,
+            Kind::Conduit => DisplaySpecial::Conduit,
+            Kind::DecoratedPot => DisplaySpecial::DecoratedPot,
+            Kind::CopperGolemStatue(weather) => DisplaySpecial::CopperGolem {
+                weather,
+                pose: place::statue_pose(state)?,
+            },
             kind => DisplaySpecial::Entity(kind),
-        };
-        // (The same transformations as the block entities' own renderers.)
-        return Some((special, place::transform(kind, state)));
-    }
-    let name = BlockState::from_id(state)?.block().name();
-    let name = name.strip_prefix("minecraft:")?;
-    let facing = || get_dir(state, "facing").unwrap_or(Direction::North);
-    match name {
-        "bell" => Some((DisplaySpecial::Bell, i)),
-        // `ConduitRenderer.DEFAULT_TRANSFORMATION`.
-        "conduit" => Some((DisplaySpecial::Conduit, i.translate([0.5; 3]))),
-        // `DecoratedPotRenderer.modelTransformation`: turned about the block's middle.
-        "decorated_pot" => {
-            let angle = (180.0 - facing().to_y_rot()) * DEGREES;
-            let t = i.translate([0.5; 3]).rotate_y(angle).translate([-0.5; 3]);
-            Some((DisplaySpecial::DecoratedPot, t))
         }
-        _ => {
-            let rest = name.strip_prefix("waxed_").unwrap_or(name);
-            let weather = match rest.strip_suffix("copper_golem_statue")? {
-                "" => 0,
-                "exposed_" => 1,
-                "weathered_" => 2,
-                "oxidized_" => 3,
-                _ => return None,
-            };
-            let pose = match get(state, "copper_golem_pose")? {
-                "standing" => CopperGolemPose::Standing,
-                "sitting" => CopperGolemPose::Sitting,
-                "running" => CopperGolemPose::Running,
-                "star" => CopperGolemPose::Star,
-                _ => return None,
-            };
-            // `CopperGolemStatueBlockRenderer.modelTransformation`.
-            let angle = -facing().opposite().to_y_rot() * DEGREES;
-            let t = i.translate([0.5, 0.0, 0.5]).rotate_y(angle);
-            Some((DisplaySpecial::CopperGolem { weather, pose }, t))
-        }
-    }
+    };
+    // (The same transformations as the block entities' own renderers.)
+    Some((special, place::transform(kind, state)))
 }
 
 /// `LightCoordsUtil.max(light, blockLightCoords)` (`BlockModelRenderState.submit`, with
@@ -237,7 +205,14 @@ impl BlockEntityRenderer {
                 }
             }
             Kind::Banner { .. } => (SOLID, self.mob_texture("banner/banner_base", textures)),
-            Kind::Sign { .. } | Kind::EnchantingTable | Kind::EndPortal | Kind::EndGateway => {
+            Kind::Sign { .. }
+            | Kind::EnchantingTable
+            | Kind::EndPortal
+            | Kind::EndGateway
+            | Kind::Bell
+            | Kind::Conduit
+            | Kind::DecoratedPot
+            | Kind::CopperGolemStatue(_) => {
                 return;
             }
         };
@@ -301,7 +276,11 @@ pub(super) fn display_models(kind: Kind, state: u32) -> Vec<(Model, Pose)> {
         | Kind::Sign { .. }
         | Kind::EnchantingTable
         | Kind::EndPortal
-        | Kind::EndGateway => Vec::new(),
+        | Kind::EndGateway
+        | Kind::Bell
+        | Kind::Conduit
+        | Kind::DecoratedPot
+        | Kind::CopperGolemStatue(_) => Vec::new(),
     }
 }
 
@@ -309,7 +288,8 @@ pub(super) fn display_models(kind: Kind, state: u32) -> Vec<(Model, Pose)> {
 mod tests {
     use super::super::display_golden;
     use super::*;
-    use ruthenium_data::v26_3::blocks::STATE_COUNT;
+    use ruthenium_data::v26_3::blocks::{BlockState, STATE_COUNT};
+    use ruthenium_sim::block::state::get;
 
     /// How `DisplaySpecialGolden` names a special model and its arguments.
     fn label(special: DisplaySpecial, state: u32) -> String {

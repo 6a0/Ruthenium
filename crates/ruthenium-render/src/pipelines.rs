@@ -193,6 +193,11 @@ pub enum PipelineId {
     LitQuadCutout,
     LitQuadCutoutRepeat,
     LitQuadTranslucent,
+    /// A beacon's beam, whose picture repeats up it (`RenderPipelines.BEACON_BEAM_OPAQUE`),
+    /// and what is seen through around it (`BEACON_BEAM_TRANSLUCENT`: blended, its
+    /// depth tested and not written).
+    LitQuadBeam,
+    LitQuadBeamGlow,
     /// Lightning bolts: coloured quads that add their light to what is behind them
     /// (`RenderPipelines.LIGHTNING`, `BlendFunction.LIGHTNING`), faded out by the fog.
     Lightning,
@@ -311,7 +316,7 @@ impl PipelineId {
         PipelineId::Layer as usize,
     ];
 
-    pub const ALL: [PipelineId; 149] = [
+    pub const ALL: [PipelineId; 151] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -402,6 +407,8 @@ impl PipelineId {
         PipelineId::LitQuadCutout,
         PipelineId::LitQuadCutoutRepeat,
         PipelineId::LitQuadTranslucent,
+        PipelineId::LitQuadBeam,
+        PipelineId::LitQuadBeamGlow,
         PipelineId::Lightning,
         PipelineId::SignText,
         PipelineId::SignTextNoFog,
@@ -1404,6 +1411,30 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestAndWrite,
                 cull_back: false,
+                cull_front: false,
+                vertex_spec0: None,
+            },
+            PipelineId::LitQuadBeam => GraphicsDesc {
+                name: "lit_quad_beam",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_SOLID_REPEAT_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Opaque,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: true,
+                cull_front: false,
+                vertex_spec0: None,
+            },
+            PipelineId::LitQuadBeamGlow => GraphicsDesc {
+                name: "lit_quad_beam_glow",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_SOLID_REPEAT_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Alpha,
+                vertex_input: None,
+                depth: Depth::Test,
+                cull_back: true,
                 cull_front: false,
                 vertex_spec0: None,
             },

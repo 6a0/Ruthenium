@@ -936,6 +936,12 @@ pub struct Frame {
     pub lids: Vec<crate::block_entity::LidRecord>,
     /// The enchanting tables' books, by position.
     pub enchant_tables: Vec<crate::block_entity::EnchantTableRecord>,
+    /// The bells that swing and the decorated pots that wobble, by position.
+    pub bells: Vec<crate::block_entity::BellRecord>,
+    pub pot_wobbles: Vec<crate::block_entity::PotWobble>,
+    /// The conduits, and the beacons that have a beam, by position.
+    pub conduits: Vec<crate::block_entity::ConduitRecord>,
+    pub beacons: Vec<crate::block_entity::BeaconRecord>,
     /// The blocks being broken, by the player or by others, and how far: a stage from
     /// 0 to 9.
     pub breaking: Vec<([i32; 3], u8)>,
@@ -1033,6 +1039,10 @@ impl Frame {
             hud_revision: 0,
             lids: Vec::new(),
             enchant_tables: Vec::new(),
+            bells: Vec::new(),
+            pot_wobbles: Vec::new(),
+            conduits: Vec::new(),
+            beacons: Vec::new(),
             breaking: Vec::new(),
             entities: Arc::new(Vec::new()),
             post_effects: Vec::new(),
