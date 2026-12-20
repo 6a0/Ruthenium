@@ -500,6 +500,7 @@ pub struct FrameLoop {
     completed_generation: u32,
     acquire_timeout: Duration,
     acquire_deadline: Option<Instant>,
+    free_images_only: bool,
     /// How long before the GPU is expected to finish [`Self::wait_for_gpu`] polls instead
     /// of sleeping (zero: it sleeps until woken), the GPU execution time of the last frame
     /// measured, and the smoothed wall-clock submit-to-completion time (including any
@@ -639,6 +640,7 @@ impl FrameLoop {
             completed_generation: 0,
             acquire_timeout: ACQUIRE_TIMEOUT,
             acquire_deadline: None,
+            free_images_only: false,
             gpu_spin: DEFAULT_GPU_SPIN,
             last_gpu: Duration::ZERO,
             wait_wall: std::cell::Cell::new(WallWaitEstimator::default()),
@@ -1010,6 +1012,10 @@ impl FrameLoop {
     pub fn set_acquire_limit(&mut self, timeout: Duration, deadline: Option<Instant>) {
         self.acquire_timeout = timeout.min(ACQUIRE_TIMEOUT);
         self.acquire_deadline = deadline;
+    }
+
+    pub fn set_free_images_only(&mut self, on: bool) {
+        self.free_images_only = on;
     }
 
     /// Number of the last frame the GPU has finished.
@@ -1891,6 +1897,7 @@ impl FrameLoop {
         let acquire = self.slots[ctx.slot].acquire;
         let started = Instant::now();
         let timeout = match self.acquire_deadline {
+            _ if self.free_images_only && self.policy == PresentPolicy::NoVSync => Duration::ZERO,
             Some(d) => d
                 .saturating_duration_since(started)
                 .min(self.acquire_timeout),

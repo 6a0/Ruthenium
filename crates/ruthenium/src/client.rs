@@ -2638,6 +2638,9 @@ fn run_inner(
             renderer.pace_uploads(t_render.saturating_duration_since(prev), period, None);
         }
         last_render = Some(t_render);
+        renderer
+            .frames_mut()
+            .set_free_images_only(cfg!(target_os = "macos") && period.is_none());
         if opts.acquire_wait == AcquireWait::Pace {
             let effective_hz = last_display_timing
                 .and_then(|t| t.refresh_hz())
