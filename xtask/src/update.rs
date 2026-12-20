@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 const KEY_VAR: &str = "RUTHENIUM_UPDATE_KEY";
 const USAGE: &str = "usage: cargo xtask update-key <file>
        cargo xtask update-list --version <1.2.3> --out <file> [--days <n>]
-                               --build <platform>=<file>=<url> [--build ...]";
+                               --build <platform>=<file>=<url> [--build ...]
+       cargo xtask update-list --renew <list> --out <file> [--days <n>]";
 
 fn done(result: Result<String, String>) -> ExitCode {
     match result {
@@ -70,6 +71,7 @@ fn write_list(args: &[String], key: &str, keys: &[[u8; 32]], now: u64) -> Result
         return Err("KEYS in crates/ruthenium-update doesn't have this key's public half".into());
     }
     let (mut version, mut out, mut days, mut builds) = (None, None, 90u64, Vec::new());
+    let mut renew = None;
     for pair in args.chunks(2) {
         let [flag, value] = pair else {
             return Err(USAGE.into());
@@ -78,6 +80,7 @@ fn write_list(args: &[String], key: &str, keys: &[[u8; 32]], now: u64) -> Result
             "--version" => version = Some(value.clone()),
             "--out" => out = Some(PathBuf::from(value)),
             "--days" => days = value.parse().map_err(|_| USAGE)?,
+            "--renew" => renew = Some(PathBuf::from(value)),
             "--build" => {
                 let mut parts = value.splitn(3, '=');
                 let (Some(platform), Some(file), Some(url)) =
@@ -96,12 +99,14 @@ fn write_list(args: &[String], key: &str, keys: &[[u8; 32]], now: u64) -> Result
             _ => return Err(USAGE.into()),
         }
     }
-    let (Some(version), Some(out)) = (version, out) else {
+    let Some(out) = out else {
         return Err(USAGE.into());
     };
-    if builds.is_empty() {
-        return Err(USAGE.into());
-    }
+    let (version, builds) = match (renew, version) {
+        (Some(old), None) if builds.is_empty() => renewed(&old, keys, now)?,
+        (None, Some(version)) if !builds.is_empty() => (version, builds),
+        _ => return Err(USAGE.into()),
+    };
     let list = List {
         // The time: it goes up by itself, with nothing to keep between releases.
         serial: now,
@@ -116,6 +121,24 @@ fn write_list(args: &[String], key: &str, keys: &[[u8; 32]], now: u64) -> Result
         list.version,
         list.builds.len()
     ))
+}
+
+/// What a list that is out there says, to be said again for longer: the same version and
+/// the same builds, as one of our keys signed them. Nothing is downloaded or hashed
+/// again, so a file changed on the server since is not signed by this. A list past its
+/// time is taken too: that is the one most in need of this.
+fn renewed(old: &Path, keys: &[[u8; 32]], now: u64) -> Result<(String, Vec<Build>), String> {
+    let text = std::fs::read(old).map_err(|e| format!("{}: {e}", old.display()))?;
+    let list = List::verified(&text, keys).map_err(|e| format!("{}: {e}", old.display()))?;
+    // The serial is the time: a list from the future would make the new one an old one.
+    if list.serial >= now {
+        return Err(format!(
+            "{}: its serial {} is not before now ({now})",
+            old.display(),
+            list.serial
+        ));
+    }
+    Ok((list.version, list.builds))
 }
 
 #[cfg(test)]
@@ -155,5 +178,66 @@ mod tests {
         assert!(write_list(&plain, &key, &[public], 1000).is_err());
         // A key the program doesn't know signs nothing.
         assert!(write_list(&args, &key, &[new_key().unwrap().1], 1000).is_err());
+    }
+
+    #[test]
+    fn a_renewed_list_says_the_same_for_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).display().to_string();
+        let (key, public) = new_key().unwrap();
+        let key = hex(&key);
+        std::fs::write(at("program"), "program").unwrap();
+        let build = format!("linux-x86_64={}=https://example.com/a", at("program"));
+        let first = [
+            "--version",
+            "1.2.3",
+            "--out",
+            &at("list"),
+            "--build",
+            &build,
+        ]
+        .map(String::from)
+        .to_vec();
+        write_list(&first, &key, &[public], 1000).unwrap();
+        let old = List::verified(&std::fs::read(at("list")).unwrap(), &[public]).unwrap();
+
+        // The file the list names is gone or changed: a renewal never reads it.
+        std::fs::write(at("program"), "something else").unwrap();
+        let again = ["--renew", &at("list"), "--out", &at("new"), "--days", "30"]
+            .map(String::from)
+            .to_vec();
+        // Past the old list's time, 90 days after 1000.
+        let later = 1000 + 100 * 86400;
+        write_list(&again, &key, &[public], later).unwrap();
+        let new = List::verified(&std::fs::read(at("new")).unwrap(), &[public]).unwrap();
+        assert_eq!((new.serial, new.expires), (later, later + 30 * 86400));
+        assert_eq!((&new.version, &new.builds), (&old.version, &old.builds));
+
+        // Another key in KEYS may renew it: the spare, once the first is gone.
+        let (spare, spare_public) = new_key().unwrap();
+        write_list(&again, &hex(&spare), &[public, spare_public], later).unwrap();
+        let by_spare = std::fs::read(at("new")).unwrap();
+        assert!(List::verified(&by_spare, &[spare_public]).is_ok());
+        assert!(List::verified(&by_spare, &[public]).is_err());
+
+        // Not a list one of our keys signed: nothing to say again.
+        assert!(write_list(&again, &key, &[spare_public], later).is_err());
+        let mut changed = std::fs::read_to_string(at("list")).unwrap();
+        changed = changed.replace("1.2.3", "9.9.9");
+        std::fs::write(at("changed"), changed).unwrap();
+        let of_changed = ["--renew", &at("changed"), "--out", &at("new")]
+            .map(String::from)
+            .to_vec();
+        assert!(write_list(&of_changed, &key, &[public], later).is_err());
+        // Nor one from a time still to come, which the new one would be older than.
+        assert!(write_list(&again, &key, &[public], 1000).is_err());
+        assert!(write_list(&again, &key, &[public], 999).is_err());
+        // It is one or the other: a renewal takes no version or builds of its own.
+        let mut both = again.clone();
+        both.extend(["--version".to_owned(), "1.2.4".to_owned()]);
+        assert!(write_list(&both, &key, &[public], later).is_err());
+        let mut both = again.clone();
+        both.extend(["--build".to_owned(), build.clone()]);
+        assert!(write_list(&both, &key, &[public], later).is_err());
     }
 }

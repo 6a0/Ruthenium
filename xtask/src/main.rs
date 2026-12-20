@@ -137,7 +137,10 @@ tasks:
   update-list --version <1.2.3> --out <file> [--days <n>]
               --build <platform>=<file>=<url> [--build ...]
       Write the signed list the updater reads (crates/ruthenium-update), good for
-      90 days, with the key in RUTHENIUM_UPDATE_KEY.";
+      90 days, with the key in RUTHENIUM_UPDATE_KEY.
+  update-list --renew <list> --out <file> [--days <n>]
+      Sign a list that is out there again, for another 90 days: the same version
+      and builds, if one of the updater's keys signed it. Reads no build.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
