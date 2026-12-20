@@ -803,7 +803,16 @@ Measured the same day at 2560×1600 fullscreen (`--fullscreen --any-drawable`, 2
 | IMMEDIATE (tearing asked for) | 1,400 to 1,800, one a frame shown | 20 to 70% | 2330 / 953 | 1365 / 671 | 1472 / 695 |
 | MAILBOX | 300, one a refresh | under 10% | 3745 / 1523 | 2207 / 844 | 2263 / 833 |
 
-With tearing every frame is copied by the compositor before it is shown, and that copy takes the GPU from the next frame: overlapping frames gain nothing in crowd and fly there (1351 → 1365, 1463 → 1472), since the frame is the GPU's and the copy's time. Tearing still shows the newest picture in the middle of a refresh, which MAILBOX does not; which of the two a player wants in fullscreen is theirs to choose (`--present-mode mailbox`, or KWin's "allow tearing in fullscreen" off), and the default is unchanged. On a compositor that scans a fullscreen window out directly the copy is gone in both modes; that is not measured here.
+With tearing every frame is copied by the compositor before it is shown, and that copy takes the GPU from the next frame: overlapping frames gain nothing in crowd and fly there (1351 → 1365, 1463 → 1472), since the frame is the GPU's and the copy's time. Tearing still shows the newest picture in the middle of a refresh, which MAILBOX does not; which of the two a player wants in fullscreen is theirs to choose: Tearing in Video Settings (on by default; `--tearing off` for a run; off takes MAILBOX, and FIFO where there is none), and the default is unchanged. On a compositor that scans a fullscreen window out directly the copy is gone in both modes; that is not measured here.
+
+The switch and not a new default, because the same question has the other answer one cable away. With a 3440×1440 monitor at 144 Hz on the Radeon's output (the RTX draws, the Radeon shows) and the window fullscreen there, tearing is the faster of the two, frames a second and 1% low:
+
+| 3440×1440 on the other GPU's output | base | crowd | fly |
+|---|---:|---:|---:|
+| Tearing on (IMMEDIATE) | 1515 / 774 | 1089 / 627 | 1187 / 645 |
+| Tearing off (MAILBOX) | 1235 / 583 | 981 / 458 | 1023 / 467 |
+
+Either way a frame there takes 0.5 to 0.6 ms beyond its GPU time (0.76 and 0.91 ms a frame against 0.28 and 0.31 of GPU time in base): every frame presented crosses to the other GPU, shown or not.
 
 A scene in which the main thread is the slower of the two showed a fault in the first version of this (found and fixed the same day). What a frame takes beyond its GPU time was learnt only from frames whose end was watched, and with a slow main thread those are the late ones, a sixth of all at 1,900 frames a second: the frames that met the compositor's turn. The start was planned for a GPU 0.13 ms slower than it is (0.010 ms at the median, by a thread that did nothing but watch the frames end), and the GPU stood idle 0.11 ms a frame. A frame found already done when the next one is ready now counts as well, as an upper bound, where that is less than what is assumed. The crowd with all 400 players glowing went from 1,780 to 1,913 frames a second; the other nine scenes stayed within 1.5%.
 

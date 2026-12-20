@@ -527,6 +527,9 @@ pub struct FrameLoop {
     /// one that ends sooner than expected finds nothing queued behind it.
     gpu_recent: WallWaitEstimator,
     policy: PresentPolicy,
+    /// Whether a frame may be shown in the middle of a refresh where the policy is
+    /// `NoVSync`: see [`Self::set_tearing`].
+    tearing: bool,
     frames_ahead_hint: u64,
     min_images: Option<u32>,
     present_mode_override: Option<vk::PresentModeKHR>,
@@ -647,6 +650,7 @@ impl FrameLoop {
             beyond_gpu: WallWaitEstimator::default(),
             gpu_recent: WallWaitEstimator::default(),
             policy,
+            tearing: true,
             frames_ahead_hint: 0,
             min_images: None,
             present_mode_override: None,
@@ -841,7 +845,7 @@ impl FrameLoop {
                 && (self.min_images.is_some() || old_default == new_default)
                 && let Some(sc) = &self.swapchain
                 && let Some(&target_mode) = policy
-                    .preference()
+                    .preference(self.tearing)
                     .iter()
                     .find(|m| sc.compatible_modes.contains(m))
             {
@@ -855,6 +859,42 @@ impl FrameLoop {
                 self.stale = true;
             }
         }
+    }
+
+    /// Whether, without VSync, a frame is shown the moment it is presented, in the middle
+    /// of a refresh (IMMEDIATE; the default), or only whole frames are, the newest at each
+    /// refresh (MAILBOX, and FIFO where there is none). The frame rate is not held back
+    /// either way where MAILBOX exists. Tearing shows the newest picture soonest, but a
+    /// compositor that does not put the window on the screen directly redraws the screen
+    /// for every torn frame: KWin 6.8 with NVIDIA took 20 to 70% of the GPU that way in
+    /// fullscreen (docs/world-baseline.md, "Fullscreen on KWin"). A present mode forced by
+    /// [`Self::set_present_mode_override`] stays.
+    pub fn set_tearing(&mut self, tearing: bool) {
+        if tearing == self.tearing {
+            return;
+        }
+        self.tearing = tearing;
+        if self.present_mode_override.is_some() || self.policy != PresentPolicy::NoVSync {
+            return;
+        }
+        // Within the swapchain where it can take the wanted mode as it is; else a new
+        // one, whose creation sees what the surface offers.
+        let wanted = self.policy.preference(tearing)[0];
+        match &self.swapchain {
+            Some(sc) if sc.present_mode == wanted => self.pending_present_mode = None,
+            Some(sc) if sc.compatible_modes.contains(&wanted) => {
+                self.pending_present_mode = Some(wanted);
+            }
+            _ => {
+                self.pending_present_mode = None;
+                self.stale = true;
+            }
+        }
+    }
+
+    /// See [`Self::set_tearing`].
+    pub fn tearing(&self) -> bool {
+        self.tearing
     }
 
     /// Tells the swapchain how many frames ahead the client intends to keep in flight under
@@ -2404,6 +2444,7 @@ impl FrameLoop {
             &self.gpu,
             self.pixel_size,
             self.policy,
+            self.tearing,
             old_raw,
             self.counters.swapchains + 1,
             srgb_only,

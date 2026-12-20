@@ -10,19 +10,26 @@ use crate::{Error, VkContext};
 pub enum PresentPolicy {
     /// FIFO: no tearing, paced by the display.
     VSync,
-    /// IMMEDIATE (tearing), else MAILBOX, else FIFO: vanilla's no-vsync order.
+    /// IMMEDIATE (tearing), else MAILBOX, else FIFO: vanilla's no-vsync order. Without
+    /// tearing ([`crate::FrameLoop::set_tearing`]): MAILBOX, else FIFO.
     NoVSync,
 }
 
 impl PresentPolicy {
-    pub(crate) fn preference(self) -> &'static [vk::PresentModeKHR] {
-        match self {
-            PresentPolicy::VSync => &[vk::PresentModeKHR::FIFO],
-            PresentPolicy::NoVSync => &[
+    /// The present modes that serve this policy, the best first. `tearing`: whether a
+    /// frame may replace the one before in the middle of a refresh. Without it only
+    /// whole frames are shown, so IMMEDIATE is never taken, not even as a last resort.
+    pub(crate) fn preference(self, tearing: bool) -> &'static [vk::PresentModeKHR] {
+        match (self, tearing) {
+            (PresentPolicy::VSync, _) => &[vk::PresentModeKHR::FIFO],
+            (PresentPolicy::NoVSync, true) => &[
                 vk::PresentModeKHR::IMMEDIATE,
                 vk::PresentModeKHR::MAILBOX,
                 vk::PresentModeKHR::FIFO,
             ],
+            (PresentPolicy::NoVSync, false) => {
+                &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO]
+            }
         }
     }
 }
@@ -259,6 +266,7 @@ impl Swapchain {
         gpu: &Gpu,
         pixel_size: (u32, u32),
         policy: PresentPolicy,
+        tearing: bool,
         old: vk::SwapchainKHR,
         generation: u32,
         srgb_only: bool,
@@ -299,7 +307,7 @@ impl Swapchain {
             .filter(|m| modes.contains(m))
             .or_else(|| {
                 policy
-                    .preference()
+                    .preference(tearing)
                     .iter()
                     .copied()
                     .find(|m| modes.contains(m))
@@ -761,6 +769,22 @@ mod tests {
         );
         let many = [offer(vk::Format::A2B10G10R10_UNORM_PACK32, srgb); 8];
         assert!(choose_format(&many).unwrap_err().contains("and 2 more"));
+    }
+
+    #[test]
+    fn without_tearing_only_whole_frames_are_shown() {
+        use vk::PresentModeKHR as M;
+        assert_eq!(
+            PresentPolicy::NoVSync.preference(true),
+            [M::IMMEDIATE, M::MAILBOX, M::FIFO]
+        );
+        assert_eq!(
+            PresentPolicy::NoVSync.preference(false),
+            [M::MAILBOX, M::FIFO]
+        );
+        for tearing in [true, false] {
+            assert_eq!(PresentPolicy::VSync.preference(tearing), [M::FIFO]);
+        }
     }
 
     #[test]

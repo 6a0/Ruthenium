@@ -77,6 +77,8 @@ pub enum VrrCapMode {
 pub struct Options {
     /// VSync on or off for this run, over the saved setting.
     pub vsync: Option<bool>,
+    /// `--tearing on|off`: the Tearing setting for this run.
+    pub tearing: Option<bool>,
     /// VRR auto-cap mode (`--vrr-cap auto|on|off`).
     pub vrr_cap: VrrCapMode,
     /// Enable `VK_EXT_present_timing` when supported (`--present-timing on|off`).
@@ -360,6 +362,7 @@ impl Options {
     pub fn parse(args: &[String]) -> Result<Options, String> {
         let mut o = Options {
             vsync: None,
+            tearing: None,
             vrr_cap: VrrCapMode::Auto,
             present_timing: true,
             anti_lag: true,
@@ -492,6 +495,11 @@ impl Options {
             match a.as_str() {
                 "--vsync" => o.vsync = Some(true),
                 "--no-vsync" => o.vsync = Some(false),
+                "--tearing" => match value("on or off")?.as_str() {
+                    "on" => o.tearing = Some(true),
+                    "off" => o.tearing = Some(false),
+                    v => return Err(format!("--tearing takes on or off, not {v:?}")),
+                },
                 "--fullscreen" => match value("on or off")?.as_str() {
                     "on" => o.fullscreen = Some(true),
                     "off" => o.fullscreen = Some(false),
@@ -1342,6 +1350,9 @@ fn run_inner(
     if let Some(v) = opts.vsync {
         settings.settings.vsync = v;
     }
+    if let Some(v) = opts.tearing {
+        settings.settings.tearing = v;
+    }
     if let Some(on) = opts.fullscreen {
         settings.settings.fullscreen = on;
     }
@@ -1777,6 +1788,7 @@ fn run_inner(
             .frames_mut()
             .set_swapchain_images(opts.swapchain_images);
     }
+    renderer.frames_mut().set_tearing(applied.tearing);
     if opts.present_mode.is_some() {
         renderer
             .frames_mut()
@@ -2325,6 +2337,9 @@ fn run_inner(
                     let p = policy(wanted.vsync);
                     renderer.frames_mut().set_policy(p);
                     pacing_changed = true;
+                }
+                if wanted.tearing != applied.tearing {
+                    renderer.frames_mut().set_tearing(wanted.tearing);
                 }
                 if wanted.max_fps != applied.max_fps {
                     cli_fps_cap = None;

@@ -47,6 +47,8 @@ usage: ruthenium [command]
 
 With no command, opens the game window. Options:
   --vsync | --no-vsync   VSync on or off (tearing, else mailbox) for this run
+  --tearing <on|off>     without VSync: show a frame the moment it is done (on), or
+                         whole frames only (mailbox, else FIFO), for this run
   --fullscreen <on|off>  fullscreen on the window's display, or a window, for this run
   --fps-cap <fps>        frame limiter (sleep, then spin, to exact deadlines) for
                          this run, until Max Frame Rate changes

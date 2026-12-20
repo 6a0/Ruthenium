@@ -5817,6 +5817,11 @@ mod tests {
         press(&mut m, SCANCODE_DOWN, false, false, &clip);
         press(&mut m, SCANCODE_LEFT, false, false, &clip);
         assert!(!m.settings().vsync);
+        // Tearing, the row below, off the same way.
+        press(&mut m, SCANCODE_DOWN, false, false, &clip);
+        assert!(m.settings().tearing);
+        press(&mut m, SCANCODE_LEFT, false, false, &clip);
+        assert!(!m.settings().tearing);
         // Menu Size, four rows on (past VRR Auto-Cap, Fullscreen and GUI Scale): the next
         // layout is larger.
         for _ in 0..4 {
@@ -5835,7 +5840,7 @@ mod tests {
         assert!(matches!(m.screen, Screen::Title));
         let saved = SettingsFile::load(path).settings;
         assert_eq!(&saved, m.settings());
-        assert!(saved.frame_stats && !saved.vsync);
+        assert!(saved.frame_stats && !saved.vsync && !saved.tearing);
     }
 
     #[test]

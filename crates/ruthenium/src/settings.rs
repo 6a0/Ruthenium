@@ -418,6 +418,9 @@ const INDICATORS: [(AttackIndicator, &str, &str); 3] = [
 pub struct Settings {
     /// Present in step with the display (FIFO); off: as soon as a frame is ready.
     pub vsync: bool,
+    /// Without VSync: show a frame the moment it is done, in the middle of a refresh; off:
+    /// whole frames only, the newest at each refresh.
+    pub tearing: bool,
     /// Automatically cap just below refresh rate when VSync is on and a VRR display is detected.
     pub vrr_auto_cap: bool,
     /// The frame limiter's rate (`None`: unlimited), a multiple of [`FPS_STEP`] up to
@@ -795,6 +798,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             vsync: true,
+            tearing: true,
             vrr_auto_cap: true,
             max_fps: None,
             fullscreen: false,
@@ -851,6 +855,7 @@ pub enum Row {
     GuiScale,
     MenuSize,
     Vsync,
+    Tearing,
     VrrAutoCap,
     MaxFps,
     Fullscreen,
@@ -1044,6 +1049,7 @@ pub const GAME: [Group; 9] = [
             Row::Fov,
             Row::MaxFps,
             Row::Vsync,
+            Row::Tearing,
             Row::VrrAutoCap,
             Row::Fullscreen,
             Row::GuiScale,
@@ -1299,6 +1305,7 @@ fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
         Row::ForceUnicodeFont => "options.forceUnicodeFont",
         Row::JapaneseGlyphVariants => "options.japaneseGlyphVariants",
         Row::FrameStats
+        | Row::Tearing
         | Row::VrrAutoCap
         | Row::QualityTier
         | Row::ReduceMotion
@@ -1472,6 +1479,10 @@ fn row_tooltip(row: Row) -> Option<SettingTooltip> {
         Row::Vsync => (
             Impact::Low,
             "Syncs frames to display refresh to prevent tearing; adds latency on fixed-refresh screens.",
+        ),
+        Row::Tearing => (
+            Impact::High,
+            "With VSync off, shows each frame the moment it is done. Off shows whole frames only. Which is faster in fullscreen depends on the desktop and the display, by a lot: try both.",
         ),
         Row::VrrAutoCap => (
             Impact::Low,
@@ -1676,6 +1687,7 @@ impl Settings {
             toggle_sneak,
             toggle_sprint,
             vsync: flag(display, "vsync", d.vsync),
+            tearing: flag(display, "tearing", d.tearing),
             vrr_auto_cap: flag(display, "vrr_auto_cap", d.vrr_auto_cap),
             max_fps,
             fullscreen: flag(display, "fullscreen", d.fullscreen),
@@ -1947,6 +1959,11 @@ impl Settings {
             Row::Vsync => (
                 "VSync",
                 "Waits for the display, so frames never tear",
+                Switch,
+            ),
+            Row::Tearing => (
+                "Tearing",
+                "With VSync off, shows a frame the moment it is done",
                 Switch,
             ),
             Row::VrrAutoCap => (
@@ -2412,6 +2429,7 @@ impl Settings {
                 .position(|&m| m == self.menu_size)
                 .unwrap_or(1),
             Row::Vsync => self.vsync.into(),
+            Row::Tearing => self.tearing.into(),
             Row::VrrAutoCap => self.vrr_auto_cap.into(),
             Row::MaxFps => self
                 .max_fps
@@ -2538,6 +2556,7 @@ impl Settings {
                 }
             }
             Row::Vsync => self.vsync = value != 0,
+            Row::Tearing => self.tearing = value != 0,
             Row::VrrAutoCap => self.vrr_auto_cap = value != 0,
             Row::MaxFps => {
                 self.max_fps = (value + 1 < FPS_STEPS).then(|| (value as u32 + 1) * FPS_STEP);
@@ -2678,6 +2697,9 @@ impl Settings {
              \n\
              [display]\n\
              vsync = {}\n\
+             # Without vsync: a frame is shown the moment it is done, in the middle of a\n\
+             # refresh. false: whole frames only, the newest at each refresh.\n\
+             tearing = {}\n\
              vrr_auto_cap = {}\n\
              # {FPS_STEP} to {FPS_MAX} in steps of {FPS_STEP}, or \"unlimited\".\n\
              max_fps = {max_fps}\n\
@@ -2768,6 +2790,7 @@ impl Settings {
              # vanilla's options.txt again.\n\
              {}",
             self.vsync,
+            self.tearing,
             self.vrr_auto_cap,
             self.fullscreen,
             self.quality_tier.key(),
@@ -3636,6 +3659,7 @@ mod tests {
     fn round_trips_through_the_file() {
         let s = Settings {
             vsync: false,
+            tearing: false,
             vrr_auto_cap: false,
             max_fps: Some(140),
             fullscreen: true,
@@ -3918,7 +3942,13 @@ vsync = true
             in_group("Accessibility")[..2],
             [Row::Group("Motion"), Row::ReduceMotion]
         );
-        for row in [Row::MenuSize, Row::Vsync, Row::MaxFps, Row::Fullscreen] {
+        for row in [
+            Row::MenuSize,
+            Row::Vsync,
+            Row::Tearing,
+            Row::MaxFps,
+            Row::Fullscreen,
+        ] {
             assert!(game.contains(&row));
         }
         // Each is there once, but those vanilla shows on two screens (the chat's look,
