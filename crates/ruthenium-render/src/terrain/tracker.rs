@@ -716,6 +716,14 @@ impl<M> Tracker<M> {
         }
         let slot = self.meshes.swap_remove(at);
         self.cull.swap_remove(at);
+        // The section whose mesh this was has none now. Its entry may still be there (it
+        // draws nothing for now, or its mesh went for memory), and moving the mesh to the
+        // end of those shown has just written the mesh's place into it again: left there,
+        // that place would be taken for the section's own when it next has a mesh, and
+        // another section's mesh replaced or a place past the end of the list asked for.
+        if let Some(e) = self.sections.get_mut(&slot.key) {
+            e.mesh = None;
+        }
         if let Some(moved) = self.meshes.get(at)
             && let Some(e) = self.sections.get_mut(&moved.key)
         {
@@ -1814,6 +1822,84 @@ mod tests {
         let causes = t.stats().causes;
         assert_eq!(causes[0], 36);
         assert!(causes[1] >= 1);
+    }
+
+    #[test]
+    fn a_section_that_drew_nothing_for_a_while_is_given_a_place_of_its_own() {
+        let chunks: Vec<(i32, i32)> = (-2..=2)
+            .flat_map(|z| (-2..=2).map(move |x| (x, z)))
+            .collect();
+        let mut world = World::new(&chunks);
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::new();
+        let mut removed = Vec::new();
+        t.sync(&world.scene, &mut removed);
+        assert_eq!(mesh_all(&mut t, &world).len(), 9 * 4);
+        let drawn = |t: &Tracker<SectionKey>| {
+            let mut keys: Vec<SectionKey> = t
+                .meshes()
+                .map(|(key, mesh)| {
+                    assert_eq!(key, *mesh, "a mesh under another section's key");
+                    key
+                })
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        // A change in a section, and the result of meshing it again: `mesh`, or nothing
+        // to draw. Whatever else the change made dirty is meshed as it was.
+        let mut change = |t: &mut Tracker<SectionKey>, block: [i32; 3], state: u32, draws: bool| {
+            let section = [block[0] >> 4, block[1] >> 4, block[2] >> 4];
+            world.set(block[0], block[1], block[2], state);
+            world.publish();
+            t.sync(&world.scene, &mut removed);
+            let mut old = None;
+            while let Some(job) = t.next_job(&world.scene, CAMERA) {
+                let key = job.neighbourhood.section();
+                let stamp = job.neighbourhood.stamp().clone();
+                if key == section {
+                    old = Some(t.install(stamp, draws.then_some(key)));
+                } else {
+                    t.install(stamp, Some(key));
+                }
+            }
+            old.expect("the changed section was meshed again")
+        };
+        // Sections all over the list of meshes stop drawing, one after another: each
+        // time a mesh from the end of the list takes the freed place.
+        let sections = [
+            [-13, 3, -13],
+            [3, 3, 3],
+            [-13, 3, 3],
+            [3, 3, -13],
+            [19, 3, 19],
+        ];
+        for (i, block) in sections.into_iter().enumerate() {
+            let section = [block[0] >> 4, block[1] >> 4, block[2] >> 4];
+            assert_eq!(change(&mut t, block, 1, false), Some(section));
+            let keys = drawn(&t);
+            assert_eq!(keys.len(), 35 - i);
+            assert!(!keys.contains(&section));
+            assert_eq!(t.counts().1, 35 - i);
+        }
+        // And draw again: each gets a place of its own, and replaces no mesh, least of
+        // all another section's.
+        for (i, block) in sections.into_iter().enumerate() {
+            let section = [block[0] >> 4, block[1] >> 4, block[2] >> 4];
+            assert_eq!(change(&mut t, block, 0, true), None, "{section:?}");
+            let keys = drawn(&t);
+            assert_eq!(keys.len(), 32 + i);
+            assert!(keys.contains(&section));
+        }
+        // A section that stopped drawing and whose chunk then leaves takes nothing with it.
+        assert_eq!(change(&mut t, [3, 3, 3], 1, false), Some([0, 0, 0]));
+        removed.clear();
+        world.level.forget_chunk(0, 0);
+        world.publish();
+        t.sync(&world.scene, &mut removed);
+        removed.sort_unstable();
+        assert_eq!(removed, vec![[0, -1, 0], [0, 1, 0], [0, 2, 0]]);
+        assert!(drawn(&t).iter().all(|k| (k[0], k[2]) != (0, 0)));
     }
 
     #[test]
