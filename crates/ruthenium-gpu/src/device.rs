@@ -15,6 +15,9 @@ const PORTABILITY_SUBSET: &CStr = c"VK_KHR_portability_subset";
 pub const DEFAULT_TEXTURE_SLOTS: u32 = 1_024;
 /// The smallest table Ruthenium runs with: a GPU that cannot hold it is rejected.
 pub const MIN_TEXTURE_SLOTS: u32 = 256;
+/// The smallest table of the [`TextureTablePath::Fixed`] kind: the devices it is for
+/// hold fewer textures in one set (Intel Gen7: 128).
+pub const MIN_FIXED_TEXTURE_SLOTS: u32 = 96;
 /// The largest table that can be asked for.
 pub const MAX_TEXTURE_SLOTS: u32 = 65_536;
 /// Per-stage resources kept for everything that is not a texture of the table: its
@@ -33,6 +36,14 @@ pub enum TextureTablePath {
     /// Update-after-bind sets, for their (often far) higher limits; needs
     /// `descriptorBindingSampledImageUpdateAfterBind`.
     UpdateAfterBind,
+    /// Plain descriptor sets for a device without descriptor indexing (Intel Gen7): no
+    /// `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing` or
+    /// `descriptorBindingPartiallyBound`. The shaders are loaded with the table's size
+    /// written into them and nothing marked as a non-uniform index
+    /// ([`crate::fixed_table_spirv`]); the pipelines that mixed textures in one draw draw
+    /// one instance at a time instead ([`crate::Pass::one_instance_per_draw`]). No slot is
+    /// ever unwritten, so the binding needs no flag.
+    Fixed,
 }
 
 impl TextureTablePath {
@@ -41,6 +52,7 @@ impl TextureTablePath {
         match self {
             TextureTablePath::Ordinary => "ordinary",
             TextureTablePath::UpdateAfterBind => "update-after-bind",
+            TextureTablePath::Fixed => "fixed",
         }
     }
 }
@@ -127,18 +139,39 @@ impl TextureTableLimits {
     /// The path and size of a table of `wanted` slots. Ordinary sets when they hold it;
     /// update-after-bind only when that gives a larger table than they can; a smaller
     /// ordinary table, down to [`MIN_TEXTURE_SLOTS`], when neither holds `wanted`.
+    /// Without descriptor indexing (`indexed`) the fixed table, if the device can index
+    /// an array of textures at all (`fixed`), down to [`MIN_FIXED_TEXTURE_SLOTS`].
     /// `only` allows one path. `Err` says why the device can't hold a table.
     fn choose(
         self,
         wanted: u32,
         only: Option<TextureTablePath>,
+        indexed: bool,
+        fixed: bool,
     ) -> Result<(TextureTablePath, u32), String> {
+        if only == Some(TextureTablePath::Fixed) || (only.is_none() && !indexed) {
+            if !fixed {
+                return Err("no shaderSampledImageArrayDynamicIndexing".into());
+            }
+            let slots = self.ordinary.min(wanted);
+            if slots < MIN_FIXED_TEXTURE_SLOTS {
+                return Err(format!(
+                    "only {slots} textures in one fixed descriptor set (needs {MIN_FIXED_TEXTURE_SLOTS})"
+                ));
+            }
+            return Ok((TextureTablePath::Fixed, slots));
+        }
+        if !indexed {
+            return Err("no descriptor indexing for a table that is not fixed".into());
+        }
+        let wanted = wanted.max(MIN_TEXTURE_SLOTS);
         let ordinary = self.ordinary.min(wanted);
         let uab = self.update_after_bind.map(|n| n.min(wanted));
         let (path, slots) = match (only, uab) {
             (Some(TextureTablePath::Ordinary), _) | (None, None) => {
                 (TextureTablePath::Ordinary, ordinary)
             }
+            (Some(TextureTablePath::Fixed), _) => unreachable!("chosen above"),
             (Some(TextureTablePath::UpdateAfterBind), None) => {
                 return Err("no descriptorBindingSampledImageUpdateAfterBind".into());
             }
@@ -173,10 +206,13 @@ pub struct GpuOptions {
     /// Development: treat the window's surface as offering only sRGB formats.
     pub pretend_srgb: PretendSrgb,
     /// Texture-table slots to ask for (`None`: [`DEFAULT_TEXTURE_SLOTS`]), between
-    /// [`MIN_TEXTURE_SLOTS`] and [`MAX_TEXTURE_SLOTS`]. The device's limits may give fewer.
+    /// [`MIN_FIXED_TEXTURE_SLOTS`] and [`MAX_TEXTURE_SLOTS`] (a table that is not fixed
+    /// has at least [`MIN_TEXTURE_SLOTS`]). The device's limits may give fewer.
     pub texture_slots: Option<u32>,
-    /// Make the texture table of this kind of descriptor set only (`None`: ordinary sets,
-    /// update-after-bind when that gives a larger table). For testing each path.
+    /// Make the texture table of this kind only (`None`: ordinary sets, update-after-bind
+    /// when that gives a larger table, and the fixed table on a device without
+    /// descriptor indexing). For testing each path: the fixed one can be had on any
+    /// device, which is then created without the features the others need.
     pub texture_table: Option<TextureTablePath>,
 }
 
@@ -632,6 +668,11 @@ const REQUIRED_FEATURES: &[FeatureCheck] = &[
     ("dynamicRendering", |f| f.dynamic_rendering),
     ("synchronization2", |f| f.synchronization2),
     ("timelineSemaphore", |f| f.timeline_semaphore),
+];
+
+/// What a texture table that shaders index freely needs (every path but
+/// [`TextureTablePath::Fixed`]): the descriptor-indexing subset.
+const INDEXED_TABLE_FEATURES: &[FeatureCheck] = &[
     ("runtimeDescriptorArray", |f| f.runtime_descriptor_array),
     ("shaderSampledImageArrayNonUniformIndexing", |f| {
         f.sampled_image_array_non_uniform_indexing
@@ -1099,15 +1140,27 @@ fn evaluate(
     let wanted_slots = options
         .texture_slots
         .unwrap_or(DEFAULT_TEXTURE_SLOTS)
-        .clamp(MIN_TEXTURE_SLOTS, MAX_TEXTURE_SLOTS);
-    let (texture_table, texture_slots) =
-        match texture_table_limits.choose(wanted_slots, options.texture_table) {
-            Ok(chosen) => chosen,
-            Err(why) => {
-                reasons.push(why);
-                (TextureTablePath::Ordinary, 0)
-            }
-        };
+        .clamp(MIN_FIXED_TEXTURE_SLOTS, MAX_TEXTURE_SLOTS);
+    let not_indexed: Vec<&'static str> = INDEXED_TABLE_FEATURES
+        .iter()
+        .filter(|(_, check)| !check(&features))
+        .map(|(feature, _)| *feature)
+        .collect();
+    let sampled_image_dynamic_indexing =
+        features.core.shader_sampled_image_array_dynamic_indexing == vk::TRUE;
+    let (texture_table, texture_slots) = match texture_table_limits.choose(
+        wanted_slots,
+        options.texture_table,
+        not_indexed.is_empty(),
+        sampled_image_dynamic_indexing,
+    ) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            reasons.extend(not_indexed.iter().map(|feature| format!("no {feature}")));
+            reasons.push(why);
+            (TextureTablePath::Ordinary, 0)
+        }
+    };
 
     // A queue family that does graphics and compute and can present to our surface.
     // SAFETY: plain queries.
@@ -1378,7 +1431,14 @@ fn query_features(
 
 fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Error> {
     let optional = c.caps.optional;
+    // The fixed table is made without descriptor indexing, also where the device has it
+    // (when the path was asked for): a shader that still needs it then fails to load.
+    let indexed = c.caps.texture_table != TextureTablePath::Fixed;
+    // The fixed table's shaders declare the capability of indexing an array of images
+    // (the path is chosen only where the device has it); the others' do not, and their
+    // device is made as it always was.
     let core = vk::PhysicalDeviceFeatures::default()
+        .shader_sampled_image_array_dynamic_indexing(!indexed)
         .multi_draw_indirect(optional.multi_draw_indirect)
         .draw_indirect_first_instance(optional.draw_indirect_first_instance)
         .sampler_anisotropy(optional.sampler_anisotropy)
@@ -1388,9 +1448,9 @@ fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Erro
         .shader_draw_parameters(optional.shader_draw_parameters);
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
-        .runtime_descriptor_array(true)
-        .shader_sampled_image_array_non_uniform_indexing(true)
-        .descriptor_binding_partially_bound(true)
+        .runtime_descriptor_array(indexed)
+        .shader_sampled_image_array_non_uniform_indexing(indexed)
+        .descriptor_binding_partially_bound(indexed)
         .host_query_reset(optional.host_query_reset)
         // Only for a table that is made of update-after-bind sets.
         .descriptor_binding_sampled_image_update_after_bind(
@@ -1568,6 +1628,15 @@ mod tests {
         assert_eq!(choose(true, false, Some(Ext)), Neither);
     }
 
+    /// A device with descriptor indexing.
+    fn choose(
+        limits: TextureTableLimits,
+        wanted: u32,
+        only: Option<TextureTablePath>,
+    ) -> Result<(TextureTablePath, u32), String> {
+        limits.choose(wanted, only, true, true)
+    }
+
     #[test]
     fn the_table_is_ordinary_unless_only_update_after_bind_holds_it() {
         use TextureTablePath::{Ordinary, UpdateAfterBind};
@@ -1577,45 +1646,76 @@ mod tests {
         };
         // Both hold it: ordinary sets.
         let roomy = limits(1 << 20, Some(1 << 20));
-        assert_eq!(roomy.choose(1024, None), Ok((Ordinary, 1024)));
-        assert_eq!(roomy.choose(16_384, None), Ok((Ordinary, 16_384)));
+        assert_eq!(choose(roomy, 1024, None), Ok((Ordinary, 1024)));
+        assert_eq!(choose(roomy, 16_384, None), Ok((Ordinary, 16_384)));
         // Ordinary sets are too small for what is wanted: update-after-bind, if there.
         let tight = limits(512, Some(500_000));
-        assert_eq!(tight.choose(1024, None), Ok((UpdateAfterBind, 1024)));
-        assert_eq!(tight.choose(512, None), Ok((Ordinary, 512)));
-        assert_eq!(limits(512, None).choose(1024, None), Ok((Ordinary, 512)));
+        assert_eq!(choose(tight, 1024, None), Ok((UpdateAfterBind, 1024)));
+        assert_eq!(choose(tight, 512, None), Ok((Ordinary, 512)));
+        assert_eq!(choose(limits(512, None), 1024, None), Ok((Ordinary, 512)));
         // Update-after-bind that is no larger gains nothing.
         assert_eq!(
-            limits(512, Some(512)).choose(1024, None),
+            choose(limits(512, Some(512)), 1024, None),
             Ok((Ordinary, 512))
         );
         assert_eq!(
-            limits(512, Some(800)).choose(1024, None),
+            choose(limits(512, Some(800)), 1024, None),
             Ok((UpdateAfterBind, 800))
         );
         // Below the floor on every path allowed: no table.
-        assert!(limits(128, None).choose(1024, None).is_err());
-        assert!(limits(128, Some(200)).choose(1024, None).is_err());
+        assert!(choose(limits(128, None), 1024, None).is_err());
+        assert!(choose(limits(128, Some(200)), 1024, None).is_err());
         assert_eq!(
-            limits(128, Some(500_000)).choose(1024, None),
+            choose(limits(128, Some(500_000)), 1024, None),
             Ok((UpdateAfterBind, 1024))
         );
         // An override never falls back to the other path.
-        assert_eq!(tight.choose(1024, Some(Ordinary)), Ok((Ordinary, 512)));
+        assert_eq!(choose(tight, 1024, Some(Ordinary)), Ok((Ordinary, 512)));
         assert_eq!(
-            roomy.choose(1024, Some(UpdateAfterBind)),
+            choose(roomy, 1024, Some(UpdateAfterBind)),
             Ok((UpdateAfterBind, 1024))
         );
+        assert!(choose(limits(1 << 20, None), 1024, Some(UpdateAfterBind)).is_err());
+        assert!(choose(limits(128, Some(500_000)), 1024, Some(Ordinary)).is_err());
+        // Fewer than the floor of these paths were asked for (the fixed table's range).
+        assert_eq!(choose(roomy, 128, None), Ok((Ordinary, MIN_TEXTURE_SLOTS)));
+    }
+
+    #[test]
+    fn a_device_without_descriptor_indexing_gets_the_fixed_table() {
+        use TextureTablePath::{Fixed, Ordinary, UpdateAfterBind};
+        // Intel HD 4000 (hasvk): 128 sampled images per stage, no update-after-bind.
+        let gen7 = TextureTableLimits {
+            ordinary: 128,
+            update_after_bind: None,
+        };
+        assert_eq!(gen7.choose(1024, None, false, true), Ok((Fixed, 128)));
+        assert_eq!(gen7.choose(96, None, false, true), Ok((Fixed, 96)));
+        // The other paths are not for it, and it has to index the array somehow.
+        assert!(gen7.choose(1024, Some(Ordinary), false, true).is_err());
         assert!(
-            limits(1 << 20, None)
-                .choose(1024, Some(UpdateAfterBind))
+            gen7.choose(1024, Some(UpdateAfterBind), false, true)
                 .is_err()
         );
-        assert!(
-            limits(128, Some(500_000))
-                .choose(1024, Some(Ordinary))
-                .is_err()
+        assert!(gen7.choose(1024, None, false, false).is_err());
+        let tiny = TextureTableLimits {
+            ordinary: MIN_FIXED_TEXTURE_SLOTS - 1,
+            update_after_bind: None,
+        };
+        assert!(tiny.choose(1024, None, false, true).is_err());
+        // A device that has descriptor indexing takes the fixed table only when told to,
+        // within the same limits as an ordinary one.
+        let roomy = TextureTableLimits {
+            ordinary: 1 << 20,
+            update_after_bind: Some(1 << 20),
+        };
+        assert_eq!(roomy.choose(1024, None, true, true), Ok((Ordinary, 1024)));
+        assert_eq!(
+            roomy.choose(1024, Some(Fixed), true, true),
+            Ok((Fixed, 1024))
         );
+        assert_eq!(roomy.choose(128, Some(Fixed), true, true), Ok((Fixed, 128)));
+        assert!(roomy.choose(128, Some(Fixed), true, false).is_err());
     }
 
     #[test]

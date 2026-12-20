@@ -1089,8 +1089,11 @@ impl BlockEntityRenderer {
             }
             // SAFETY: as the draws below; the commands are written before they are read.
             unsafe {
+                // (On the fixed texture table these pipelines draw one instance per draw,
+                // which the pass does with draws it is given one by one.)
                 if indirect
                     && listed.len() >= 2
+                    && !pass.one_instance_per_draw(pipeline.index())
                     && let Some((at, bytes)) = frame_data.alloc_draw_commands(listed.len() as u32)
                 {
                     for (command, draw) in bytes.as_chunks_mut::<20>().0.iter_mut().zip(&*listed) {

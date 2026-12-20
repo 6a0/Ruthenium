@@ -1878,6 +1878,49 @@ mod tests {
         }
     }
 
+    /// Every shader has a form for a GPU without descriptor indexing: the texture table
+    /// as an array of a fixed size, and nothing left that needs the features.
+    #[test]
+    fn every_shader_can_be_rewritten_for_the_fixed_table() {
+        const SLOTS: u32 = ruthenium_gpu::MIN_FIXED_TEXTURE_SLOTS;
+        let mut rewritten = 0;
+        for s in shaders::ALL {
+            let words = ruthenium_gpu::fixed_table_spirv(s.words(), SLOTS)
+                .unwrap_or_else(|why| panic!("{}: {why}", s.name));
+            rewritten += usize::from(words != s.words());
+            assert!(
+                !ruthenium_gpu::indexes_non_uniformly(&words),
+                "{}: an index is still marked",
+                s.name
+            );
+            let (mut images, mut at) = (Vec::new(), 5);
+            while at < words.len() {
+                let (op, len) = (words[at] & 0xFFFF, (words[at] >> 16) as usize);
+                let i = &words[at..at + len];
+                match op {
+                    // OpExtension, OpCapability, OpTypeImage, OpTypeRuntimeArray.
+                    10 => panic!("{}: an extension is left", s.name),
+                    17 => assert!(
+                        !(5301..=5312).contains(&i[1]),
+                        "{}: capability {}",
+                        s.name,
+                        i[1]
+                    ),
+                    25 => images.push(i[1]),
+                    29 => assert!(
+                        !images.contains(&i[2]),
+                        "{}: an array of images without a size",
+                        s.name
+                    ),
+                    _ => {}
+                }
+                at += len;
+            }
+        }
+        // Most of them declare the table.
+        assert!(rewritten > shaders::ALL.len() / 2, "{rewritten} rewritten");
+    }
+
     #[test]
     fn push_constant_budgets_agree() {
         assert_eq!(

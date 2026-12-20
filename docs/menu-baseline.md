@@ -198,6 +198,11 @@ Medians of seven launches on the RTX 4060 and three on llvmpipe, taken in turns.
 - **The menus of a profile with no account or server take 8 slots at most** (7 textures and one on its way out). The client prints the peak at exit, and `--bench-out` records it, for the working sets to come: resource packs, skins, maps.
 - 1,024 is kept as the default and 2,048 is not needed yet. A table that is full refuses new textures and says whether slots are on their way back; the menus' own uploads then wait for a slot instead of giving up.
 
+**A table without descriptor indexing (2026-12-20).** A GPU without `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing` or `descriptorBindingPartiallyBound` (Intel Gen7 on Mesa's `hasvk`) is no longer refused: it gets the *fixed* table (`--texture-table fixed` forces it anywhere, and then leaves the three features off). The committed SPIR-V is rewritten as it is loaded: the table becomes an array of the table's size and the non-uniform marks go, so there is no second set of shaders. A pipeline whose shaders had those marks (the GUI's mixed quads, models, outlines) draws one instance per draw, since a draw may then read one texture only. Without the partially-bound flag every slot counts as used by every draw, so a render target that sits in the table is hidden, in a copy of the frame's set, from the passes into it, and a target nothing was drawn into yet is made readable at the frame's start.
+
+- **Checked here by forcing the path, not on a Gen7 GPU** (none in this machine): the table check at 128 slots on the RTX 5070, the Radeon 890M and llvmpipe under the validation layer, with no message; a still scene of players in armour, one of them glowing, mobs, chests, shulker boxes, heads, a sign and the HUD on the Radeon 890M, the same picture as with the default table in every pixel but the banner, which waves between two default runs too.
+- **128 slots is what such a GPU allows (`maxPerStageDescriptorSampledImages`), and a world wants more.** The menus take 11. The bench world at rest takes 116, since a world's installation makes every chest, shulker box, head and default skin picture at once; the crowd, lobby and base scenes take 143 to 157. With the table full the textures that came last are left out until slots come back. Fewer slots for the same pictures (same-sized ones as layers of one array texture, or made when first shown) is not done.
+
 `--exercise-textures` fills the table until a texture is refused, holds it, destroys half of the textures (every third time, all) and fills up again, while one pixel per slot is drawn with the GUI pipeline each frame and read back. In 6 s at 256 slots under the validation layer:
 
 | | RTX 4060, ordinary | update-after-bind | llvmpipe, ordinary | update-after-bind |
@@ -324,13 +329,14 @@ ruthenium --screenshot steady.png --window-size 1100x620 --screenshot-after 0.5 
 
 `--exercise-swapchain` fails the run if a replaced swapchain is not destroyed while the client runs, if a frame draws glass without its backdrop, or on any validation message.
 
-The renderer's checks, one short run each (the colour fixture and the upload check, the streaming check on the GPU's copy queue and on the graphics queue, the texture table at 256 slots on both kinds of descriptor set, the pipeline cache warm on a second launch), and single ones:
+The renderer's checks, one short run each (the colour fixture and the upload check, the streaming check on the GPU's copy queue and on the graphics queue, the texture table at 256 slots on both kinds of descriptor set and at 128 as the fixed table, the pipeline cache warm on a second launch), and single ones:
 
 ```sh
 cargo xtask fixtures -- --validation            # all of them; --gpu llvmpipe for Mesa's software driver
 ruthenium --validation --exercise-streaming --quit-after 6
 ruthenium --validation --exercise-streaming --no-transfer-queue --quit-after 6
 ruthenium --validation --exercise-textures --texture-slots 256 --texture-table update-after-bind --quit-after 6
+ruthenium --validation --exercise-textures --texture-slots 128 --texture-table fixed --quit-after 6
 ruthenium --validation --exercise-colour --quit-after 5
 ruthenium --adapter-report adapter.json --quit-after 1
 VK_LOADER_DRIVERS_SELECT='*nvidia*' ruthenium --quit-after 2 --bench-out restricted.json

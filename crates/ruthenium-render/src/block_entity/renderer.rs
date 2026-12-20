@@ -1186,7 +1186,10 @@ fn batch_place(batch: BatchKey) -> u32 {
 /// - On integrated GPUs (`split_textures`), tiny (`<= 4` instances) texture buckets merge into 1
 ///   `*Mixed*` MDI draw while high-coverage textures stay uniform (`Model*Plain`) to avoid
 ///   `nonuniformEXT` waterfalls.
-fn coalesce_batch_runs(runs: &mut [BatchRun], split_textures: bool) {
+///
+/// With `!mix` (the fixed texture table, where a `*Mixed*` draw is drawn instance by instance)
+/// the runs are only ordered: none that has one texture is made part of a mixed draw.
+fn coalesce_batch_runs(runs: &mut [BatchRun], split_textures: bool, mix: bool) {
     if runs.len() <= 1 {
         return;
     }
@@ -1241,7 +1244,7 @@ fn coalesce_batch_runs(runs: &mut [BatchRun], split_textures: bool) {
         while end < runs.len() && group_key(&runs[end]) == key {
             end += 1;
         }
-        if end - start >= 2 && can_mix(&runs[start]) {
+        if end - start >= 2 && mix && can_mix(&runs[start]) {
             let slice = &mut runs[start..end];
             if !split_textures {
                 let first_tex = slice[0].first_tex;
@@ -4076,6 +4079,8 @@ pub(crate) struct BlockEntityRenderer {
     /// Split opaque/cutout model batches by texture on integrated GPUs where
     /// `nonuniformEXT` waterfalls cost far more than extra draw calls.
     split_model_textures: bool,
+    /// Whether the texture table is the fixed one (`TextureTablePath::Fixed`).
+    fixed_table: bool,
     /// Low quality tier: skip second-pass back-faces on worn armour (`ModelCutoutBacks`).
     cull_model_backs: bool,
     /// Scratch indirect draw commands (`VkDrawIndexedIndirectCommand`, 5 × u32) for `draw_models_in`.
@@ -4437,7 +4442,11 @@ impl BlockEntityRenderer {
         };
         let opt = gpu.caps().optional;
         let indirect = opt.multi_draw_indirect && opt.draw_indirect_first_instance;
-        let split_model_textures = gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        // On the fixed texture table a draw of mixed textures is drawn instance by
+        // instance, so there too the textures are kept apart wherever they can be.
+        let fixed_table = gpu.caps().texture_table == ruthenium_gpu::TextureTablePath::Fixed;
+        let split_model_textures =
+            gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU || fixed_table;
         let mob_cache = mobs::MobLayerCache::new(&assets.models);
         Ok(BlockEntityRenderer {
             gpu: Arc::clone(gpu),
@@ -4565,6 +4574,7 @@ impl BlockEntityRenderer {
             glyph_groups: Vec::new(),
             indirect,
             split_model_textures,
+            fixed_table,
             cull_model_backs: false,
             indirect_cmds: Vec::new(),
             player_order: Vec::new(),
@@ -13761,7 +13771,11 @@ impl BlockEntityRenderer {
                 });
             }
         }
-        coalesce_batch_runs(&mut batch_runs, self.split_model_textures);
+        coalesce_batch_runs(
+            &mut batch_runs,
+            self.split_model_textures,
+            !self.fixed_table,
+        );
         // SAFETY: caller's invariants; `fd_count` records written at `parts_byte_offset`,
         // and any `plan_binding` points at resident `CachedPlanBuf` + `FrameData` limbs/lights.
         unsafe {
@@ -14073,7 +14087,11 @@ impl BlockEntityRenderer {
                 glint_record: 0,
             });
         }
-        coalesce_batch_runs(&mut batch_runs, self.split_model_textures);
+        coalesce_batch_runs(
+            &mut batch_runs,
+            self.split_model_textures,
+            !self.fixed_table,
+        );
         // Skip per-vertex fog math (`2 × sqrt` + `fog_amount`) across all model vertices when
         // every gathered part is strictly closer than both fog start distances.
         let model_fog = if fog.colour[3] > 0.0 {
@@ -14255,8 +14273,11 @@ impl BlockEntityRenderer {
                         }
                     }
                 };
+                // (A pipeline that draws one instance per draw, on the fixed texture
+                // table, takes its draws one by one: the pass splits them.)
                 if indirect
                     && cmds.len() >= 2
+                    && !pass.one_instance_per_draw(g.pipeline.index())
                     && let Some((cmd_offset, dst)) =
                         frame_data.alloc_draw_commands(cmds.len() as u32)
                 {

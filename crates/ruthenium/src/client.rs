@@ -754,7 +754,8 @@ impl Options {
                 }
                 "--texture-slots" => {
                     let v = value("a number of slots")?;
-                    let range = ruthenium_gpu::MIN_TEXTURE_SLOTS..=ruthenium_gpu::MAX_TEXTURE_SLOTS;
+                    let range =
+                        ruthenium_gpu::MIN_FIXED_TEXTURE_SLOTS..=ruthenium_gpu::MAX_TEXTURE_SLOTS;
                     o.texture_slots =
                         Some(v.parse().ok().filter(|n| range.contains(n)).ok_or(format!(
                             "--texture-slots: not {} to {}: {v}",
@@ -763,14 +764,15 @@ impl Options {
                         ))?);
                 }
                 "--texture-table" => {
-                    let v = value("auto, ordinary or update-after-bind")?;
+                    let v = value("auto, ordinary, update-after-bind or fixed")?;
                     o.texture_table = match v.as_str() {
                         "auto" => None,
                         "ordinary" => Some(TextureTablePath::Ordinary),
                         "update-after-bind" => Some(TextureTablePath::UpdateAfterBind),
+                        "fixed" => Some(TextureTablePath::Fixed),
                         _ => {
                             return Err(format!(
-                                "--texture-table: not auto, ordinary or update-after-bind: {v}"
+                                "--texture-table: not auto, ordinary, update-after-bind or fixed: {v}"
                             ));
                         }
                     };

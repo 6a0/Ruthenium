@@ -121,10 +121,11 @@ With no command, opens the game window. Options:
                          blocks through pooled buffer ranges; read everything back
                          (development; a wrong byte or a broken rule fails the run)
   --texture-slots <n>    slots of the texture table to ask the GPU for (default 1024,
-                         at least 256)
-  --texture-table <auto|ordinary|update-after-bind>
-                         make the texture table of this kind of descriptor set only
-                         (default auto: ordinary, update-after-bind for a larger table)
+                         at least 256; a fixed table at least 96)
+  --texture-table <auto|ordinary|update-after-bind|fixed>
+                         make the texture table of this kind only (default auto:
+                         ordinary, update-after-bind for a larger table, fixed on a GPU
+                         without descriptor indexing; fixed on any GPU tests that path)
   --exercise-textures    fill and reload the texture table and read every slot back
                          through the GUI pipeline (development; a wrong slot fails the
                          run)

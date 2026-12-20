@@ -8,7 +8,9 @@
 //!   anything of the new frame binds it. Ordinary descriptor sets allow exactly that, so
 //!   the table is made of them wherever their limits hold it, and of update-after-bind
 //!   sets only for a table larger than those limits ([`TextureTablePath`]). Shaders and
-//!   contents are the same on both.
+//!   contents are the same on both. A device without descriptor indexing gets the
+//!   fixed table: ordinary sets again, read by shaders that know its size and index it
+//!   with one value per draw ([`crate::fixed_table_spirv`]).
 //! - The table has a fixed number of slots (`DeviceCaps::texture_slots`). When all are
 //!   taken, creating a texture fails with [`Error::TextureTableFull`], which says whether
 //!   destroyed textures are still on their way out: their slots come back once the
@@ -60,6 +62,11 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 
 /// Descriptor writes made by one `vkUpdateDescriptorSets` call; longer lists go in several.
 const WRITE_BATCH: usize = 256;
+
+/// The most render targets the fixed table hides from the passes into them, per copy of
+/// the set ([`Hiding`]): far more than the renderer makes (a backdrop, the HUD's layers,
+/// the post effects' chains).
+const MAX_HIDDEN_TARGETS: u32 = 64;
 
 /// Side of the missing texture, in texels, and its two colours (RGBA8).
 const MISSING_SIZE: u32 = 16;
@@ -241,6 +248,17 @@ struct Texture {
     replacement: Option<Replacement>,
 }
 
+/// On the fixed table, a second copy of a frame's set for the passes into one render
+/// target: the same in every slot but the target's own, which shows the missing texture.
+/// Without `descriptorBindingPartiallyBound` a draw uses every descriptor of a binding
+/// its shaders declare, whether they read it or not, and none may be the image the pass
+/// draws into.
+struct Hiding {
+    /// The target's slot.
+    target: u32,
+    set: vk::DescriptorSet,
+}
+
 /// An image nothing new refers to, kept until its last users have finished.
 struct Retiring {
     users: Users,
@@ -351,6 +369,17 @@ pub struct TextureTable {
     set: usize,
     path: TextureTablePath,
     stats: TextureTableStats,
+    /// The fixed table's: per set, its copies for the passes into the render targets it
+    /// shows; sets of copies that are gone, to make others of; how many more the pool
+    /// has room for; and whether running out of them was said.
+    hiding: [Vec<Hiding>; MAX_FRAMES_IN_FLIGHT],
+    spare_sets: Vec<vk::DescriptorSet>,
+    hiding_room: u32,
+    hiding_refused: bool,
+    /// The fixed table's: render targets nothing was drawn into yet, whose images are in
+    /// no layout. The next frame's encoder makes them readable before anything is
+    /// drawn, because there every slot a set shows counts as used.
+    fresh_targets: std::cell::RefCell<Vec<(u32, vk::Image)>>,
 }
 
 impl fmt::Debug for TextureTable {
@@ -399,6 +428,11 @@ impl TextureTable {
                 capacity,
                 ..TextureTableStats::default()
             },
+            hiding: std::array::from_fn(|_| Vec::new()),
+            spare_sets: Vec::new(),
+            hiding_room: 0,
+            hiding_refused: false,
+            fresh_targets: std::cell::RefCell::new(Vec::new()),
             gpu,
         };
         // Drop destroys whatever was created if a step fails.
@@ -456,8 +490,15 @@ impl TextureTable {
         ];
         // Partially bound, so the driver doesn't validate slots a draw doesn't touch.
         // Update-after-bind only for its higher descriptor limits: the binding, the layout
-        // and the pool carry it together, or none of them does.
+        // and the pool carry it together, or none of them does. The fixed table has no
+        // flag at all: its device may not know them, and every slot of a copy holds a
+        // live view whenever the copy is bound (the missing texture's, if no other).
         let (texture_flags, layout_flags, pool_flags) = match self.path {
+            TextureTablePath::Fixed => (
+                vk::DescriptorBindingFlags::empty(),
+                vk::DescriptorSetLayoutCreateFlags::empty(),
+                vk::DescriptorPoolCreateFlags::empty(),
+            ),
             TextureTablePath::Ordinary => (
                 vk::DescriptorBindingFlags::PARTIALLY_BOUND,
                 vk::DescriptorSetLayoutCreateFlags::empty(),
@@ -473,15 +514,23 @@ impl TextureTable {
         let flags = [vk::DescriptorBindingFlags::empty(), texture_flags];
         let mut binding_flags =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-        let info = vk::DescriptorSetLayoutCreateInfo::default()
+        let mut info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(layout_flags)
-            .bindings(&bindings)
-            .push(&mut binding_flags);
+            .bindings(&bindings);
+        if !texture_flags.is_empty() {
+            info = info.push(&mut binding_flags);
+        }
         // SAFETY: plain object creation; destroyed in Drop.
         self.layout = unsafe { d.create_descriptor_set_layout(&info, None) }
             .ctx("vkCreateDescriptorSetLayout")?;
 
-        let sets = MAX_FRAMES_IN_FLIGHT as u32;
+        // The fixed table's pool also holds the copies that hide a render target.
+        let frames = MAX_FRAMES_IN_FLIGHT as u32;
+        self.hiding_room = match self.path {
+            TextureTablePath::Fixed => frames * MAX_HIDDEN_TARGETS.min(capacity - 1),
+            TextureTablePath::Ordinary | TextureTablePath::UpdateAfterBind => 0,
+        };
+        let sets = frames + self.hiding_room;
         let sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -529,6 +578,7 @@ impl TextureTable {
             .u32(match self.path {
                 TextureTablePath::Ordinary => 0,
                 TextureTablePath::UpdateAfterBind => 1,
+                TextureTablePath::Fixed => 2,
             })
             .u32(SAMPLER_COUNT);
         for s in SamplerId::ALL {
@@ -659,6 +709,9 @@ impl TextureTable {
             }
         };
         let view = image.view;
+        if self.path == TextureTablePath::Fixed {
+            self.fresh_targets.get_mut().push((i, image.raw));
+        }
         self.textures[i as usize] = Some(Texture {
             image,
             desc,
@@ -680,7 +733,57 @@ impl TextureTable {
     pub(crate) fn target(&self, id: TextureId) -> (vk::Image, vk::ImageView, TextureDesc) {
         let t = self.live(id);
         assert!(t.target, "{id:?} is not a render target");
+        // The pass gives it a layout, and contents that must stay.
+        self.fresh_targets.borrow_mut().retain(|&(i, _)| i != id.0);
         (t.image.raw, t.image.view, t.desc)
+    }
+
+    /// The set to bind at set 0 for a pass of frame slot `slot` into the render target
+    /// `target`: on the fixed table the copy that hides it, if the frame's set shows it;
+    /// else the frame's set, as for every other pass.
+    pub(crate) fn set_for_pass_into(&self, slot: usize, target: TextureId) -> vk::DescriptorSet {
+        self.hiding[slot]
+            .iter()
+            .find(|h| h.target == target.0)
+            .map_or(self.sets[slot], |h| h.set)
+    }
+
+    /// Records, on the fixed table, what makes the render targets nothing was drawn into
+    /// yet readable (they read as whatever the driver left there, which no draw samples
+    /// before a pass has drawn into them).
+    ///
+    /// # Safety
+    /// `cmd` is recording a frame on the graphics queue, outside a render pass.
+    pub(crate) unsafe fn lay_out_fresh_targets(&self, cmd: vk::CommandBuffer) {
+        let mut fresh = self.fresh_targets.borrow_mut();
+        if fresh.is_empty() {
+            return;
+        }
+        let barriers: Vec<_> = fresh
+            .drain(..)
+            .map(|(_, image)| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::NONE)
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::VERTEX_SHADER
+                            | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    )
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(image)
+                    .subresource_range(crate::swapchain::COLOR_RANGE)
+            })
+            .collect();
+        // SAFETY: the caller's; the images are live targets no pass has used, so nothing
+        // else reads or writes them (a destroyed one left the list).
+        unsafe {
+            self.gpu.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+            );
+        }
     }
 
     /// Whether the texture's slot shows it in the frame last begun (and every later one).
@@ -965,6 +1068,7 @@ impl TextureTable {
             .take()
             .unwrap_or_else(|| panic!("{id:?} is not a live texture"));
         self.streaming.retain(|&i| i != id.0);
+        self.fresh_targets.get_mut().retain(|&(i, _)| i != id.0);
         self.stats.count(-1, 1);
         if let Some(r) = t.replacement {
             // The next generation goes with it: never shown.
@@ -1174,16 +1278,106 @@ impl TextureTable {
                         write
                     }),
             );
+            // The same into every copy that hides a target, but into the target's slot.
+            for h in &self.hiding[slot] {
+                for n in 0..batch.len() {
+                    let mut write = self.writes[n];
+                    if write.dst_array_element != h.target {
+                        write.dst_set = h.set;
+                        self.writes.push(write);
+                    }
+                }
+            }
             // SAFETY: the slot's previous frame has finished (FrameLoop::begin waited) and
-            // nothing of the new one has bound this set, so no command buffer uses it;
-            // writes apply in order; each points at one info in write_infos, which is not
-            // touched until after the call; every view is alive (destroyed textures
-            // outlive their pending writes, see destroy()).
+            // nothing of the new one has bound this set or a copy of it, so no command
+            // buffer uses them; writes apply in order; each points at one info in
+            // write_infos, which is not touched until after the call; every view is alive
+            // (destroyed textures outlive their pending writes, see destroy()).
             unsafe { self.gpu.device.update_descriptor_sets(&self.writes, &[]) };
             self.writes.clear();
             self.write_infos.clear();
         }
         self.pending[slot].clear();
+        if self.path == TextureTablePath::Fixed {
+            self.hide_targets(slot);
+        }
+    }
+
+    /// On the fixed table, after `slot`'s copy of the set was written: gives every render
+    /// target it shows now a copy that hides it ([`Hiding`]), and takes the copies of
+    /// those it shows no more.
+    fn hide_targets(&mut self, slot: usize) {
+        let shows_target = |textures: &[Option<Texture>], shown: &[bool], i: u32| {
+            shown[i as usize] && textures[i as usize].as_ref().is_some_and(|t| t.target)
+        };
+        let (textures, shown) = (&self.textures, &self.shown[slot]);
+        let spare = &mut self.spare_sets;
+        self.hiding[slot].retain(|h| {
+            let stays = shows_target(textures, shown, h.target);
+            if !stays {
+                spare.push(h.set);
+            }
+            stays
+        });
+        let missing = self.textures[0]
+            .as_ref()
+            .map(|m| m.image.view)
+            .expect("missing texture");
+        for i in 1..self.textures.len() as u32 {
+            if !shows_target(&self.textures, &self.shown[slot], i)
+                || self.hiding[slot].iter().any(|h| h.target == i)
+            {
+                continue;
+            }
+            let set = match self.spare_sets.pop() {
+                Some(set) => Some(set),
+                None if self.hiding_room > 0 => {
+                    let layouts = [self.layout];
+                    let info = vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.pool)
+                        .set_layouts(&layouts);
+                    // SAFETY: the pool was made with room for `hiding_room` more sets
+                    // of this layout; they are freed with it.
+                    let made = unsafe { self.gpu.device.allocate_descriptor_sets(&info) };
+                    self.hiding_room -= 1;
+                    made.ok().and_then(|sets| sets.first().copied())
+                }
+                None => None,
+            };
+            let Some(set) = set else {
+                if !self.hiding_refused {
+                    self.hiding_refused = true;
+                    eprintln!(
+                        "[gpu] the texture table shows more render targets than it can hide from the passes into them"
+                    );
+                }
+                break;
+            };
+            let copy = [vk::CopyDescriptorSet::default()
+                .src_set(self.sets[slot])
+                .src_binding(TEXTURE_BINDING)
+                .dst_set(set)
+                .dst_binding(TEXTURE_BINDING)
+                .descriptor_count(self.slots.capacity)];
+            let info = [vk::DescriptorImageInfo::default()
+                .image_view(missing)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let hide = [vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(TEXTURE_BINDING)
+                .dst_array_element(i)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&info)];
+            // SAFETY: as the writes of `flush_writes`: no command buffer uses `set` (a new
+            // one, or one whose last frames have finished) and none is recording with the
+            // frame's own, which is only read; every slot of that one holds a live view.
+            // Two calls: one call would make its writes before its copies.
+            unsafe {
+                self.gpu.device.update_descriptor_sets(&[], &copy);
+                self.gpu.device.update_descriptor_sets(&hide, &[]);
+            }
+            self.hiding[slot].push(Hiding { target: i, set });
+        }
     }
 
     /// Binds this frame's set at set 0 for graphics and compute.

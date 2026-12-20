@@ -13,7 +13,9 @@
 //!   blocks, pooled ranges) on the copy queue the GPU has and, if that is a transfer
 //!   queue, once more with every upload on the graphics queue;
 //! - the texture table filled to exhaustion and reloaded at 256 slots, on ordinary
-//!   descriptor sets and, where the GPU has them, on update-after-bind sets;
+//!   descriptor sets and, where the GPU has them, on update-after-bind sets; and at 128
+//!   slots as the fixed table a GPU without descriptor indexing gets, which every GPU
+//!   can make (the features are left off for the run);
 //! - the pipeline cache: a second launch of the same build must find the first one's.
 //!
 //! Each run's output goes to `target/fixtures/`, with the adapter report beside it.
@@ -246,6 +248,23 @@ fn run_inner(root: &Path, args: &[String]) -> Result<bool, String> {
             "skip texture table, 256 slots, update-after-bind sets: the adapter report gives {limit:?} such textures"
         );
     }
+    check(
+        "texture table, 128 slots, fixed sets",
+        launch(
+            &binary,
+            &o,
+            "table-fixed",
+            &o.seconds,
+            &[
+                "--exercise-textures",
+                "--exercise-colour",
+                "--texture-slots",
+                "128",
+                "--texture-table",
+                "fixed",
+            ],
+        ),
+    );
     // The same build twice: whatever the first launch found, the second finds its cache.
     let first = check(
         "pipeline cache, first launch",
