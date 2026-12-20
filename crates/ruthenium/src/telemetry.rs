@@ -225,6 +225,8 @@ pub struct SlowFrame {
     pub gpu_ns: u64,
     pub governor_ns: u64,
     pub acquire_ns: u64,
+    /// Holding the finished frame until the GPU had ended the one before (overlapping frames).
+    pub hold_ns: u64,
     pub begin_wait_ns: u64,
     /// CPU preparation before command recording (`events + game + gui + world_stage`).
     pub cpu_prep_ns: u64,
@@ -265,6 +267,7 @@ impl SlowFrame {
             gpu_ns: s.gpu_ns,
             governor_ns: s.phases[GOVERNOR],
             acquire_ns: s.phases[ACQUIRE],
+            hold_ns: s.phases[HOLD],
             begin_wait_ns: s.phases[BEGIN_WAIT],
             cpu_prep_ns,
             cpu_record_ns,
@@ -313,6 +316,7 @@ impl SlowFrame {
             "gpu_ms": self.gpu_ns as f64 / 1e6,
             "governor_ms": self.governor_ns as f64 / 1e6,
             "acquire_ms": self.acquire_ns as f64 / 1e6,
+            "hold_ms": self.hold_ns as f64 / 1e6,
             "begin_wait_ms": self.begin_wait_ns as f64 / 1e6,
             "cpu_prep_ms": self.cpu_prep_ns as f64 / 1e6,
             "cpu_record_ms": self.cpu_record_ns as f64 / 1e6,

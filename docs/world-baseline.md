@@ -794,6 +794,21 @@ How a frame is handed over is the driver's matter, and the two measured want opp
 
 On the Radeon 890M (its frames cross to the compositor on the NVIDIA GPU, so only the comparison counts): base 1179 → 1568 frames a second (1% low 701 → 872), crowd 580 → 723 (387 → 451). A frame ahead (`--frames-ahead 1`) reaches the same rates there with lower lows (768, 382) and input a GPU frame older. Other drivers hold the submit as on NVIDIA, which on both was at least as fast as not overlapping (Radeon: 1363 and 649); they are not measured.
 
+### Fullscreen on KWin
+
+Measured the same day at 2560×1600 fullscreen (`--fullscreen --any-drawable`, 20 s, the `base` scene unless said): KWin 6.8.4 never hands the window's buffers to the display itself. A watcher of the CRTC's framebuffer (`DRM_IOCTL_MODE_GETCRTC` in a loop) sees only the compositor's own two buffers, with Ruthenium or with Mesa's `eglgears_wayland -fullscreen`; the surface is opaque (XRGB8888, an opaque region over all of it) and the screen was not dimmed. So the compositor's copy stays in fullscreen too, and what the present mode asks for decides how often it is made:
+
+| Present mode | KWin composites a second | KWin's share of the GPU | base | crowd | fly |
+|---|---:|---:|---:|---:|---:|
+| IMMEDIATE (tearing asked for) | 1,400 to 1,800, one a frame shown | 20 to 70% | 2330 / 953 | 1365 / 671 | 1472 / 695 |
+| MAILBOX | 300, one a refresh | under 10% | 3745 / 1523 | 2207 / 844 | 2263 / 833 |
+
+With tearing every frame is copied by the compositor before it is shown, and that copy takes the GPU from the next frame: overlapping frames gain nothing in crowd and fly there (1351 → 1365, 1463 → 1472), since the frame is the GPU's and the copy's time. Tearing still shows the newest picture in the middle of a refresh, which MAILBOX does not; which of the two a player wants in fullscreen is theirs to choose (`--present-mode mailbox`, or KWin's "allow tearing in fullscreen" off), and the default is unchanged. On a compositor that scans a fullscreen window out directly the copy is gone in both modes; that is not measured here.
+
+What sets the 1% low on this desktop, with the frames overlapping. Records of the slow frames (`--slow-frame-ms 0.8 --slow-frames <file>`; a frame's hold is in them since) in the idle scene: 558 frames of 0.8 ms and more in 20 s, 28 a second, 528 of them with no game tick in them. Their own GPU time is the usual 0.128 ms; 0.65 ms of such a frame is the hold, so the GPU finished the frame before that late: it was another program's. Firefox was drawing on the desktop (a fifth of a core, a GPU context of its own) and KWin composed with it. At 3,400 to 3,900 frames a second 28 such frames are 0.7 to 0.8% of all, so the 1% lows of walk, fly and crowd (0.7 to 0.9 ms) are those frames; at 5,700 the 1% low falls among the compositor's 300 turns a second instead (0.42 to 0.49 ms). About once a second a frame waits 2.5 ms for a swapchain image. None of the three is the client's; a comparison of lows holds only within one session, variant beside variant.
+
+Tried and without effect: NVIDIA's sleep mode (`VK_NV_low_latency2`: low latency on or off, boost on or off, or never set) leaves the base scene at 5,693 to 5,784 frames a second and the crowd at 3,369 to 3,402, the lows within their spread.
+
 Two things found on the way. The wait for the start must sleep by the clock: `vkWaitSemaphores` with a 0.4 ms timeout came back on Mesa only when the frame was done, 1.3 ms later, and the overlap gained nothing. And at this run length the dig route ends in water, where the server's timing decides one tick: 3 of 19 runs, with the overlap and without, differ from the others from tick 268 on, and the bench then reports that the runs are not the same.
 
 ## Not measured yet
