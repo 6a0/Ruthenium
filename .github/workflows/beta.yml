@@ -1,0 +1,80 @@
+name: Beta build
+
+# Started by hand (Actions, "Run workflow", or `gh workflow run beta.yml`): the Windows
+# build a tester downloads, as this run's artifact. It is not signed, and no release is
+# made. The build is the one players would get: it installs itself when started with no
+# arguments and carries the exporter bundle.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  exporters:
+    name: Exporter bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      # Official jars, pinned by SHA-1, as build-time input only: they stay in
+      # git-ignored cache/ and are never cached or uploaded.
+      - run: cargo xtask fetch-compile-deps
+      # Fails if the bundle holds any class outside dev/ruthenium/.
+      - run: cargo xtask exporters --deps cache/compile-deps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruthenium-exporters
+          path: target/java/ruthenium-exporters.jar
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    name: Windows (x86-64)
+    runs-on: windows-2025
+    needs: exporters
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: ruthenium-exporters
+          path: target/java
+      - run: cargo build --release -p ruthenium --features ruthenium/self-install
+      - name: Check the binary for the dev-offline marker
+        run: |
+          if grep -q -a RUTHENIUM-DEV-OFFLINE-BUILD target/release/ruthenium.exe; then
+            echo "::error::the build contains the dev-offline login"
+            exit 1
+          fi
+      # The jar is stored uncompressed, so its entries' names can be read in the binary.
+      - name: Check the binary for the exporter bundle
+        run: |
+          if ! grep -q -a dev/ruthenium/exporters/Main.class target/release/ruthenium.exe; then
+            echo "::error::the build has no exporter bundle"
+            exit 1
+          fi
+      # With an argument it neither installs itself nor opens a window.
+      - name: Run it once
+        run: target/release/ruthenium.exe version
+      - name: Size and SHA-256
+        run: |
+          ls -l target/release/ruthenium.exe
+          sha256sum target/release/ruthenium.exe | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruthenium-windows-x86_64
+          path: target/release/ruthenium.exe
+          if-no-files-found: error
+          retention-days: 14
