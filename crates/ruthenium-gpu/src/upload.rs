@@ -1182,10 +1182,15 @@ impl UploadRing {
             .unwrap_or_else(|| panic!("no upload path for {:?}", dst.format));
         for (r, data) in regions {
             let mip = ImageRegion::whole_mip(dst.extent, r.mip);
+            // (Checked sums: a corner past `u32` must not come round to a place inside.)
             assert!(
                 r.mip < dst.mip_levels
-                    && r.x + r.width <= mip.width
-                    && r.y + r.height <= mip.height,
+                    && r.x
+                        .checked_add(r.width)
+                        .is_some_and(|right| right <= mip.width)
+                    && r.y
+                        .checked_add(r.height)
+                        .is_some_and(|bottom| bottom <= mip.height),
                 "{r:?} lies outside the image"
             );
             assert_eq!(

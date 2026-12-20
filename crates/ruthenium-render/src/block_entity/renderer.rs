@@ -1413,6 +1413,23 @@ impl DrawOrder {
         }
     }
 
+    /// Gives each of the `total` parts [`draw_order`] was given its place in the order
+    /// drawn: `drawn[place]` is the part's index. It uses up the cursors `draw_order` left
+    /// in `next`, so it is good for one pass. Every place is written through the list's own
+    /// bounds: a second pass, or cursors left by another list of parts, stops here with a
+    /// panic and writes nothing past the end.
+    fn scatter(&mut self, total: usize, drawn: &mut Vec<u32>) {
+        assert_eq!(self.of.len(), total, "the order is another list's");
+        drawn.clear();
+        drawn.resize(total, 0);
+        for (n, &batch_num) in self.of.iter().enumerate() {
+            let c = &mut self.next[batch_num as usize];
+            let at = *c as usize;
+            *c += 1;
+            drawn[at] = n as u32;
+        }
+    }
+
     #[cold]
     fn grow(&mut self) {
         let new_len = self.table.len() * 2;
@@ -13294,20 +13311,14 @@ impl BlockEntityRenderer {
                     let nearer_bit = run_nearer & 0x1000_0000;
                     if (run_nearer & 3) == 0 {
                         for (p, record) in plan_parts[s..e].iter().zip(dst.iter_mut()) {
-                            // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
-                            let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
-                            let light =
-                                unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
-                                    | nearer_bit;
+                            let t = &limbs[p.limb_idx as usize].0;
+                            let light = packed_lights[p.player_idx as usize] | nearer_bit;
                             write_part_raw(record, t, light, p.colour, p.texture, 0);
                         }
                     } else if (run_nearer & 1) == 0 {
                         for (p, record) in plan_parts[s..e].iter().zip(dst.iter_mut()) {
-                            // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
-                            let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
-                            let light =
-                                unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
-                                    | nearer_bit;
+                            let t = &limbs[p.limb_idx as usize].0;
+                            let light = packed_lights[p.player_idx as usize] | nearer_bit;
                             write_part_raw(
                                 record,
                                 t,
@@ -13319,10 +13330,9 @@ impl BlockEntityRenderer {
                         }
                     } else {
                         for (p, record) in plan_parts[s..e].iter().zip(dst.iter_mut()) {
-                            let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
-                            let light =
-                                unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
-                                    | (u32::from(p.flags & 2) << 27);
+                            let t = &limbs[p.limb_idx as usize].0;
+                            let light = packed_lights[p.player_idx as usize]
+                                | (u32::from(p.flags & 2) << 27);
                             write_part_raw(
                                 record,
                                 t,
@@ -13368,18 +13378,14 @@ impl BlockEntityRenderer {
                 let nearer_bit = run_nearer & 0x1000_0000;
                 if (run_nearer & 3) == 0 {
                     for (p, record) in plan_parts[start..end].iter().zip(dst_slice.iter_mut()) {
-                        // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
-                        let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
-                        let light = unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
-                            | nearer_bit;
+                        let t = &limbs[p.limb_idx as usize].0;
+                        let light = packed_lights[p.player_idx as usize] | nearer_bit;
                         write_part_raw(record, t, light, p.colour, p.texture, overlay_base);
                     }
                 } else if (run_nearer & 1) == 0 {
                     for (p, record) in plan_parts[start..end].iter().zip(dst_slice.iter_mut()) {
-                        // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
-                        let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
-                        let light = unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
-                            | nearer_bit;
+                        let t = &limbs[p.limb_idx as usize].0;
+                        let light = packed_lights[p.player_idx as usize] | nearer_bit;
                         write_part_raw(
                             record,
                             t,
@@ -13391,10 +13397,9 @@ impl BlockEntityRenderer {
                     }
                 } else {
                     for (p, record) in plan_parts[start..end].iter().zip(dst_slice.iter_mut()) {
-                        // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
-                        let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
-                        let light = unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
-                            | (u32::from(p.flags & 2) << 27);
+                        let t = &limbs[p.limb_idx as usize].0;
+                        let light =
+                            packed_lights[p.player_idx as usize] | (u32::from(p.flags & 2) << 27);
                         write_part_raw(
                             record,
                             t,
@@ -13535,8 +13540,7 @@ impl BlockEntityRenderer {
                         .zip(&packed_lights[s..e])
                         .zip(&mut block_records[s..e])
                     {
-                        // SAFETY: pure-banner run guarantees `p.banner_idx < banner_xforms.len()`.
-                        let t = &unsafe { banner_xforms.get_unchecked(p.banner_idx as usize) }.0;
+                        let t = &banner_xforms[p.banner_idx as usize].0;
                         write_part_raw(rec, t, packed_light, p.colour, p.texture, 0);
                     }
                 } else {
@@ -13563,21 +13567,8 @@ impl BlockEntityRenderer {
 
         // 3. Stream residual dynamic `self.instances` (held items, mobs, player skulls, etc.).
         if inst_count > 0 {
-            let total = self.instances.len();
-            if self.drawn.capacity() < total {
-                self.drawn.reserve(total - self.drawn.len());
-            }
-            let drawn_ptr = self.drawn.as_mut_ptr();
-            let cursors = self.draw_order.next.as_mut_slice();
-            for (n, &batch_num) in self.draw_order.of.iter().enumerate() {
-                let c = &mut cursors[batch_num as usize];
-                let at = *c as usize;
-                *c = (at + 1) as u32;
-                // SAFETY: `at < total <= self.drawn.capacity()` and every `at` is written once.
-                unsafe { drawn_ptr.add(at).write(n as u32) };
-            }
-            // SAFETY: all `total` elements initialized above.
-            unsafe { self.drawn.set_len(total) };
+            self.draw_order
+                .scatter(self.instances.len(), &mut self.drawn);
             let instances = self.instances.as_slice();
             let drawn = &self.drawn[..inst_count];
             let inst_records = &mut records[inst_base..inst_base + inst_count];
@@ -13598,8 +13589,8 @@ impl BlockEntityRenderer {
                         0
                     };
                     for (k, record) in inst_records[start..end].iter_mut().enumerate() {
-                        let part = unsafe { *drawn.get_unchecked(start + k) } as usize;
-                        let inst = unsafe { instances.get_unchecked(part) };
+                        let part = drawn[start + k] as usize;
+                        let inst = &instances[part];
                         let raw_light = inst.light;
                         let packed_light = if raw_light == last_raw_light {
                             last_packed_light
@@ -13613,8 +13604,8 @@ impl BlockEntityRenderer {
                     }
                 } else {
                     for (k, record) in inst_records[start..end].iter_mut().enumerate() {
-                        let part = unsafe { *drawn.get_unchecked(start + k) } as usize;
-                        let inst = unsafe { instances.get_unchecked(part) };
+                        let part = drawn[start + k] as usize;
+                        let inst = &instances[part];
                         let (raw_light, overlay_hi) = if let Some(bits) = inst.glint.scroll_bits() {
                             (inst.light | LIGHT_UV_SCROLL, bits)
                         } else {
@@ -13935,21 +13926,8 @@ impl BlockEntityRenderer {
         // Scatter instance indices into `self.drawn` without zero-filling, then stream
         // `MODEL_PART` records directly into WC/BAR `FrameData` in sequential output order
         // (zero intermediate 543 KB copy!) with software prefetching on `self.instances`.
-        let total = self.instances.len();
-        if self.drawn.capacity() < total {
-            self.drawn.reserve(total - self.drawn.len());
-        }
-        let drawn_ptr = self.drawn.as_mut_ptr();
-        let cursors = self.draw_order.next.as_mut_slice();
-        for (n, &batch_num) in self.draw_order.of.iter().enumerate() {
-            let c = &mut cursors[batch_num as usize];
-            let at = *c as usize;
-            *c = (at + 1) as u32;
-            // SAFETY: `at < total <= self.drawn.capacity()` and every `at` is written once.
-            unsafe { drawn_ptr.add(at).write(n as u32) };
-        }
-        // SAFETY: all `total` elements of `self.drawn` were initialized above.
-        unsafe { self.drawn.set_len(total) };
+        self.draw_order
+            .scatter(self.instances.len(), &mut self.drawn);
         let records = bytes.as_chunks_mut::<PART_BYTES>().0;
         let lightmap_rgb = &self.lightmap_rgb;
         let instances = self.instances.as_slice();
@@ -13976,20 +13954,20 @@ impl BlockEntityRenderer {
                     let idx = start + k;
                     #[cfg(target_arch = "x86_64")]
                     if idx + PREFETCH_AHEAD < count {
-                        let next_idx =
-                            unsafe { *drawn.get_unchecked(idx + PREFETCH_AHEAD) } as usize;
-                        // SAFETY: `next_idx < instances.len()` and `_mm_prefetch` is a hint only.
+                        let next_idx = drawn[idx + PREFETCH_AHEAD] as usize;
+                        // SAFETY: a prefetch is a hint and reads nothing, whatever the address (the
+                        // pointers are made without the promise that they lie in the list).
                         unsafe {
-                            let ptr = instances.as_ptr().add(next_idx).cast::<i8>();
+                            let ptr = instances.as_ptr().wrapping_add(next_idx).cast::<i8>();
                             std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
                             std::arch::x86_64::_mm_prefetch(
-                                ptr.add(64),
+                                ptr.wrapping_add(64),
                                 std::arch::x86_64::_MM_HINT_T0,
                             );
                         }
                     }
-                    let part = unsafe { *drawn.get_unchecked(idx) } as usize;
-                    let inst = unsafe { instances.get_unchecked(part) };
+                    let part = drawn[idx] as usize;
+                    let inst = &instances[part];
                     let raw_light = inst.light;
                     let packed_light = if raw_light == last_raw_light {
                         last_packed_light
@@ -14006,20 +13984,20 @@ impl BlockEntityRenderer {
                     let idx = start + k;
                     #[cfg(target_arch = "x86_64")]
                     if idx + PREFETCH_AHEAD < count {
-                        let next_idx =
-                            unsafe { *drawn.get_unchecked(idx + PREFETCH_AHEAD) } as usize;
-                        // SAFETY: `next_idx < instances.len()` and `_mm_prefetch` is a hint only.
+                        let next_idx = drawn[idx + PREFETCH_AHEAD] as usize;
+                        // SAFETY: a prefetch is a hint and reads nothing, whatever the address (the
+                        // pointers are made without the promise that they lie in the list).
                         unsafe {
-                            let ptr = instances.as_ptr().add(next_idx).cast::<i8>();
+                            let ptr = instances.as_ptr().wrapping_add(next_idx).cast::<i8>();
                             std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
                             std::arch::x86_64::_mm_prefetch(
-                                ptr.add(64),
+                                ptr.wrapping_add(64),
                                 std::arch::x86_64::_MM_HINT_T0,
                             );
                         }
                     }
-                    let part = unsafe { *drawn.get_unchecked(idx) } as usize;
-                    let inst = unsafe { instances.get_unchecked(part) };
+                    let part = drawn[idx] as usize;
+                    let inst = &instances[part];
                     let (raw_light, overlay_hi) = if let Some(bits) = inst.glint.scroll_bits() {
                         (inst.light | LIGHT_UV_SCROLL, bits)
                     } else {
@@ -17470,6 +17448,75 @@ mod tests {
         };
         assert!(overlay_last(1));
         assert!(!overlay_last(0));
+    }
+
+    /// The order's cursors are good for one pass over the parts it was made from: the pass
+    /// gives every part one place, each run holding its own batch's parts.
+    #[test]
+    fn parts_are_placed_once_in_their_runs() {
+        let part = |place: u32| Instance {
+            batch: (CUTOUT_FACES, place, 12),
+            quads: 6,
+            transform: Affine::IDENTITY,
+            light: 0,
+            colour: WHITE,
+            texture: TextureId::MISSING,
+            hurt: false,
+            glint: Glint::None,
+            source: 0,
+        };
+        let instances = [part(2), part(0), part(1), part(0), part(2), part(2)];
+        let mut work = DrawOrder::default();
+        draw_order(&instances, &mut work, true);
+        let mut drawn = vec![9; 2];
+        work.scatter(instances.len(), &mut drawn);
+        assert_eq!(drawn, [1, 3, 2, 0, 4, 5]);
+        let runs: Vec<(u32, u32)> = work.runs.iter().map(|r| (r.1, r.2)).collect();
+        assert_eq!(runs, [(0, 2), (2, 1), (3, 3)]);
+    }
+
+    /// A second pass with the cursors the first used up would place parts past the end of
+    /// the list; so would an order made from a longer list. Both stop instead.
+    #[test]
+    #[should_panic]
+    fn a_second_pass_over_used_cursors_stops() {
+        let part = |place: u32| Instance {
+            batch: (CUTOUT_FACES, place, 12),
+            quads: 6,
+            transform: Affine::IDENTITY,
+            light: 0,
+            colour: WHITE,
+            texture: TextureId::MISSING,
+            hurt: false,
+            glint: Glint::None,
+            source: 0,
+        };
+        let instances = [part(0), part(1), part(1)];
+        let mut work = DrawOrder::default();
+        draw_order(&instances, &mut work, true);
+        let mut drawn = Vec::new();
+        work.scatter(instances.len(), &mut drawn);
+        work.scatter(instances.len(), &mut drawn);
+    }
+
+    #[test]
+    #[should_panic(expected = "another list's")]
+    fn an_order_made_from_another_list_stops() {
+        let part = |place: u32| Instance {
+            batch: (CUTOUT_FACES, place, 12),
+            quads: 6,
+            transform: Affine::IDENTITY,
+            light: 0,
+            colour: WHITE,
+            texture: TextureId::MISSING,
+            hurt: false,
+            glint: Glint::None,
+            source: 0,
+        };
+        let instances = [part(0), part(1), part(1)];
+        let mut work = DrawOrder::default();
+        draw_order(&instances, &mut work, true);
+        work.scatter(2, &mut Vec::new());
     }
 
     /// Two heads of one item with other data are two items on an armour stand's head.
