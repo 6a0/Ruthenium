@@ -79,7 +79,8 @@ With no command, opens the game window. Options:
   --occlusion-probe <s>  every <s> seconds a frame draws the terrain alone, and how
                          many of the sections drawn its depths hide is printed,
                          with those a frame that leaves sections out
-                         (--terrain-occlusion) left out wrongly (development)
+                         (--terrain-occlusion) left out wrongly: the run fails
+                         if there were any (development)
   --frames-ahead <0|1>   frames the GPU may still be working on when the next one
                          samples input (default: 0 without VSync, 1 with it)
   --overlap <on|off>     without VSync and no frame ahead: record a frame while the

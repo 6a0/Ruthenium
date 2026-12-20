@@ -28,9 +28,6 @@ pub static CULL_BOX_FRAG: Spirv = crate::spirv!("cull_box.frag");
 /// `glsl/cull_box.vert`
 pub static CULL_BOX_VERT: Spirv = crate::spirv!("cull_box.vert");
 
-/// `glsl/cull_box_vote.frag`
-pub static CULL_BOX_VOTE_FRAG: Spirv = crate::spirv!("cull_box_vote.frag");
-
 /// `glsl/cull_write.vert`
 pub static CULL_WRITE_VERT: Spirv = crate::spirv!("cull_write.vert");
 
@@ -431,7 +428,6 @@ pub static ALL: &[&Spirv] = &[
     &CRACK_VERT,
     &CULL_BOX_FRAG,
     &CULL_BOX_VERT,
-    &CULL_BOX_VOTE_FRAG,
     &CULL_WRITE_VERT,
     &GUI_FRAG,
     &GUI_VERT,

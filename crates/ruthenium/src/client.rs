@@ -1497,6 +1497,8 @@ fn run_inner(
     let mut fullscreen_pending: Option<(bool, Instant)> = None;
     // When the occlusion probe last asked for a frame.
     let mut probed_at: Option<Instant> = None;
+    // The sections its reports found left out though they were in view: the run fails.
+    let mut wrongly_hidden = 0u64;
     if applied.fullscreen {
         window.set_fullscreen(true);
         fullscreen_pending = Some((true, Instant::now()));
@@ -2293,6 +2295,9 @@ fn run_inner(
             }
             if let Some(report) = renderer.take_occlusion_report()? {
                 eprintln!("[ruthenium] occlusion probe: {report}");
+                if let Some((_, wrongly)) = report.gpu {
+                    wrongly_hidden += u64::from(wrongly.sections);
+                }
             }
         }
         if std::mem::take(&mut toggle_overlay) {
@@ -3151,6 +3156,12 @@ fn run_inner(
     let validation = ruthenium_gpu::validation_messages();
     if validation > 0 {
         eprintln!("[ruthenium] {validation} Vulkan validation message(s)");
+        failed = true;
+    }
+    if wrongly_hidden > 0 {
+        eprintln!(
+            "[ruthenium] the occlusion probe found sections left out that were in view, {wrongly_hidden} time(s)"
+        );
         failed = true;
     }
     Ok(if failed {

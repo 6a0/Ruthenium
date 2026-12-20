@@ -1809,19 +1809,18 @@ impl PipelineId {
 }
 
 /// Descriptions of every pipeline, indexed by [`PipelineId::index`], with terrain
-/// vertex shader specialization and subgroup-vote occlusion tailored to the active GPU.
-pub fn descs_for(
-    use_terrain_lightmap_lut: bool,
-    fragment_subgroup_vote: bool,
-) -> [GraphicsDesc; PipelineId::ALL.len()] {
+/// vertex shader specialization tailored to the active GPU.
+///
+/// (The boxes of the occlusion test are shaded by `cull_box.frag` on every GPU. A
+/// variant that let one fragment of a subgroup write for all of it hid sections that
+/// were in view: the one elected can be a fragment the depth test left out, whose
+/// write is not made. It saved nothing that could be measured.)
+pub fn descs_for(use_terrain_lightmap_lut: bool) -> [GraphicsDesc; PipelineId::ALL.len()] {
     let lut = u32::from(use_terrain_lightmap_lut);
     PipelineId::ALL.map(|id| {
         let mut d = id.desc();
         if id.terrain_stages().is_some() {
             d.vertex_spec0 = Some(lut);
-        }
-        if id == PipelineId::CullBox && fragment_subgroup_vote {
-            d.fragment = shaders::CULL_BOX_VOTE_FRAG.words();
         }
         d
     })
@@ -1830,7 +1829,7 @@ pub fn descs_for(
 /// Descriptions of every pipeline, indexed by [`PipelineId::index`].
 #[cfg(test)]
 pub fn descs() -> [GraphicsDesc; PipelineId::ALL.len()] {
-    descs_for(false, false)
+    descs_for(false)
 }
 
 #[cfg(test)]

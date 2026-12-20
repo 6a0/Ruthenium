@@ -1304,8 +1304,7 @@ impl Renderer {
         )?;
         let use_terrain_lightmap_lut =
             gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
-        let descs =
-            pipelines::descs_for(use_terrain_lightmap_lut, gpu.caps().fragment_subgroup_vote);
+        let descs = pipelines::descs_for(use_terrain_lightmap_lut);
         let interface = ruthenium_gpu::interface_hash(&descs, &textures);
         let mut cache = PipelineCache::open(gpu.clone(), cache_dir, interface)?;
         let occlusion_ready = occlusion.usable();
@@ -3229,8 +3228,7 @@ impl Renderer {
         let gpu = self.frames.gpu().clone();
         let use_terrain_lightmap_lut =
             gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
-        let descs =
-            pipelines::descs_for(use_terrain_lightmap_lut, gpu.caps().fragment_subgroup_vote);
+        let descs = pipelines::descs_for(use_terrain_lightmap_lut);
         let (pipelines, built) = if self.pipelines.all_built() {
             (
                 Pipelines::build(gpu, &mut self.cache, &self.layout, &descs, format)?,

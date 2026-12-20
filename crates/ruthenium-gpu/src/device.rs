@@ -299,8 +299,6 @@ pub struct DeviceCaps {
     pub optional: OptionalFeatures,
     /// `maxSamplerAnisotropy` (meaningful with [`OptionalFeatures::sampler_anisotropy`]).
     pub max_sampler_anisotropy: f32,
-    /// `VK_SUBGROUP_FEATURE_VOTE_BIT` in fragment shaders (Vulkan 1.1+ subgroup ballot/vote).
-    pub fragment_subgroup_vote: bool,
 }
 
 /// The logical device, its graphics queue and the window surface. Shared (`Arc`) by
@@ -1036,11 +1034,9 @@ fn evaluate(
     let raw = &instance.raw;
     let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
     let mut indexing = vk::PhysicalDeviceDescriptorIndexingProperties::default();
-    let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
     let mut props2 = vk::PhysicalDeviceProperties2::default()
         .push(&mut driver_props)
-        .push(&mut indexing)
-        .push(&mut subgroup_props);
+        .push(&mut indexing);
     // SAFETY: the instance is at least 1.2 (checked at creation); the chain is valid.
     unsafe { raw.get_physical_device_properties2(pd, &mut props2) };
     let props = props2.properties;
@@ -1267,12 +1263,6 @@ fn evaluate(
         anti_lag,
         optional: OptionalFeatures::of(&features),
         max_sampler_anisotropy: props.limits.max_sampler_anisotropy,
-        fragment_subgroup_vote: subgroup_props
-            .supported_stages
-            .contains(vk::ShaderStageFlags::FRAGMENT)
-            && subgroup_props
-                .supported_operations
-                .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::VOTE),
     };
     Ok(Candidate {
         physical: pd,
