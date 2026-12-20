@@ -39,7 +39,7 @@ cargo xtask bench ab                          # compare HEAD with the working tr
 cargo xtask fixtures                          # the renderer's own checks, one short run each (needs a display)
 ```
 
-On macOS, `cargo xtask bundle` builds `target/bundle/Ruthenium.app` with a pinned MoltenVK inside (downloaded once into the git-ignored `cache/`, checked by SHA-256), so the app needs no Vulkan SDK.
+On macOS, `cargo xtask bundle` builds `target/bundle/Ruthenium.app` with a pinned MoltenVK inside (downloaded once into the git-ignored `cache/`, checked by SHA-256), so the app needs no Vulkan SDK. It is signed ad hoc; `--sign "Developer ID Application: …"` signs it with that identity and the hardened runtime instead. Releases carry a universal build for Apple silicon and Intel Macs ([docs/releasing.md](docs/releasing.md)).
 
 Shaders are GLSL in `crates/ruthenium-shaders/glsl`, compiled to SPIR-V that is committed, so building needs no shader compiler. After editing a shader, run `cargo xtask shaders`. It uses the `glslc` of a pinned Vulkan SDK release: on Linux x86-64 it is downloaded once into the git-ignored `cache/`; elsewhere, install that SDK and pass `--glslc <path>`. CI fails if the committed SPIR-V differs from what that compiler produces.
 
