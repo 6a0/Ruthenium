@@ -51,6 +51,12 @@ lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
 
+# A resource pack's numbers reach this crate's arithmetic (zip offsets, picture and atlas
+# sizes, frame and quad counts). A sum that goes past its type stops the load there, as it
+# does in a debug build, instead of carrying on with the wrapped value.
+[profile.release.package.ruthenium-assets]
+overflow-checks = true
+
 # ash master has the Vulkan 1.4.3xx extensions crates.io 0.38 lacks (present_id2/wait2,
 # present_timing, anti_lag). Patched so gpu-allocator links the same ash.
 [patch.crates-io]
