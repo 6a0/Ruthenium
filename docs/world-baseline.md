@@ -565,6 +565,20 @@ Latency is from the frame in which the render thread learns of a change to the f
 - **Fragmentation.** Every allocation that found no room did so with enough free bytes in total, spread over pages in pieces too small for it, and each made the pool add a page. In flight the pool added 55 pages of 4 MiB and released 6. Ranges are never moved.
 - **Against the targets** of 600 MB of RSS and 300 MB of GPU memory at this view distance: 357 MiB and 272 MiB at most. The vanilla client's runs took 4.9 GiB and 783 MiB.
 
+### Holes in the sea
+
+The same flight showed single pixels of sky or of seabed in the sea, others in every frame, and these were not the occlusion test's. Flat water is merged: a section of open sea was one quad of 16 by 16 blocks, and beside it lay smaller rectangles and single blocks, whose corners fell in the middle of its long edge. Triangles fill without a gap only where they share both ends of an edge; a corner that merely lies on another's edge is not exactly on it once both are rounded to the screen, and a pixel between them can belong to neither. In five still pictures at 12 chunks, 2 to 74 pixels differed by more than 40 levels from the same picture with nothing merged (`c12-*` under `cache/bench/results/opt-2026-12-20`).
+
+A merged rectangle is now a fan around a point inside it with a corner at every block of its edge, one quad for every two blocks of the edge (32 for a section of sea, where the blocks were 256): every edge is one the neighbours have too, in this section and the next, whatever they were merged into. The same five pictures: no such pixel. Most of what the merging gave remains (RTX 5070 and Radeon 890M, one 20 s run each):
+
+| | fly, RTX | base, RTX | fly, Radeon | base, Radeon |
+|---|---|---|---|---|
+| nothing merged | 2,820 (GPU 0.220 ms) | 4,260 | 817 (GPU 1.085 ms) | 1,280 |
+| one quad a rectangle, with the holes | 3,104 (0.195) | 4,334 | 877 (1.006) | 1,312 |
+| fans | 2,996 (0.203) | 4,303 | 860 (1.030) | 1,305 |
+
+What still differs from the picture with nothing merged is the sampling where two blocks of water meet (a few hundred pixels by 13 to 40 levels, as before), not holes.
+
 ### Farther than 12 chunks
 
 The terrain's buffers were planned for 12 chunks (108 MiB, meshes left out at twice that) whatever the render distance: at 24 chunks 2,531 meshes found no room in the base scene (208 MiB of pages, full), and those sections were missing from the picture. The plan now follows the columns in view (415 MiB at 24 chunks, 730 at 32; as before up to 12), with meshes left out at twice it or at half the GPU's own memory, whichever is less. At 24 chunks on 2026-12-20 (RTX 5070, `--view-distance 24`, one 20 s run each): base 3,522 frames a second with 304 MiB of pages, the flight 1,574 with 368 MiB, no mesh left out. The flight there is no longer the GPU's alone: the main thread's work is 0.265 ms a frame against 0.415 ms of GPU time, 0.174 ms of it the terrain's draw (1,440 sections of 5,900 tested, every frame anew while the camera moves), and the 64 slowest frames are mostly the main thread's (1.5 to 4.7 ms).

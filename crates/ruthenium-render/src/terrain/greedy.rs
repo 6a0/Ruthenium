@@ -6,6 +6,9 @@
 //! are merged into larger `W × H` rectangles (`W, H in 1..=16`). Merged quads keep the
 //! exact same 16-byte vertex format by encoding `(sprite_x >> 1) | (tile_u << 11)` and
 //! `(sprite_y >> 1) | (tile_v << 11)` in `a_uv`, drawn by `TERRAIN_MERGED` pipelines.
+//!
+//! Water's rectangles are not drawn as one quad each but as fans with a corner at every
+//! block of their edge ([`emit_water_fan`]): a long edge beside shorter ones leaves holes.
 
 use crate::terrain_vertex::{POSITION_BIAS, POSITION_SCALE, VERTEX_BYTES};
 
@@ -229,6 +232,31 @@ fn emit_merged_quad(
     h: u16,
     key: MergeKey,
 ) {
+    let corners: [(u16, u16); 4] = if sign > 0 {
+        [(0, 0), (w, 0), (w, h), (0, h)]
+    } else {
+        [(0, 0), (0, h), (w, h), (w, 0)]
+    };
+    emit_merged_points(out, axis, plane_code, u0, v0, w, h, corners, key);
+}
+
+/// Emits one 64-byte quad of the merged kind whose four corners are any four points of the
+/// rectangle `[u0..u0+w] × [v0..v0+h]` on `plane_code`, each given as its distance from the
+/// rectangle's origin. A corner's place in the tiled sprite follows from its place in the
+/// rectangle, so every quad cut out of one rectangle shows the same picture as the
+/// rectangle whole.
+#[allow(clippy::too_many_arguments)]
+fn emit_merged_points(
+    out: &mut Vec<u8>,
+    axis: usize,
+    plane_code: u16,
+    u0: u16,
+    v0: u16,
+    w: u16,
+    h: u16,
+    points: [(u16, u16); 4],
+    key: MergeKey,
+) {
     let (u_axis, v_axis) = ((axis + 1) % 3, (axis + 2) % 3);
     let sx_half = (key.sprite_orient & 0x7FF) as u16;
     let sy_half = ((key.sprite_orient >> 11) & 0x7FF) as u16;
@@ -236,27 +264,21 @@ fn emit_merged_quad(
     let swap = (orient & 1) != 0;
     let flip_u = (orient & 2) != 0;
     let flip_v = (orient & 4) != 0;
-
-    let corners: [(u16, u16); 4] = if sign > 0 {
-        [(0, 0), (1, 0), (1, 1), (0, 1)]
-    } else {
-        [(0, 0), (0, 1), (1, 1), (1, 0)]
-    };
     let mut quad = [0u8; QUAD_BYTES];
-    for (k, (cu, cv)) in corners.into_iter().enumerate() {
+    for (k, (du, dv)) in points.into_iter().enumerate() {
         let mut p = [0u16; 3];
         p[axis] = plane_code;
-        p[u_axis] = ORIGIN_CODE + (u0 + cu * w) * BLOCK_CODE;
-        p[v_axis] = ORIGIN_CODE + (v0 + cv * h) * BLOCK_CODE;
+        p[u_axis] = ORIGIN_CODE + (u0 + du) * BLOCK_CODE;
+        p[v_axis] = ORIGIN_CODE + (v0 + dv) * BLOCK_CODE;
         let (tile_u, tile_v) = if !swap {
             (
-                if !flip_u { cu * w } else { (1 - cu) * w },
-                if !flip_v { cv * h } else { (1 - cv) * h },
+                if !flip_u { du } else { w - du },
+                if !flip_v { dv } else { h - dv },
             )
         } else {
             (
-                if !flip_u { cv * h } else { (1 - cv) * h },
-                if !flip_v { cu * w } else { (1 - cu) * w },
+                if !flip_u { dv } else { h - dv },
+                if !flip_v { du } else { w - du },
             )
         };
         let uv_x = sx_half | (tile_u << 11);
@@ -271,6 +293,76 @@ fn emit_merged_quad(
         write_u16(&mut quad, base + 14, uv_y);
     }
     out.extend_from_slice(&quad);
+}
+
+/// Whether a rectangle of water is worth cutting into a fan (see [`emit_water_fan`]): the
+/// fan has one quad for every two blocks of the rectangle's edge, so it is fewer quads than
+/// the blocks themselves from 2 × 3 on, and never for a row of single blocks.
+fn fan_pays(w: usize, h: usize) -> bool {
+    w >= 2 && h >= 2 && w + h < w * h
+}
+
+/// Emits a rectangle of flat water, `[u0..u0+w] × [v0..v0+h]` on `plane_code`, as a fan
+/// around a point inside it, with a corner at every block along its edge: `w + h` quads.
+///
+/// One quad over the whole rectangle would be fewer, and leaves holes. Beside a merged
+/// rectangle lie smaller ones and single blocks, in this section and in the next, whose
+/// corners fall in the middle of its long edge. The GPU fills two triangles without a gap
+/// only where they share both ends of an edge: a corner that merely lies on another
+/// triangle's edge is not exactly on it once both are rounded to the screen, and now and
+/// then a pixel between them belongs to neither. That showed as single pixels of sky or of
+/// seabed in the sea, others in every frame. With a corner at every block, every edge here
+/// is one that the neighbours have too, whatever they are.
+#[allow(clippy::too_many_arguments)]
+fn emit_water_fan(
+    verts: &mut Vec<u8>,
+    centres: &mut Vec<[f32; 3]>,
+    sides: &mut Vec<u8>,
+    plane_code: u16,
+    y_blocks: f32,
+    (u0, v0): (u16, u16),
+    (w, h): (u16, u16),
+    key: MergeKey,
+) {
+    // Around the edge in the order of a quad's corners: (0, 0), (w, 0), (w, h), (0, h).
+    let around = |i: u16| -> (u16, u16) {
+        let i = i % (2 * (w + h));
+        if i < w {
+            (i, 0)
+        } else if i < w + h {
+            (w, i - w)
+        } else if i < 2 * w + h {
+            (2 * w + h - i, h)
+        } else {
+            (0, 2 * (w + h) - i)
+        }
+    };
+    let middle = (w / 2, h / 2);
+    for i in (0..2 * (w + h)).step_by(2) {
+        // The two triangles of a quad are its corners 0, 1, 2 and 2, 3, 0: both hold the
+        // middle and one block of the edge.
+        let points = [
+            around(i),
+            around(i + 1),
+            middle,
+            around(i + 2 * (w + h) - 1),
+        ];
+        emit_merged_points(verts, 1, plane_code, u0, v0, w, h, points, key);
+        let (lo, hi) = points
+            .iter()
+            .fold(((u16::MAX, u16::MAX), (0, 0)), |(lo, hi), p| {
+                (
+                    (lo.0.min(p.0), lo.1.min(p.1)),
+                    (hi.0.max(p.0), hi.1.max(p.1)),
+                )
+            });
+        // For `axis = 1` (UP), `u_axis = 2` (Z), `v_axis = 0` (X).
+        centres.push(sort::centre(
+            [f32::from(v0 + lo.1), y_blocks, f32::from(u0 + lo.0)],
+            [f32::from(v0 + hi.1), y_blocks, f32::from(u0 + hi.0)],
+        ));
+        sides.push(key.side);
+    }
 }
 
 /// Reusable scratch storage for greedy merging on a mesh worker thread (zero per-section
@@ -493,23 +585,41 @@ impl MergeScratch {
                             grid[row + u0 + du] = None;
                         }
                     }
-                    // For `axis = 1` (UP), `u_axis = 2` (Z), `v_axis = 0` (X).
-                    emit_merged_quad(
-                        &mut self.water_verts,
-                        1,
-                        1,
-                        plane_code,
-                        u0 as u16,
-                        v0 as u16,
-                        w as u16,
-                        h as u16,
-                        key,
-                    );
-                    self.water_centres.push(sort::centre(
-                        [v0 as f32, y_blocks, u0 as f32],
-                        [(v0 + h) as f32, y_blocks, (u0 + w) as f32],
-                    ));
-                    self.water_sides.push(key.side);
+                    if fan_pays(w, h) {
+                        emit_water_fan(
+                            &mut self.water_verts,
+                            &mut self.water_centres,
+                            &mut self.water_sides,
+                            plane_code,
+                            y_blocks,
+                            (u0 as u16, v0 as u16),
+                            (w as u16, h as u16),
+                            key,
+                        );
+                    } else {
+                        // Too narrow for a fan: its blocks one by one, as they came.
+                        for (cu, cv) in
+                            (0..w).flat_map(|du| (0..h).map(move |dv| (u0 + du, v0 + dv)))
+                        {
+                            emit_merged_quad(
+                                &mut self.water_verts,
+                                1,
+                                1,
+                                plane_code,
+                                cu as u16,
+                                cv as u16,
+                                1,
+                                1,
+                                key,
+                            );
+                            // For `axis = 1` (UP), `u_axis = 2` (Z), `v_axis = 0` (X).
+                            self.water_centres.push(sort::centre(
+                                [cv as f32, y_blocks, cu as f32],
+                                [(cv + 1) as f32, y_blocks, (cu + 1) as f32],
+                            ));
+                            self.water_sides.push(key.side);
+                        }
+                    }
                     u0 += w;
                 }
             }
@@ -629,35 +739,215 @@ mod tests {
         assert_eq!((max_tu, max_tv), (4, 3));
     }
 
-    #[test]
-    fn merges_flat_16x16_ocean_water_into_single_quad() {
-        let level = 14.0 + 8.0_f32 / 9.0 - 0.001;
+    const LEVEL: f32 = 14.0 + 8.0_f32 / 9.0 - 0.001;
+
+    /// The section's flat water over the blocks `wet` says are water, merged.
+    fn merged_water(wet: impl Fn(u16, u16) -> bool) -> (bool, Vec<u8>, Vec<[f32; 3]>, Vec<u8>) {
+        merged_water_laid(wet, false)
+    }
+
+    /// The same with the sprite as `make_up_quad` lays it, or `turned`: its two axes
+    /// exchanged.
+    fn merged_water_laid(
+        wet: impl Fn(u16, u16) -> bool,
+        turned: bool,
+    ) -> (bool, Vec<u8>, Vec<[f32; 3]>, Vec<u8>) {
         let mut translucent = Vec::new();
         let mut centres = Vec::new();
         let mut sides = Vec::new();
         let side = sort::side_of(1, 14);
         for x in 0..16 {
             for z in 0..16 {
-                translucent.extend_from_slice(&make_up_quad(
-                    x,
-                    level,
-                    z,
-                    128,
-                    256,
-                    0,
-                    240,
-                    [63, 118, 228, 255],
-                ));
-                centres.push([f32::from(x) + 0.5, level, f32::from(z) + 0.5]);
+                if !wet(x, z) {
+                    continue;
+                }
+                let mut quad = make_up_quad(x, LEVEL, z, 128, 256, 0, 240, [63, 118, 228, 255]);
+                if turned {
+                    // The corners (x0, z1) and (x1, z0) take each other's place in the sprite.
+                    let (first, third) = (VERTEX_BYTES + 12, 3 * VERTEX_BYTES + 12);
+                    for k in 0..4 {
+                        quad.swap(first + k, third + k);
+                    }
+                }
+                translucent.extend_from_slice(&quad);
+                centres.push([f32::from(x) + 0.5, LEVEL, f32::from(z) + 0.5]);
                 sides.push(side);
             }
         }
         let mut scratch = MergeScratch::default();
-        assert!(scratch.merge_translucent_water(&mut translucent, &mut centres, &mut sides));
-        assert_eq!(translucent.len(), QUAD_BYTES);
-        assert_eq!(centres.len(), 1);
-        assert_eq!(sides, vec![side]);
-        assert_eq!(centres[0][0], 8.0);
-        assert_eq!(centres[0][2], 8.0);
+        let merged = scratch.merge_translucent_water(&mut translucent, &mut centres, &mut sides);
+        (merged, translucent, centres, sides)
+    }
+
+    /// A corner of a merged quad: where it is in the section (x, z, in blocks) and in the
+    /// tiled sprite.
+    type Corner = ([i32; 2], [i32; 2]);
+
+    /// The triangles the GPU draws for merged quads: corners 0, 1, 2 and 2, 3, 0 of each.
+    fn triangles(quads: &[u8]) -> Vec<[Corner; 3]> {
+        let mut out = Vec::new();
+        for quad in quads.as_chunks::<QUAD_BYTES>().0 {
+            let corner = |k: usize| -> Corner {
+                let at = k * VERTEX_BYTES;
+                let block = |code: u16| i32::from(code - ORIGIN_CODE) / i32::from(BLOCK_CODE);
+                assert_eq!((read_u16(quad, at) - ORIGIN_CODE) % BLOCK_CODE, 0);
+                assert_eq!((read_u16(quad, at + 4) - ORIGIN_CODE) % BLOCK_CODE, 0);
+                (
+                    [block(read_u16(quad, at)), block(read_u16(quad, at + 4))],
+                    [
+                        i32::from(read_u16(quad, at + 12) >> 11),
+                        i32::from(read_u16(quad, at + 14) >> 11),
+                    ],
+                )
+            };
+            out.push([corner(0), corner(1), corner(2)]);
+            out.push([corner(2), corner(3), corner(0)]);
+        }
+        out
+    }
+
+    /// Twice a triangle's area, positive when its corners turn the way a block's own
+    /// upward face does.
+    fn doubled_area(t: &[Corner; 3]) -> i32 {
+        let [a, b, c] = [t[0].0, t[1].0, t[2].0];
+        // (x0, z0), (x0, z1), (x1, z1) is the turn of an upward face.
+        (b[1] - a[1]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[1] - a[1])
+    }
+
+    /// What the GPU needs to fill merged water without a hole and without drawing a pixel
+    /// twice: every block that is water covered once, and no corner lying in the middle of
+    /// another triangle's edge.
+    fn assert_watertight(quads: &[u8], wet: impl Fn(u16, u16) -> bool) {
+        let triangles = triangles(quads);
+        let mut area = 0;
+        for t in &triangles {
+            let a = doubled_area(t);
+            assert!(a > 0, "a triangle with no area or turned over: {t:?}");
+            area += a;
+        }
+        let blocks = (0..16)
+            .flat_map(|x| (0..16).map(move |z| (x, z)))
+            .filter(|&(x, z)| wet(x, z))
+            .count() as i32;
+        assert_eq!(area, 2 * blocks, "the triangles' area is the water's");
+        // A point in every block: in one triangle if the block is water, in none if not.
+        // It is a 17th and a 19th of a block from the block's corner, counted in 323rds:
+        // no line between two corners of blocks in a section passes through such a point,
+        // so it is never on an edge.
+        for x in 0..16u16 {
+            for z in 0..16u16 {
+                let p = [323 * i32::from(x) + 19, 323 * i32::from(z) + 17];
+                let inside = triangles
+                    .iter()
+                    .filter(|t| {
+                        (0..3).all(|k| {
+                            let (a, b) = (t[k].0, t[(k + 1) % 3].0);
+                            let (a, b) = ([323 * a[0], 323 * a[1]], [323 * b[0], 323 * b[1]]);
+                            (b[1] - a[1]) * (p[0] - a[0]) - (b[0] - a[0]) * (p[1] - a[1]) > 0
+                        })
+                    })
+                    .count();
+                assert_eq!(inside, usize::from(wet(x, z)), "block {x} {z}");
+            }
+        }
+        // No corner in the middle of an edge, of any triangle.
+        let corners: Vec<[i32; 2]> = triangles.iter().flatten().map(|c| c.0).collect();
+        for t in &triangles {
+            for k in 0..3 {
+                let (a, b) = (t[k].0, t[(k + 1) % 3].0);
+                for p in &corners {
+                    let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+                    let along = (p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1]);
+                    let whole = (b[0] - a[0]).pow(2) + (b[1] - a[1]).pow(2);
+                    assert!(
+                        cross != 0 || along <= 0 || along >= whole,
+                        "the corner {p:?} lies within the edge {a:?} to {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The sprite repeats block by block: a corner's place in it is its place in the
+    /// section, but for where the rectangle begins. Its first axis goes with x as
+    /// `make_up_quad` lays it, and with z when it is `turned`.
+    fn assert_tiled(quads: &[u8], turned: bool) {
+        let (first, second) = if turned { (1, 0) } else { (0, 1) };
+        for t in &triangles(quads) {
+            let shift = [t[0].1[0] - t[0].0[first], t[0].1[1] - t[0].0[second]];
+            for (at, tile) in t {
+                assert_eq!([tile[0] - at[first], tile[1] - at[second]], shift, "{t:?}");
+                assert!((0..=16).contains(&tile[0]) && (0..=16).contains(&tile[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_sections_sea_is_a_fan_with_a_corner_at_every_block_of_its_edge() {
+        let (merged, quads, centres, sides) = merged_water(|_, _| true);
+        assert!(merged);
+        // One quad for every two blocks of the edge: 32, where the blocks were 256.
+        assert_eq!(quads.len(), 32 * QUAD_BYTES);
+        assert_eq!(centres.len(), 32);
+        assert_eq!(sides, vec![sort::side_of(1, 14); 32]);
+        assert_watertight(&quads, |_, _| true);
+        assert_tiled(&quads, false);
+        // Every block along the section's edge has a triangle of its own there, so the
+        // next section's water meets it corner for corner whatever that is merged into.
+        let triangles = triangles(&quads);
+        for i in 0..16 {
+            for edge in [
+                [[0, i], [0, i + 1]],
+                [[16, i], [16, i + 1]],
+                [[i, 0], [i + 1, 0]],
+                [[i, 16], [i + 1, 16]],
+            ] {
+                assert!(
+                    triangles
+                        .iter()
+                        .any(|t| edge.iter().all(|p| t.iter().any(|c| c.0 == *p))),
+                    "no triangle on {edge:?}"
+                );
+            }
+        }
+        // The quads' centres are where the quads are.
+        assert!(centres.iter().all(|c| (c[1] - LEVEL).abs() < 0.001
+            && (0.0..=16.0).contains(&c[0])
+            && (0.0..=16.0).contains(&c[2])));
+        assert!(centres.iter().any(|c| c[0] <= 4.0) && centres.iter().any(|c| c[0] >= 12.0));
+    }
+
+    #[test]
+    fn water_merged_beside_water_left_alone_shares_every_corner() {
+        // A shore across the section, a pillar in the sea and a pond of one block: large
+        // rectangles, narrow ones and single blocks side by side.
+        let wet = |x: u16, z: u16| (x + z / 3 < 13 && (x, z) != (5, 6)) || (x, z) == (15, 15);
+        let (merged, quads, centres, sides) = merged_water(wet);
+        assert!(merged);
+        assert_eq!(centres.len(), quads.len() / QUAD_BYTES);
+        assert_eq!(sides.len(), centres.len());
+        assert_watertight(&quads, wet);
+        assert_tiled(&quads, false);
+        // And with the sprite laid the other way.
+        let (merged, turned, ..) = merged_water_laid(wet, true);
+        assert!(merged);
+        assert_eq!(turned.len(), quads.len());
+        assert_watertight(&turned, wet);
+        assert_tiled(&turned, true);
+    }
+
+    #[test]
+    fn a_fan_is_made_only_where_it_is_fewer_quads() {
+        assert!(!fan_pays(1, 16) && !fan_pays(16, 1) && !fan_pays(2, 2));
+        assert!(fan_pays(2, 3) && fan_pays(3, 2) && fan_pays(3, 3) && fan_pays(16, 16));
+        // A canal two blocks wide gains too little to be merged at all, and stays as it was.
+        let (merged, quads, ..) = merged_water(|x, _| x < 2);
+        assert!(!merged);
+        assert_eq!(quads.len(), 32 * QUAD_BYTES);
+        // Three wide: a fan of 19 quads for its 48 blocks.
+        let (merged, quads, ..) = merged_water(|x, _| x < 3);
+        assert!(merged);
+        assert_eq!(quads.len(), 19 * QUAD_BYTES);
+        assert_watertight(&quads, |x, _| x < 3);
     }
 }
