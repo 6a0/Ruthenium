@@ -83,6 +83,17 @@ impl LeadEstimator {
     }
 }
 
+/// Whether a frame's time from its submit to being seen done, less its GPU time, says how
+/// long a frame takes beyond its GPU time ([`FrameLoop::wait_to_start`]). Seen to end, it
+/// does. Found already done when the next frame was ready, it is only known to be no more
+/// than this, which counts where it is less than what is assumed: otherwise the frames
+/// whose end is watched, which are the late ones (another program's turn on the GPU), are
+/// all that is ever learnt from, and the main thread starts later than it should when it
+/// is the slower of the two.
+fn counts_for_beyond(beyond: Duration, seen_end: bool, assumed: Duration) -> bool {
+    seen_end || beyond < assumed
+}
+
 /// When the main thread starts a frame that is to be ready `lead` before `end`, the
 /// expected end of the frame the GPU draws now: no sooner than that frame's submit, since
 /// what the main thread does before it belongs to that frame.
@@ -503,11 +514,13 @@ pub struct FrameLoop {
     handover: Handover,
     lead: LeadEstimator,
     released: Option<Instant>,
-    /// The last frame whose end was seen by polling, with its time from submit to that end;
+    /// The last frame whose end was seen by polling, with its time from submit to that end
+    /// (`true`), or which was found done when the next frame was ready, with the time from
+    /// its submit to then (`false`: an upper bound, [`counts_for_beyond`]);
     /// and what such times were longer than the frames' GPU times (starting on the GPU and
     /// being seen to end), by which [`Self::wait_to_start`] tells a frame's end from the
     /// GPU time of the one before.
-    seen_done: std::cell::Cell<(u64, Duration)>,
+    seen_done: std::cell::Cell<(u64, Duration, bool)>,
     beyond_gpu: WallWaitEstimator,
     /// The GPU times of the last frames read back; the shortest is what a frame handed
     /// over before the end of the one before is taken to need ([`Handover::BeforeEnd`]):
@@ -630,7 +643,7 @@ impl FrameLoop {
             handover,
             lead: LeadEstimator::default(),
             released: None,
-            seen_done: std::cell::Cell::new((0, Duration::ZERO)),
+            seen_done: std::cell::Cell::new((0, Duration::ZERO, false)),
             beyond_gpu: WallWaitEstimator::default(),
             gpu_recent: WallWaitEstimator::default(),
             policy,
@@ -1145,21 +1158,37 @@ impl FrameLoop {
     /// it for what is left.
     fn wait_to_start(&mut self) -> Result<(), Error> {
         let target = self.frame;
-        if target == 0 || self.completed()? >= target {
+        if target == 0 {
             return Ok(());
         }
         let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
-        let Some(sub) = (slot.frame == target).then_some(slot.submitted).flatten() else {
+        let sub = (slot.frame == target).then_some(slot.submitted).flatten();
+        if self.completed()? >= target {
+            // Done already: it took no longer than from its submit to now.
+            if let Some(sub) = sub
+                && self.seen_done.get().0 != target
+            {
+                self.seen_done.set((target, sub.elapsed(), false));
+            }
+            return Ok(());
+        }
+        let Some(sub) = sub else {
             return self.wait_timeline(target);
         };
-        let record_wall = || {
+        let record_wall = |watched: bool| {
             let wall = sub.elapsed();
             let mut est = self.wait_wall.get();
             est.record(wall);
             self.wait_wall.set(est);
-            self.seen_done.set((target, wall));
+            if watched {
+                self.seen_done.set((target, wall, true));
+            }
         };
         let is_igpu = self.gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        // Whether the look before this one found the frame unfinished: only then is the
+        // moment it is found done the moment it ended. After a sleep it is not, and a time
+        // taken then would say the GPU needs longer than it does ([`Self::seen_done`]).
+        let mut watched = true;
         // The frame before took `last_gpu` on the GPU (read back just now), and this one
         // will take about as long, after the time a frame needs to start there.
         let end = sub + self.last_gpu + self.beyond_gpu.estimate();
@@ -1182,13 +1211,15 @@ impl FrameLoop {
                 if self.gpu_spin.is_zero() {
                     return Ok(());
                 }
+                watched = false;
                 continue;
             }
             self.wait_polls.set(self.wait_polls.get().wrapping_add(1));
             if self.completed()? >= target {
-                record_wall();
+                record_wall(watched);
                 return Ok(());
             }
+            watched = true;
             if is_igpu {
                 let backoff_end = Instant::now() + IGPU_POLL_IOCTL_BACKOFF;
                 while Instant::now() < backoff_end {
@@ -1284,6 +1315,10 @@ impl FrameLoop {
             // submit waits out the rest of the settling time as well.
             let slot = &self.slots[(previous % MAX_FRAMES_IN_FLIGHT as u64) as usize];
             if let Some(sub) = (slot.frame == previous).then_some(slot.submitted).flatten() {
+                if self.seen_done.get().0 != previous {
+                    self.seen_done
+                        .set((previous, ready.saturating_duration_since(sub), false));
+                }
                 let settled = sub + self.last_gpu + self.beyond_gpu.estimate() + SUBMIT_SETTLE;
                 if settled.saturating_duration_since(ready) <= SUBMIT_SETTLE {
                     while Instant::now() < settled {
@@ -1310,13 +1345,18 @@ impl FrameLoop {
     fn wait_for_gpu_spun(&mut self, target: u64) -> Result<(), Error> {
         let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
         let submitted = (slot.frame == target).then_some(slot.submitted).flatten();
-        let record_wall = |submitted: Option<Instant>| {
+        // `watched`: the look before found the frame unfinished, so this is when it ended.
+        // A blocking wait comes back some time after that (the thread has to wake; on Mesa
+        // at the next scheduler tick), which is no measure of the frame.
+        let record_wall = |submitted: Option<Instant>, watched: bool| {
             if let Some(sub) = submitted {
                 let wall = sub.elapsed();
                 let mut est = self.wait_wall.get();
                 est.record(wall);
                 self.wait_wall.set(est);
-                self.seen_done.set((target, wall));
+                if watched {
+                    self.seen_done.set((target, wall, true));
+                }
             }
         };
         if self.completed()? >= target {
@@ -1346,7 +1386,7 @@ impl FrameLoop {
                 .and_then(|left| left.checked_sub(self.gpu_spin))
             && self.wait_timeline_for(target, sleep)?
         {
-            record_wall(submitted);
+            record_wall(submitted, false);
             return Ok(());
         }
         // Then poll, the core kept awake, until the frame is done; a frame much later than
@@ -1360,7 +1400,7 @@ impl FrameLoop {
         loop {
             self.wait_polls.set(self.wait_polls.get().wrapping_add(1));
             if self.completed()? >= target {
-                record_wall(submitted);
+                record_wall(submitted, true);
                 return Ok(());
             }
             let elapsed = polling.elapsed();
@@ -1369,7 +1409,7 @@ impl FrameLoop {
                     .set(self.wait_fallbacks.get().wrapping_add(1));
                 let res = self.wait_timeline(target);
                 if res.is_ok() {
-                    record_wall(submitted);
+                    record_wall(submitted, false);
                 }
                 return res;
             }
@@ -1750,11 +1790,13 @@ impl FrameLoop {
             frame: slot.frame,
             nanos: ns as u64,
         };
-        let (seen_frame, seen_wall) = self.seen_done.get();
+        let (seen_frame, seen_wall, seen_end) = self.seen_done.get();
         if seen_frame == gpu_time.frame && seen_frame != 0 {
-            self.beyond_gpu
-                .record(seen_wall.saturating_sub(Duration::from_nanos(gpu_time.nanos)));
-            self.seen_done.set((0, Duration::ZERO));
+            let beyond = seen_wall.saturating_sub(Duration::from_nanos(gpu_time.nanos));
+            if counts_for_beyond(beyond, seen_end, self.beyond_gpu.estimate()) {
+                self.beyond_gpu.record(beyond);
+            }
+            self.seen_done.set((0, Duration::ZERO, false));
         }
         if zones > 0
             && let Some(stats) = &mut self.zone_stats
@@ -2726,6 +2768,19 @@ mod tests {
             start_before(submitted + us(150), us(150), submitted),
             submitted
         );
+    }
+
+    #[test]
+    fn a_frame_found_done_only_lowers_what_is_assumed_beyond_the_gpu() {
+        let us = Duration::from_micros;
+        // Its end was watched: that is what it took, more or less than assumed.
+        assert!(counts_for_beyond(us(130), true, us(10)));
+        assert!(counts_for_beyond(us(5), true, us(10)));
+        // Found done later: no more than 110 µs, which corrects an assumed 130 and says
+        // nothing against an assumed 10 (or against the same).
+        assert!(counts_for_beyond(us(110), false, us(130)));
+        assert!(!counts_for_beyond(us(110), false, us(10)));
+        assert!(!counts_for_beyond(us(110), false, us(110)));
     }
 
     #[test]
