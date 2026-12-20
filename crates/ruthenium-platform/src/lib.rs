@@ -52,6 +52,16 @@ pub fn lower_thread_priority() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 5);
     }
+    #[cfg(target_os = "macos")]
+    {
+        const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, priority: libc::c_int) -> libc::c_int;
+        }
+        unsafe {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        }
+    }
 }
 
 /// Opens a folder in the system's file manager (`Util.getPlatform().openPath`), through
