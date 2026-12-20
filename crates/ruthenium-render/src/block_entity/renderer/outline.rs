@@ -11,14 +11,24 @@
 //!
 //! The parts are drawn group by group (the same vertices, from the same sides, in one
 //! draw), each group's in the order they were gathered: where shapes of two colours
-//! lie over each other, the later entity's shows.
+//! lie over each other, the later entity's shows. (Vanilla's order there is none it
+//! keeps: its shapes are drawn render type by render type out of a hash map.)
+//!
+//! The players of the persistent plan stay in it when they glow (`draw_planned`): the
+//! plan's own records are drawn with `model_plan_outline.vert`, which reads a colour
+//! for each player and puts the parts of those with none nowhere. The limbs go up
+//! once for both passes. Where the glowing players' parts are few, only their records
+//! are drawn, one each (`drawn_singly`), in the records' order as well, so both ways
+//! make one picture. The plan's shapes are drawn first: a gathered entity's shows over
+//! a planned player's. A planned player is placed on the screen as the box around its
+//! limbs' boxes (`know_plan`).
 
 use ruthenium_gpu::{FrameData, Pass, TextureId, vk};
 use ruthenium_shaders::interface::MODEL_PART;
 
 use super::{
     BlockEntityRenderer, EYES, FastMap, GLINTS, ItemRange, LAYERS, PART_BYTES, RESERVED,
-    WATER_MASK, record_colour, write_part,
+    WATER_MASK, batch_first_quad, batch_layer, batch_source, record_colour, write_part,
 };
 use crate::pipelines::PipelineId;
 use crate::terrain::View;
@@ -465,7 +475,160 @@ pub(super) struct Outlines {
     list: Vec<[u32; 3]>,
     /// The same by group: the instance and the colour.
     ordered: Vec<[u32; 2]>,
+    /// The players' plan ([`super::PersistentPlayerPlan`]) that `plan_boxes` and
+    /// `plan_parts` are of, by its generation (0: none).
+    plan_gen: u64,
+    /// For each of the plan's limbs the box around every part drawn on it, in the limb's
+    /// own space: its least corner, then its most ([`NO_BOX`] with nothing on it).
+    plan_boxes: Vec<[f32; 6]>,
+    /// How many parts each of the plan's players has.
+    plan_parts: Vec<u32>,
+    /// Whether the vertices of all the plan's parts were known when the boxes were made.
+    plan_known: bool,
+    /// Where each of the plan's players' parts begin in `plan_refs` (and, one on, end).
+    plan_first: Vec<u32>,
+    /// The plan's parts player by player: a part's place among the plan's records, and
+    /// the run it is of. A player's are in the order of the records.
+    plan_refs: Vec<[u32; 2]>,
+    /// How many parts the plan's players that glow this frame have together.
+    plan_glowing_parts: usize,
+    /// While the glowing players' parts are drawn: where each run's begin in
+    /// `plan_instances` (and, one on, end), where a run's next goes, the parts run by
+    /// run, and the draws of the group being listed.
+    plan_starts: Vec<u32>,
+    plan_next: Vec<u32>,
+    plan_instances: Vec<u32>,
+    plan_draws: Vec<[u32; 5]>,
 }
+
+/// With no indirect draws, the plan's glowing players are drawn part by part only up to
+/// this many parts; with more, every run is drawn whole (a draw a run).
+const MOST_SINGLE_DRAWS: usize = 64;
+
+/// Whether the parts of the plan's glowing players are drawn one by one, and not every
+/// run whole with the parts of the players that do not glow put nowhere: while they are
+/// a quarter of the plan's `parts` at most (a part is a command to write, against the
+/// vertices of three that are not run), and few enough to be a draw each where there
+/// are no indirect draws.
+fn drawn_singly(glowing_parts: usize, parts: usize, indirect: bool) -> bool {
+    glowing_parts
+        <= if indirect {
+            parts / 4
+        } else {
+            MOST_SINGLE_DRAWS
+        }
+}
+
+/// Widens the box `around` (its least corner, then its most) to hold the box of half
+/// sides `half` about `centre`.
+fn widen(around: &mut [f32; 6], centre: &[f32; 3], half: &[f32; 3]) {
+    for a in 0..3 {
+        around[a] = around[a].min(centre[a] - half[a]);
+        around[3 + a] = around[3 + a].max(centre[a] + half[a]);
+    }
+}
+
+/// The box `around` (its least corner, then its most) as a centre and half sides that
+/// reach both corners; `None` for [`NO_BOX`].
+fn middle(around: &[f32; 6]) -> Option<([f32; 3], [f32; 3])> {
+    if (0..3).any(|a| around[a] > around[3 + a]) {
+        return None;
+    }
+    let centre: [f32; 3] = std::array::from_fn(|a| (around[a] + around[3 + a]) * 0.5);
+    let half = std::array::from_fn(|a| (around[3 + a] - centre[a]).max(centre[a] - around[a]));
+    Some((centre, half))
+}
+
+/// Lists a plan's records player by player. `parts` is how many each player has, and
+/// `records` every record's place, run and player, in the order of the records.
+/// `first[player]..first[player + 1]` of `refs` are then a player's, each its place and
+/// its run, in that order still. `next` is worked with.
+fn by_player(
+    parts: &[u32],
+    records: impl Iterator<Item = (u32, u32, usize)>,
+    first: &mut Vec<u32>,
+    next: &mut Vec<u32>,
+    refs: &mut Vec<[u32; 2]>,
+) {
+    first.clear();
+    first.reserve(parts.len() + 1);
+    let mut total = 0u32;
+    for &of_player in parts {
+        first.push(total);
+        total += of_player;
+    }
+    first.push(total);
+    next.clear();
+    next.extend_from_slice(&first[..parts.len()]);
+    refs.clear();
+    refs.resize(total as usize, [0; 2]);
+    for (place, run, player) in records {
+        if let Some(at) = next.get_mut(player)
+            && *at < first[player + 1]
+        {
+            refs[*at as usize] = [place, run];
+            *at += 1;
+        }
+    }
+}
+
+/// Lists the records of the players with an outline colour (`outline`, 0 for none) run
+/// by run, from [`by_player`]'s `first` and `refs`: `starts[run]..starts[run + 1]` of
+/// `instances` are then the places of a run's. They are in the order of the records
+/// where a run's records are in the order of their players, as a plan's are (its parts
+/// are sorted into runs player after player). `next` is worked with.
+fn by_run(
+    outline: &[u32],
+    first: &[u32],
+    refs: &[[u32; 2]],
+    runs: usize,
+    starts: &mut Vec<u32>,
+    next: &mut Vec<u32>,
+    instances: &mut Vec<u32>,
+) {
+    let glowing = || {
+        outline
+            .iter()
+            .enumerate()
+            .filter(|&(_, &colour)| colour != 0)
+            .flat_map(|(player, _)| &refs[first[player] as usize..first[player + 1] as usize])
+            .filter(|&&[_, run]| (run as usize) < runs)
+    };
+    starts.clear();
+    starts.resize(runs + 1, 0);
+    for &[_, run] in glowing() {
+        starts[run as usize + 1] += 1;
+    }
+    for run in 0..runs {
+        starts[run + 1] += starts[run];
+    }
+    next.clear();
+    next.extend_from_slice(&starts[..runs]);
+    instances.clear();
+    instances.resize(starts[runs] as usize, 0);
+    for &[place, run] in glowing() {
+        let at = &mut next[run as usize];
+        instances[*at as usize] = place;
+        *at += 1;
+    }
+}
+
+/// The box around nothing: its least corner is beyond its most.
+const NO_BOX: [f32; 6] = [
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+];
+
+/// A part's place that is the world's own.
+const UNMOVED: [[f32; 4]; 3] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
 
 impl Outlines {
     /// Forgets the vertices: they are others' now.
@@ -514,7 +677,101 @@ impl BlockEntityRenderer {
 
     /// Whether this frame has the shape of anything glowing to draw.
     pub fn has_outlines(&self) -> bool {
-        self.outlined().next().is_some()
+        self.plan_glows() || self.outlined().next().is_some()
+    }
+
+    /// Whether players drawn from the plan glow this frame: their shapes are drawn from
+    /// the plan's own records ([`Self::draw_planned`]), with no parts gathered for them.
+    fn plan_glows(&self) -> bool {
+        let plan = &self.player_plan;
+        plan.active_this_frame && plan.glowing > 0 && !plan.parts.is_empty()
+    }
+
+    /// The place in `o.drawn` of the vertices `key` names (their source, first quad
+    /// and quads), which is made if it is not there.
+    fn outline_place(&self, o: &mut Outlines, key: (u32, u32, u32)) -> u32 {
+        if let Some(&place) = o.places.get(&key) {
+            return place;
+        }
+        let place = o.drawn.len() as u32;
+        o.drawn.push(Drawn {
+            key,
+            bounds: self.outline_bounds(key),
+        });
+        o.counts.extend([0, 0]);
+        o.places.insert(key, place);
+        place
+    }
+
+    /// Brings what `o` keeps of the players' plan up to the plan: a box for each limb,
+    /// a count of parts for each player. Once a plan, and again while the vertices of
+    /// one of its parts are not known.
+    fn know_plan(&self, o: &mut Outlines) {
+        let plan = &self.player_plan;
+        if o.plan_gen == plan.plan_gen && o.plan_known {
+            return;
+        }
+        o.plan_gen = plan.plan_gen;
+        o.plan_known = true;
+        o.plan_boxes.clear();
+        o.plan_boxes.resize(plan.limbs.len(), NO_BOX);
+        o.plan_parts.clear();
+        o.plan_parts.resize(plan.players.len(), 0);
+        for &(batch, start, len, meta, ..) in &plan.runs {
+            if matches!(batch_layer(batch), EYES | WATER_MASK) {
+                continue;
+            }
+            let Some(parts) = plan.parts.get(start as usize..(start + len) as usize) else {
+                o.plan_known = false;
+                continue;
+            };
+            for p in parts {
+                if let Some(n) = o.plan_parts.get_mut(usize::from(p.player_idx)) {
+                    *n += 1;
+                }
+            }
+            let key = (batch_source(batch), batch_first_quad(batch), meta.quads);
+            if key.2 == 0 {
+                continue;
+            }
+            let place = self.outline_place(o, key) as usize;
+            if o.drawn[place].bounds.is_none() {
+                // (Vertices that came since.)
+                o.drawn[place].bounds = self.outline_bounds(key);
+            }
+            let Some((centre, half)) = o.drawn[place].bounds else {
+                o.plan_known = false;
+                continue;
+            };
+            for p in parts {
+                let Some(around) = o.plan_boxes.get_mut(p.limb_idx as usize) else {
+                    o.plan_known = false;
+                    continue;
+                };
+                widen(around, &centre, &half);
+            }
+        }
+        let records = plan
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| !matches!(batch_layer(run.0), EYES | WATER_MASK))
+            .filter_map(|(run, &(_, start, len, ..))| {
+                let parts = plan.parts.get(start as usize..(start + len) as usize)?;
+                Some((run as u32, start, parts))
+            })
+            .flat_map(|(run, start, parts)| {
+                (start..)
+                    .zip(parts)
+                    .map(move |(part, p)| (part, run, usize::from(p.player_idx)))
+            });
+        by_player(
+            &o.plan_parts,
+            records,
+            &mut o.plan_first,
+            &mut o.plan_next,
+            &mut o.plan_refs,
+        );
     }
 
     /// The box around the quads a part draws, in its own space (its centre and half
@@ -587,8 +844,66 @@ impl BlockEntityRenderer {
             .zip(ends)
             .filter_map(|(&(from, colour), to)| Some((from..to, record_colour(colour?))));
         let most: usize = runs.clone().map(|(range, _)| range.len()).sum();
-        let mut tiles = (tiled && most <= MAX_PLACED_PARTS).then(|| Tiles::new(size));
+        let plan_glows = self.plan_glows();
+        o.plan_glowing_parts = 0;
+        let mut placed = tiled && most <= MAX_PLACED_PARTS;
+        if plan_glows {
+            // The plan's players that glow count with their parts, as if gathered.
+            self.know_plan(&mut o);
+            o.plan_glowing_parts = self
+                .player_plan
+                .outline
+                .iter()
+                .zip(&o.plan_parts)
+                .filter(|&(&colour, _)| colour != 0)
+                .map(|(_, &parts)| parts as usize)
+                .sum();
+            placed &= o.plan_known && most + o.plan_glowing_parts <= MAX_PLACED_PARTS;
+        }
+        let mut tiles = placed.then(|| Tiles::new(size));
         let pixels = [size[0] as f32, size[1] as f32];
+        if plan_glows && let Some(marked) = &mut tiles {
+            // Each of the plan's glowing players as the box around its limbs' boxes.
+            let plan = &self.player_plan;
+            let mut unknown = false;
+            for (player, _) in plan.outline.iter().enumerate().filter(|&(_, &c)| c != 0) {
+                let held = plan
+                    .held_limb_slots
+                    .get(player)
+                    .copied()
+                    .unwrap_or([u32::MAX; 2]);
+                let limbs = (0..6).map(|limb| limb * plan.player_stride + player).chain(
+                    held.into_iter()
+                        .filter(|&h| h != u32::MAX)
+                        .map(|h| h as usize),
+                );
+                let mut around = Around::default();
+                for limb in limbs {
+                    let (Some(b), Some(transform)) = (o.plan_boxes.get(limb), plan.limbs.get(limb))
+                    else {
+                        continue;
+                    };
+                    // (Nothing may be drawn on it.)
+                    if let Some((centre, half)) = middle(b) {
+                        around.take(&centre, &half, &transform.0);
+                    }
+                }
+                let Some((centre, half)) = around.is() else {
+                    continue;
+                };
+                match seen(&centre, &half, &UNMOVED, &view.view_projection, pixels) {
+                    Seen::Nowhere => {}
+                    Seen::Within(rect) => marked.mark(rect),
+                    Seen::Unknown => {
+                        unknown = true;
+                        break;
+                    }
+                }
+            }
+            if unknown {
+                tiles = None;
+            }
+        }
         for (range, colour) in runs {
             // The box around the run's parts, in blocks from the eye.
             let mut around = Around::default();
@@ -600,19 +915,7 @@ impl BlockEntityRenderer {
                     continue;
                 }
                 let key = (p.source, p.batch.2, p.quads);
-                let place = match o.places.get(&key) {
-                    Some(&place) => place,
-                    None => {
-                        let place = o.drawn.len() as u32;
-                        o.drawn.push(Drawn {
-                            key,
-                            bounds: self.outline_bounds(key),
-                        });
-                        o.counts.extend([0, 0]);
-                        o.places.insert(key, place);
-                        place
-                    }
-                };
+                let place = self.outline_place(&mut o, key);
                 let group = place * 2 + u32::from(both_sides[usize::from(p.batch.0)]);
                 if o.counts[group as usize] == 0 {
                     o.groups.push(group);
@@ -635,11 +938,6 @@ impl BlockEntityRenderer {
             if let Some(marked) = &mut tiles
                 && let Some((centre, half)) = around.is()
             {
-                const UNMOVED: [[f32; 4]; 3] = [
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                ];
                 match seen(&centre, &half, &UNMOVED, &view.view_projection, pixels) {
                     Seen::Nowhere => {}
                     Seen::Within(rect) => marked.mark(rect),
@@ -648,7 +946,7 @@ impl BlockEntityRenderer {
             }
         }
         let region = match &tiles {
-            _ if o.list.is_empty() => OutlineRegion::Nothing,
+            _ if o.list.is_empty() && !plan_glows => OutlineRegion::Nothing,
             None => OutlineRegion::Whole,
             Some(tiles) => tiles.region(),
         };
@@ -673,11 +971,233 @@ impl BlockEntityRenderer {
         indices: (vk::Buffer, u64),
     ) {
         let mut o = std::mem::take(&mut self.outlines);
-        // SAFETY: as this function's.
-        unsafe { self.draw_listed(&mut o, pass, frame_data, view, lightmap, indices) };
+        // SAFETY: as this function's. (The plan's players first: where shapes of two
+        // colours lie over each other, a gathered entity's shows over theirs.)
+        unsafe {
+            self.draw_planned(&mut o, pass, frame_data, view, lightmap, indices);
+            self.draw_listed(&mut o, pass, frame_data, view, lightmap, indices);
+        }
         // The list is of this frame's parts only.
         o.begin();
         self.outlines = o;
+    }
+
+    /// [`Self::draw_outlines`] of the players that glow among those drawn from the plan
+    /// ([`super::PersistentPlayerPlan`]): the plan's own records as the instances, a run of
+    /// them a draw, the limbs they are placed by and a colour for each player in the
+    /// frame's data. A player that does not glow has no colour, and its parts are
+    /// nowhere. The world's pass reads the limbs where they were put here.
+    ///
+    /// Where few of the plan's players glow, only their parts are drawn, each a draw of
+    /// one instance (together an indirect draw a group of runs), in the order of the
+    /// records as well: the picture is the same either way, the vertices of the players
+    /// that do not glow are not run.
+    unsafe fn draw_planned(
+        &mut self,
+        o: &mut Outlines,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        view: &View,
+        lightmap: TextureId,
+        indices: (vk::Buffer, u64),
+    ) {
+        if !self.plan_glows() {
+            return;
+        }
+        let Some(range) = self.pool.resolve(self.range).filter(|_| self.ready) else {
+            return;
+        };
+        let vertices = (range.buffer, range.offset);
+        let plan = &self.player_plan;
+        // (What `o` keeps of the plan is this plan's: [`Self::outline_region`] saw to it.)
+        let o_of_plan = o.plan_gen == plan.plan_gen && o.plan_first.len() == plan.players.len() + 1;
+        let glowing_parts = o.plan_glowing_parts;
+        let limb_words = (plan.limbs.len() * 12) as u32;
+        let words = limb_words + plan.outline.len() as u32;
+        let placed = write_world(frame_data, view, [1.0; 2], lightmap).and_then(|(_, matrix)| {
+            let room = (frame_data.capacity() - frame_data.used()).saturating_sub(RESERVED);
+            if room < u64::from(words) * 4 {
+                return None;
+            }
+            let records = self.player_plan_buf.ensure(
+                &self.gpu,
+                frame_data.slot(),
+                &plan.parts,
+                plan.plan_gen,
+            )?;
+            let (limbs_at, bytes) = frame_data.alloc(words, 4)?;
+            Some((matrix, records, limbs_at, bytes))
+        });
+        let Some((matrix, records, limbs_at, bytes)) = placed else {
+            self.stats.overflowed += plan.parts.len() as u64;
+            return;
+        };
+        let (limbs, colours) = bytes.split_at_mut(limb_words as usize * 4);
+        // SAFETY: an `Affine` is twelve `f32` with nothing between them (48 bytes,
+        // asserted beside the plan's buffer), and `limbs` is as many bytes as the plan's.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                plan.limbs.as_ptr().cast::<u8>(),
+                limbs.as_mut_ptr(),
+                limbs.len(),
+            );
+        }
+        for (word, colour) in colours.as_chunks_mut::<4>().0.iter_mut().zip(&plan.outline) {
+            *word = colour.to_ne_bytes();
+        }
+        self.plan_limbs_at = Some(limbs_at);
+        let mut push = [0u8; 16];
+        for (n, word) in [matrix, limbs_at, limbs_at + limb_words, 1]
+            .into_iter()
+            .enumerate()
+        {
+            push[n * 4..n * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+        }
+        let both_sides = LAYERS.map(|p| !p.desc().cull_back);
+        // Only the glowing players' parts where they are few: listed run by run, each
+        // run's in the order of the records.
+        let Outlines {
+            plan_first,
+            plan_refs,
+            plan_starts,
+            plan_next,
+            plan_instances,
+            plan_draws,
+            ..
+        } = o;
+        let single = o_of_plan && drawn_singly(glowing_parts, plan.parts.len(), self.indirect);
+        if single {
+            by_run(
+                &plan.outline,
+                plan_first,
+                plan_refs,
+                plan.runs.len(),
+                plan_starts,
+                plan_next,
+                plan_instances,
+            );
+        }
+        let indirect = self.indirect;
+        let draws = &mut self.stats.draws;
+        // The draws listed for one pipeline and one buffer of vertices, drawn.
+        let mut flush = |pass: &mut Pass<'_>,
+                         frame_data: &mut FrameData,
+                         listed: &mut Vec<[u32; 5]>,
+                         pipeline: PipelineId| {
+            if listed.is_empty() {
+                return;
+            }
+            // SAFETY: as the draws below; the commands are written before they are read.
+            unsafe {
+                if indirect
+                    && listed.len() >= 2
+                    && let Some((at, bytes)) = frame_data.alloc_draw_commands(listed.len() as u32)
+                {
+                    for (command, draw) in bytes.as_chunks_mut::<20>().0.iter_mut().zip(&*listed) {
+                        for (word, value) in command.as_chunks_mut::<4>().0.iter_mut().zip(draw) {
+                            *word = value.to_ne_bytes();
+                        }
+                    }
+                    pass.draw_indexed_indirect(
+                        pipeline.index(),
+                        &push,
+                        frame_data.buffer(),
+                        at,
+                        listed.len() as u32,
+                    );
+                    *draws += 1;
+                } else {
+                    for draw in &*listed {
+                        pass.draw_indexed_instances(
+                            pipeline.index(),
+                            &push,
+                            draw[0],
+                            draw[2],
+                            draw[3] as i32,
+                            draw[4],
+                            draw[1],
+                        );
+                        *draws += 1;
+                    }
+                }
+            }
+            listed.clear();
+        };
+        plan_draws.clear();
+        // SAFETY: the push constants are model_plan_outline.vert's and point at the limbs
+        // and colours written just above; `records` holds the plan's parts, which a run
+        // and every part listed of it are within; the vertices are ready (`ready`, or an
+        // item's range that is), every draw reads its run's quads in pieces the shared
+        // indices reach; the textures are those the world's pass draws the same parts
+        // with.
+        unsafe {
+            pass.bind_index_buffer(indices.0, indices.1);
+            pass.bind_instance_buffer(records, 0);
+            let mut bound = u32::MAX;
+            let mut listed_for = PipelineId::ModelPlanOutline;
+            for (run, &(batch, start, len, meta, ..)) in plan.runs.iter().enumerate() {
+                let layer = batch_layer(batch);
+                if matches!(layer, EYES | WATER_MASK) || len == 0 {
+                    continue;
+                }
+                let instances: &[u32] = if single {
+                    &plan_instances[plan_starts[run] as usize..plan_starts[run + 1] as usize]
+                } else {
+                    &[]
+                };
+                if single && instances.is_empty() {
+                    continue;
+                }
+                let (source, first_quad) = (batch_source(batch), batch_first_quad(batch));
+                let pipeline = if both_sides.get(usize::from(layer)).copied().unwrap_or(true) {
+                    PipelineId::ModelPlanOutlineFaces
+                } else {
+                    PipelineId::ModelPlanOutline
+                };
+                if source != bound || pipeline != listed_for {
+                    flush(pass, frame_data, plan_draws, listed_for);
+                    listed_for = pipeline;
+                }
+                if source != bound {
+                    let from = match source.checked_sub(1) {
+                        None => Some(vertices),
+                        Some(mesh) => match self.item_ranges.get(&mesh) {
+                            Some(&ItemRange::Ready {
+                                buffer,
+                                base_vertex,
+                                ..
+                            }) => Some((
+                                buffer,
+                                base_vertex as u64 * u64::from(super::MODEL_VERTEX.stride),
+                            )),
+                            _ => None,
+                        },
+                    };
+                    let Some((buffer, offset)) = from else {
+                        continue;
+                    };
+                    pass.bind_vertex_buffer(buffer, offset);
+                    bound = source;
+                }
+                const QUADS_PER_DRAW: u32 = 1 << 14;
+                let mut done = 0u32;
+                while done < meta.quads {
+                    let piece = (meta.quads - done).min(QUADS_PER_DRAW);
+                    let vertex = (first_quad + done) * 4;
+                    if single {
+                        plan_draws.extend(
+                            instances
+                                .iter()
+                                .map(|&part| [piece * 6, 1, 0, vertex, part]),
+                        );
+                    } else {
+                        plan_draws.push([piece * 6, len, 0, vertex, start]);
+                    }
+                    done += piece;
+                }
+            }
+            flush(pass, frame_data, plan_draws, listed_for);
+        }
     }
 
     /// [`Self::draw_outlines`] of the parts `o` lists.
@@ -1167,6 +1687,104 @@ mod tests {
 
     /// Nothing seen is no region; too many rectangles become the one around them, the
     /// worked one a tile wider than the shown one.
+    #[test]
+    fn a_plans_glowing_players_are_listed_run_by_run_in_the_records_order() {
+        // Three runs of a plan of four players, as its records lie: each run's in the
+        // order of the players; the second player has no part in the last run.
+        let runs: [&[usize]; 3] = [&[0, 1, 2, 3], &[0, 0, 1, 2, 2, 3], &[0, 2, 3]];
+        let records = || {
+            runs.iter()
+                .enumerate()
+                .flat_map(|(run, players)| players.iter().map(move |&p| (run as u32, p)))
+                .zip(0u32..)
+                .map(|((run, player), place)| (place, run, player))
+        };
+        let mut parts = vec![0u32; 4];
+        for (_, _, player) in records() {
+            parts[player] += 1;
+        }
+        assert_eq!(parts, [4, 2, 4, 3]);
+        let (mut first, mut next, mut refs) = (Vec::new(), Vec::new(), Vec::new());
+        // (Room that was another plan's is no part of this one's.)
+        first.extend([9, 9]);
+        refs.extend([[7, 7]; 20]);
+        by_player(&parts, records(), &mut first, &mut next, &mut refs);
+        assert_eq!(first, [0, 4, 6, 10, 13]);
+        assert_eq!(refs[..4], [[0, 0], [4, 1], [5, 1], [10, 2]]);
+        assert_eq!(refs[4..6], [[1, 0], [6, 1]]);
+        assert_eq!(refs[6..10], [[2, 0], [7, 1], [8, 1], [11, 2]]);
+        assert_eq!(refs[10..], [[3, 0], [9, 1], [12, 2]]);
+        // A record of a player the counts do not know, or one more than a player's
+        // count, is left out and takes no other's place.
+        let more = records().chain([(13, 2, 1), (14, 2, 9)]);
+        let before = refs.clone();
+        by_player(&parts, more, &mut first, &mut next, &mut refs);
+        assert_eq!(refs, before);
+
+        let (mut starts, mut instances) = (Vec::new(), vec![5u32; 3]);
+        let mut list = |outline: [u32; 4]| {
+            by_run(
+                &outline,
+                &first,
+                &refs,
+                3,
+                &mut starts,
+                &mut next,
+                &mut instances,
+            );
+            (0..3)
+                .map(|run| instances[starts[run] as usize..starts[run + 1] as usize].to_vec())
+                .collect::<Vec<_>>()
+        };
+        // The first and the third player glow: their parts only, each run's as the
+        // records lie.
+        assert_eq!(
+            list([0xFF00_00FF, 0, 0xFFFF_0000, 0]),
+            [vec![0, 2], vec![4, 5, 7, 8], vec![10, 11]]
+        );
+        assert_eq!(list([0, 0xFF00_0000, 0, 0]), [vec![1], vec![6], vec![]]);
+        assert_eq!(list([0; 4]), [Vec::<u32>::new(), vec![], vec![]]);
+        let all = list([1, 2, 3, 4]);
+        assert_eq!(all.concat(), (0..13).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn few_glowing_parts_are_drawn_one_by_one() {
+        // A quarter of the plan's parts at most, with indirect draws.
+        assert!(drawn_singly(0, 0, true));
+        assert!(drawn_singly(100, 400, true));
+        assert!(!drawn_singly(101, 400, true));
+        assert!(!drawn_singly(1, 3, true));
+        // Without them each part is a draw: a few only, whatever the plan.
+        assert!(drawn_singly(MOST_SINGLE_DRAWS, 100_000, false));
+        assert!(!drawn_singly(MOST_SINGLE_DRAWS + 1, 100_000, false));
+        assert!(drawn_singly(MOST_SINGLE_DRAWS, 4, false));
+    }
+
+    #[test]
+    fn a_limbs_box_holds_the_boxes_of_its_parts() {
+        let mut around = NO_BOX;
+        assert_eq!(middle(&around), None);
+        widen(&mut around, &[1.0, 2.0, 3.0], &[0.5, 0.25, 1.0]);
+        assert_eq!(around, [0.5, 1.75, 2.0, 1.5, 2.25, 4.0]);
+        assert_eq!(middle(&around), Some(([1.0, 2.0, 3.0], [0.5, 0.25, 1.0])));
+        // A second box only widens it; one within it changes nothing.
+        widen(&mut around, &[-1.0, 2.0, 5.0], &[0.5, 0.125, 0.5]);
+        assert_eq!(around, [-1.5, 1.75, 2.0, 1.5, 2.25, 5.5]);
+        widen(&mut around, &[0.0, 2.0, 3.0], &[0.25, 0.125, 0.5]);
+        assert_eq!(around, [-1.5, 1.75, 2.0, 1.5, 2.25, 5.5]);
+        let (centre, half) = middle(&around).unwrap();
+        assert_eq!(centre, [0.0, 2.0, 3.75]);
+        assert_eq!(half, [1.5, 0.25, 1.75]);
+        // The half sides reach both corners whatever the rounding of the centre.
+        let odd = [0.1f32, 0.0, 0.0, 0.7, 0.0, 0.0];
+        let (c, h) = middle(&odd).unwrap();
+        assert!(c[0] - h[0] <= odd[0] && c[0] + h[0] >= odd[3]);
+        // A box with no depth is a box; one whose least is beyond its most is none.
+        assert!(middle(&[0.0; 6]).is_some());
+        assert_eq!(middle(&[0.0, 0.0, 1.0, 1.0, 1.0, 0.0]), None);
+    }
+
     #[test]
     fn nothing_and_too_much() {
         let mut rng = Rng(7);

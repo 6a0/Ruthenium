@@ -201,6 +201,9 @@ pub static MODEL_PLAN_MIXED_PLAIN_VERT: Spirv = crate::spirv!("model_plan_mixed_
 pub static MODEL_PLAN_MIXED_PLAIN_BACK_VERT: Spirv =
     crate::spirv!("model_plan_mixed_plain_back.vert");
 
+/// `glsl/model_plan_outline.vert`
+pub static MODEL_PLAN_OUTLINE_VERT: Spirv = crate::spirv!("model_plan_outline.vert");
+
 /// `glsl/model_plan_plain.vert`
 pub static MODEL_PLAN_PLAIN_VERT: Spirv = crate::spirv!("model_plan_plain.vert");
 
@@ -484,6 +487,7 @@ pub static ALL: &[&Spirv] = &[
     &MODEL_PLAN_MIXED_GLINT_BACK_VERT,
     &MODEL_PLAN_MIXED_PLAIN_VERT,
     &MODEL_PLAN_MIXED_PLAIN_BACK_VERT,
+    &MODEL_PLAN_OUTLINE_VERT,
     &MODEL_PLAN_PLAIN_VERT,
     &MODEL_PLAN_PLAIN_BACK_VERT,
     &MODEL_PORTAL_FRAG,

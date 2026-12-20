@@ -822,6 +822,26 @@ Tried and without effect: NVIDIA's sleep mode (`VK_NV_low_latency2`: low latency
 
 Two things found on the way. The wait for the start must sleep by the clock: `vkWaitSemaphores` with a 0.4 ms timeout came back on Mesa only when the frame was done, 1.3 ms later, and the overlap gained nothing. And at this run length the dig route ends in water, where the server's timing decides one tick: 3 of 19 runs, with the overlap and without, differ from the others from tick 268 on, and the bench then reports that the runs are not the same.
 
+## Glowing players in a crowd
+
+Measured on 2026-12-20 on the RTX 5070 at 1920 × 1080, windowed, one 20 s `--frame-parts on` run a scene (`cache/bench/results/opt-2026-12-20/glow-base` and `glow-auto`, not committed; the window on a 3440 × 1440 monitor on the Radeon's output, so the numbers are below the morning's): the crowd of 400 players with 1, 10, 100 or all of them glowing (`--scene glow1,glow10,glow100,glow400`).
+
+A glowing player used to leave the players' persistent plan: its parts were posed and written part by part for the world, and written again for the outline's shapes. Now it stays in the plan. The shapes are drawn from the plan's own records by a vertex shader that reads a colour for each player (none puts the part nowhere), the limbs are uploaded once for both passes, and a player is placed on the screen by the box around its limbs. Where a quarter of the plan's parts or fewer glow, only those records are drawn, one each from a list of indirect draws; with more, every run is drawn whole.
+
+| Scene | Before, fps (1% low) | After | Main thread's work, ms | Shapes on the GPU, ms |
+|---|---:|---:|---:|---:|
+| crowd | 2765 (1029) | 2743 (1042) | 0.157 → 0.157 | – |
+| glow1 | 2557 (1005) | 2599 (1031) | 0.180 → 0.168 | 0.011 → 0.011 |
+| glow10 | 2466 (989) | 2439 and 2493 (976, 992) | 0.190 → 0.169 and 0.180 | 0.023 → 0.023 |
+| glow100 | 2180 (896) | 2244 (855) | 0.278 → 0.197 | 0.068 → 0.069 |
+| glow400 | 1573 (783) | 1828 (816) | 0.443 → 0.182 | 0.142 → 0.144 |
+
+(A first run of glow10 was disturbed, every phase of it three times as long; the two given are its repeats.) With all 400 glowing the gathering of players goes from 0.114 to 0.050 ms and the drawing of models from 0.132 to 0.025 ms: the scene is the GPU's again, as the others are. A first version drew every run whole whatever glowed; with 1 and 10 players glowing the vertices of the other 399 cost 0.011 ms of GPU time and 2% of the frame rate, which the list of single draws took back. On the Radeon 890M the frame is the GPU's in all of them (1.4 to 2.2 ms): 626 → 617, 611 → 605, 510 → 511 and 437 → 448 frames a second for crowd, glow1, glow100 and glow400, the main thread's work 0.501 → 0.249 ms in the last.
+
+**Pictures.** Still scenes of 32 players standing in each other (`tick freeze`, mixed armour, held items), 8 or all of them glowing, with a glowing zombie and armour stand: with one colour the old and the new picture are the same but for one pixel inside a held stick, where the old part-by-part path and the plan already differed (with 8 glowing the old build has the plan's pixel there too, with all 32 it had not); with three team colours 432 of 921,600 pixels differ, all where shapes of two colours overlap (the order there is free, see above). Forcing either way of drawing gives the same bytes. Both ways are clean under the validation layer with synchronisation checks.
+
+**A fault found by them.** With fewer than four players for a plan, a player that did not glow was drawn with the outline of the glowing player gathered before it (the outline's mark was left open); each player's parts are marked with its own now.
+
 ## Not measured yet
 
 - **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu) and the [overlap on a Radeon 890M](#frames-that-overlap), every number here is one discrete NVIDIA GPU's. How an overlapping frame is best handed over on Intel's drivers, on Windows and on macOS is not measured; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).

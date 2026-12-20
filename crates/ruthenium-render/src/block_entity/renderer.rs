@@ -3238,6 +3238,10 @@ struct CachedHeldHand {
     parts: Vec<CachedHeldPart>,
 }
 
+/// Whether players with an outline stay in the plan, their shapes drawn from its own
+/// records (`outline.rs`): where those records are written as they lie in memory.
+const PLAN_OUTLINES: bool = cfg!(target_endian = "little");
+
 /// Number of `Affine` limb slots per player in [`PersistentPlayerPlan::limbs`]:
 /// `0..6` player & armour limbs (armour sets `LIGHT_NEARER` in VS), `6..8` main/off-hand items.
 const PLAYER_PLAN_LIMBS: usize = 8;
@@ -3388,6 +3392,12 @@ struct PersistentPlayerPlan {
     limb_stamps: Vec<([u32; 3], u64)>,
     /// Live raw `record_light` per player (updated in `gather_players`, packed once per player in `draw_world_models`).
     raw_lights: Vec<u32>,
+    /// Each player's outline colour as a record's ([`record_colour`]), or 0 for none: set
+    /// in `gather_players` every frame, read by the outline's pass (`outline.rs`), which
+    /// draws the plan's own parts for those that glow.
+    outline: Vec<u32>,
+    /// How many of `outline` are a colour this frame.
+    glowing: u32,
     /// True whenever any `raw_lights` entry changed since `packed_lights` was built.
     raw_lights_dirty: bool,
     /// `lightmap_rev` `packed_lights` was built against.
@@ -3427,6 +3437,8 @@ impl PersistentPlayerPlan {
         self.static_valid = false;
         self.any_gpu_plan = false;
         self.fallback_part_count = 0;
+        self.glowing = 0;
+        self.outline.clear();
         self.players.clear();
         self.player_slots.clear();
         self.held_limb_slots.clear();
@@ -3490,6 +3502,8 @@ struct TickAvatar {
     look: Option<Look>,
     can_fast_pose: bool,
     can_plan: bool,
+    /// The outline's colour as a record's ([`record_colour`]), or 0 for none.
+    outline: u32,
     held_valid: [bool; 2],
     held_rev_key: [u64; 2],
     /// Fast-path cached nametag metadata when non-obfuscated and glyph pages have arrived.
@@ -3932,6 +3946,9 @@ pub(crate) struct BlockEntityRenderer {
     player_rev_gen: u64,
     player_plan: PersistentPlayerPlan,
     player_plan_buf: CachedPlanBuf,
+    /// Where in this frame's `FrameData` the outline's pass put the plan's limbs, in
+    /// words, if it drew from them: the world's pass reads them there.
+    plan_limbs_at: Option<u32>,
     block_plan: PersistentBlockPlan,
     /// Scratch vectors reused by `rebuild_player_plan_or_emit` (zero per-rebuild allocations).
     plan_temp_instances: Vec<Instance>,
@@ -4453,6 +4470,7 @@ impl BlockEntityRenderer {
             player_rev_gen: 1,
             player_plan: PersistentPlayerPlan::default(),
             player_plan_buf: CachedPlanBuf::default(),
+            plan_limbs_at: None,
             block_plan: PersistentBlockPlan::default(),
             plan_temp_instances: Vec::new(),
             plan_temp_meta: Vec::new(),
@@ -5222,6 +5240,8 @@ impl BlockEntityRenderer {
         }
         self.instances.clear();
         self.player_plan.active_this_frame = false;
+        self.player_plan.glowing = 0;
+        self.plan_limbs_at = None;
         self.player_plan_max_dist = 0.0;
         self.block_plan.active_this_frame = false;
         self.block_plan.frame_sections.clear();
@@ -6418,7 +6438,7 @@ impl BlockEntityRenderer {
                         && can_fast_pose_base
                         && !r.invisible
                         && !look.blended
-                        && e.outline.is_none()
+                        && (PLAN_OUTLINES || e.outline.is_none())
                         && self.models.player_overlays_direct(look.slim)
                         && self.models.armour_matches_player(look.slim)
                         && (!any_worn
@@ -6557,6 +6577,7 @@ impl BlockEntityRenderer {
                     look: pre_look,
                     can_fast_pose: pre_can_fast_pose,
                     can_plan: pre_can_plan,
+                    outline: e.outline.map_or(0, record_colour),
                     held_valid: pre_held_valid,
                     held_rev_key: pre_held_rev_key,
                     name_settled,
@@ -6799,6 +6820,7 @@ impl BlockEntityRenderer {
             && self.player_plan.split_textures == self.split_model_textures;
         let mut plan_ok = plan_usable;
         let mut plan_matched = 0usize;
+        let mut plan_glowing = 0u32;
         let mut plan_eligible_count = 0usize;
         if !plan_usable {
             self.instances.reserve(order.len() * 4);
@@ -6944,7 +6966,10 @@ impl BlockEntityRenderer {
                         )) = direct_pose
                     {
                         let slot = slot_u32 as usize;
+                        // (Its shape is drawn from the plan: no parts to mark.)
                         self.outline_from(None);
+                        self.player_plan.outline[slot] = ta.outline;
+                        plan_glowing += u32::from(ta.outline != 0);
                         let eye_block = if ta.pos_stationary {
                             ta.eye_block_stationary
                         } else {
@@ -7480,7 +7505,10 @@ impl BlockEntityRenderer {
                 let can_plan = if meta_settled {
                     ta_opt.as_ref().expect("checked").can_plan
                 } else {
-                    !r.invisible && !look.blended && e.outline.is_none() && entry.skin.is_some()
+                    !r.invisible
+                        && !look.blended
+                        && (PLAN_OUTLINES || e.outline.is_none())
+                        && entry.skin.is_some()
                 };
                 if can_plan && (!any_worn || worn_valid) {
                     let (held_rev_key, held_valid) = if meta_settled {
@@ -7647,6 +7675,9 @@ impl BlockEntityRenderer {
                     if let Some(slot_u32) = matched_slot {
                         let slot = slot_u32 as usize;
                         plan_matched += 1;
+                        let glow = e.outline.map_or(0, record_colour);
+                        self.player_plan.outline[slot] = glow;
+                        plan_glowing += u32::from(glow != 0);
                         if self.player_plan.raw_lights[slot] != light {
                             self.player_plan.raw_lights[slot] = light;
                             self.player_plan.raw_lights_dirty = true;
@@ -8010,6 +8041,7 @@ impl BlockEntityRenderer {
             && plan_eligible_count == plan_matched
         {
             self.player_plan.active_this_frame = true;
+            self.player_plan.glowing = plan_glowing;
         } else if plan_eligible_count > 0 {
             self.rebuild_player_plan_or_emit(
                 &order,
@@ -8077,6 +8109,8 @@ impl BlockEntityRenderer {
             plan.limbs.clear();
             plan.limb_stamps.clear();
             plan.raw_lights.clear();
+            plan.outline.clear();
+            plan.glowing = 0;
             plan.players.reserve(plan_eligible_count);
             plan.player_slots.reserve(plan_eligible_count);
             plan.limb_stamps.reserve(plan_eligible_count);
@@ -8098,7 +8132,7 @@ impl BlockEntityRenderer {
             } else {
                 frame.own.as_ref().expect("own index present")
             };
-            if e.outline.is_some() {
+            if !PLAN_OUTLINES && e.outline.is_some() {
                 continue;
             }
             let r = e.avatar.as_deref().expect("avatar checked");
@@ -8208,6 +8242,9 @@ impl BlockEntityRenderer {
                     .limb_stamps
                     .push((from.map(f32::to_bits), entry.pose_rev));
                 self.player_plan.raw_lights.push(light);
+                let glow = e.outline.map_or(0, record_colour);
+                self.player_plan.outline.push(glow);
+                self.player_plan.glowing += u32::from(glow != 0);
                 for part in self.models.direct_player_parts(app_key.slim) {
                     if r.spectator && part.limb != 1 {
                         continue;
@@ -8287,6 +8324,9 @@ impl BlockEntityRenderer {
                     }
                 }
             } else {
+                // Too few for a plan: their parts as any other entity's, each player's
+                // marked with its outline.
+                self.outline_from(e.outline);
                 for part in self.models.direct_player_parts(app_key.slim) {
                     if r.spectator && part.limb != 1 {
                         continue;
@@ -13113,7 +13153,14 @@ impl BlockEntityRenderer {
                 plan.non_arm_dirty = true;
                 plan.packed_lightmap_rev = self.lightmap_rev;
             }
-            let limbs_words = (plan.limbs.len() * 12) as u32;
+            // (The limbs are in the frame's data already if the outline's pass drew from
+            // them.)
+            let shared_limbs = self.plan_limbs_at;
+            let limbs_words = if shared_limbs.is_some() {
+                0
+            } else {
+                (plan.limbs.len() * 12) as u32
+            };
             let lights_words = plan.packed_lights.len() as u32;
             let total_plan_words = limbs_words + lights_words;
             let needed_plan_bytes = u64::from(total_plan_words) * 4;
@@ -13127,7 +13174,7 @@ impl BlockEntityRenderer {
                 )
                 && let Some((limbs_base, plan_dst)) = frame_data.alloc(total_plan_words, 4)
             {
-                let limbs_byte_len = plan.limbs.len() * 48;
+                let limbs_byte_len = limbs_words as usize * 4;
                 let lights_byte_len = plan.packed_lights.len() * 4;
                 #[cfg(target_endian = "little")]
                 // SAFETY: `Affine` is 48 contiguous little-endian bytes (`[[f32; 4]; 3]`) and
@@ -13144,7 +13191,11 @@ impl BlockEntityRenderer {
                         lights_byte_len,
                     );
                 }
-                plan_binding = Some((plan_vbuf, limbs_base, limbs_base + limbs_words));
+                plan_binding = Some((
+                    plan_vbuf,
+                    shared_limbs.unwrap_or(limbs_base),
+                    limbs_base + limbs_words,
+                ));
             }
         }
 

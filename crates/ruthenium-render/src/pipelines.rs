@@ -57,6 +57,16 @@ pub const MODEL_PLAN_VERTEX: VertexInput = VertexInput {
     }],
 };
 
+/// [`MODEL_PLAN_VERTEX`] without the normal, which `model_plan_outline.vert` does not
+/// read: the plan's record is at location 2.
+pub const MODEL_PLAN_OUTLINE_VERTEX: VertexInput = VertexInput {
+    stride: crate::block_entity::renderer::MODEL_OUTLINE_VERTEX.stride,
+    attributes: crate::block_entity::renderer::MODEL_OUTLINE_VERTEX.attributes,
+    per_instance: false,
+    instance_stride: 16,
+    instance_attributes: MODEL_PLAN_VERTEX.instance_attributes,
+};
+
 /// Position-only vertex layout for `sky_flat.vert` reading from `SKY_VERTEX`'s 24-byte stride.
 const SKY_FLAT_POS_VERTEX: VertexInput = VertexInput {
     stride: crate::sky::SKY_VERTEX_BYTES as u32,
@@ -298,6 +308,10 @@ pub enum PipelineId {
     /// those seen from both sides.
     ModelOutline,
     ModelOutlineFaces,
+    /// The same for the players drawn from the persistent plan: their parts as the plan's
+    /// 16-byte records (`model_plan_outline.vert`).
+    ModelPlanOutline,
+    ModelPlanOutlineFaces,
 }
 
 impl PipelineId {
@@ -316,7 +330,7 @@ impl PipelineId {
         PipelineId::Layer as usize,
     ];
 
-    pub const ALL: [PipelineId; 151] = [
+    pub const ALL: [PipelineId; 153] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -468,6 +482,8 @@ impl PipelineId {
         PipelineId::OutlineComposite,
         PipelineId::ModelOutline,
         PipelineId::ModelOutlineFaces,
+        PipelineId::ModelPlanOutline,
+        PipelineId::ModelPlanOutlineFaces,
     ];
 
     /// The pipeline that draws the same in a pass with a depth attachment, for the
@@ -803,9 +819,16 @@ impl PipelineId {
             cull_front: false,
             vertex_spec0: None,
         };
+        let plan_glow_shape = |name, cull_back| GraphicsDesc {
+            vertex: shaders::MODEL_PLAN_OUTLINE_VERT.words(),
+            vertex_input: Some(MODEL_PLAN_OUTLINE_VERTEX),
+            ..glow_shape(name, cull_back)
+        };
         match self {
             PipelineId::ModelOutline => glow_shape("model_outline", true),
             PipelineId::ModelOutlineFaces => glow_shape("model_outline_faces", false),
+            PipelineId::ModelPlanOutline => plan_glow_shape("model_plan_outline", true),
+            PipelineId::ModelPlanOutlineFaces => plan_glow_shape("model_plan_outline_faces", false),
             PipelineId::Post => GraphicsDesc::flat(
                 "post",
                 shaders::BACKGROUND_VERT.words(),
