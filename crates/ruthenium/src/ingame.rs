@@ -717,7 +717,7 @@ pub fn terrain_lines(s: &WorldStats) -> String {
         f64::from(s.slowest_animation_micros) / 1000.0,
         mib(s.pool.reserved_bytes),
         mib(s.pool.payload_bytes),
-        mib(ruthenium_render::terrain::POOL_ENVELOPE),
+        mib(s.envelope_bytes),
         s.dropped,
         s.overflowed,
     )

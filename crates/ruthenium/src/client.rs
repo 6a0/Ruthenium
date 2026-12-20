@@ -79,6 +79,8 @@ pub struct Options {
     pub vsync: Option<bool>,
     /// `--tearing on|off`: the Tearing setting for this run.
     pub tearing: Option<bool>,
+    /// `--render-distance <chunks>`: the Render Distance setting for this run.
+    pub render_distance: Option<u32>,
     /// VRR auto-cap mode (`--vrr-cap auto|on|off`).
     pub vrr_cap: VrrCapMode,
     /// Enable `VK_EXT_present_timing` when supported (`--present-timing on|off`).
@@ -363,6 +365,7 @@ impl Options {
         let mut o = Options {
             vsync: None,
             tearing: None,
+            render_distance: None,
             vrr_cap: VrrCapMode::Auto,
             present_timing: true,
             anti_lag: true,
@@ -500,6 +503,15 @@ impl Options {
                     "off" => o.tearing = Some(false),
                     v => return Err(format!("--tearing takes on or off, not {v:?}")),
                 },
+                "--render-distance" => {
+                    let v = value("a number of chunks, 2 to 32")?;
+                    let chunks = v
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (2..=32).contains(n))
+                        .ok_or_else(|| format!("--render-distance: not 2 to 32: {v}"))?;
+                    o.render_distance = Some(chunks);
+                }
                 "--fullscreen" => match value("on or off")?.as_str() {
                     "on" => o.fullscreen = Some(true),
                     "off" => o.fullscreen = Some(false),
@@ -1352,6 +1364,9 @@ fn run_inner(
     }
     if let Some(v) = opts.tearing {
         settings.settings.tearing = v;
+    }
+    if let Some(chunks) = opts.render_distance {
+        settings.settings.game.render_distance = chunks;
     }
     if let Some(on) = opts.fullscreen {
         settings.settings.fullscreen = on;
@@ -2968,7 +2983,9 @@ fn run_inner(
                 "light_flicker": renderer.atmosphere_options().flicker,
                 "particles": renderer.particles(),
                 "mesh_workers": menu.mesh_workers(),
-                "envelope_bytes": ruthenium_render::terrain::POOL_ENVELOPE,
+                "envelope_bytes": renderer
+                    .world_stats()
+                    .map_or(ruthenium_render::terrain::POOL_ENVELOPE, |s| s.envelope_bytes),
                 "at_capture_start": at_start,
                 "at_capture_end": at_end,
                 "at_exit": capture_state(&renderer),

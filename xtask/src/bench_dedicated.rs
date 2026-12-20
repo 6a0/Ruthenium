@@ -43,9 +43,10 @@ use crate::routes::{self, Checked, Route};
 use crate::scenes;
 use crate::server::{self, Server};
 
-const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--mods <label>=<folder>] [--lunar <launcher>=<profile id>] [--player <name>] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig,blocks,crowd,glow1,glow10,glow100,glow400,lobby,base] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--fullscreen] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--chat <text>] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
+const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--mods <label>=<folder>] [--lunar <launcher>=<profile id>] [--player <name>] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig,blocks,crowd,glow1,glow10,glow100,glow400,lobby,base] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--view-distance <chunks>] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--fullscreen] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--chat <text>] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
 /// The view and simulation distance of the server and the render distance of the
-/// clients, as in the integrated-server scenes.
+/// clients, as in the integrated-server scenes, unless `--view-distance` gives another
+/// (the gates and the baselines are of this one).
 const VIEW_DISTANCE: i32 = 12;
 /// The scoreboard team whose collision rule keeps mobs from pushing the player off
 /// its route.
@@ -77,6 +78,9 @@ struct Options {
     reps: u32,
     headless_reps: u32,
     warmup: f64,
+    /// The view and simulation distance of the server and the render distance of the
+    /// clients, in chunks.
+    view_distance: i32,
     duration: f64,
     gpu: Gpu,
     java: Option<PathBuf>,
@@ -144,6 +148,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         reps: 3,
         headless_reps: 1,
         warmup: 10.0,
+        view_distance: VIEW_DISTANCE,
         duration: 60.0,
         gpu: Gpu::Auto,
         java: None,
@@ -249,6 +254,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     "--headless-reps" => o.headless_reps = (num(value)? as u32).max(1),
                     "--warmup" => o.warmup = num(value)?,
                     "--duration" => o.duration = num(value)?,
+                    "--view-distance" => {
+                        o.view_distance = value
+                            .parse()
+                            .ok()
+                            .filter(|d| (2..=32).contains(d))
+                            .ok_or_else(|| format!("--view-distance: not 2 to 32: {value}"))?
+                    }
                     "--gpu" => o.gpu = Gpu::parse(value)?,
                     "--java" => o.java = Some(PathBuf::from(value)),
                     "--server-jar" => o.server_jar = Some(PathBuf::from(value)),
@@ -523,7 +535,7 @@ impl Harness<'_> {
             self.spawn,
             self.o.warmup,
             self.o.duration,
-            VIEW_DISTANCE,
+            self.o.view_distance,
         )?;
         let route = match &built {
             Some(b) => route.built(b.name, b.start, b.yaw, b.pitch, b.hover),
@@ -564,7 +576,7 @@ impl Harness<'_> {
                 java: &self.game.java,
                 jar: &self.server_jar,
                 runtime: &runtime,
-                view_distance: VIEW_DISTANCE,
+                view_distance: self.o.view_distance,
                 accept_eula: self.o.accept_eula,
             },
         )?;
@@ -628,8 +640,8 @@ impl Trial {
             "jarSha1": server::JAR_SHA1,
             "java": harness.game.java_description,
             "jvmArgs": server::JVM_ARGS,
-            "viewDistance": VIEW_DISTANCE,
-            "simulationDistance": VIEW_DISTANCE,
+            "viewDistance": harness.o.view_distance,
+            "simulationDistance": harness.o.view_distance,
             "player": game::player(),
             "worldCopy": self.world,
             "joinedAt": logged_in_at(&std::fs::read_to_string(&self.server.log).unwrap_or_default()),
@@ -804,6 +816,12 @@ impl Harness<'_> {
             .arg(&record)
             .arg("--bench-out")
             .arg(&summary);
+        // (Only when asked for: an older binary given by `--bin` does not know it.)
+        if self.o.view_distance != VIEW_DISTANCE {
+            command
+                .arg("--render-distance")
+                .arg(self.o.view_distance.to_string());
+        }
         if self.o.hand || self.o.bare {
             command.args(["--hud", "off"]);
         }
@@ -919,7 +937,7 @@ impl Harness<'_> {
             },
             "framebufferWidth": own["swapchain"]["width"],
             "framebufferHeight": own["swapchain"]["height"],
-            "renderDistance": VIEW_DISTANCE,
+            "renderDistance": self.o.view_distance,
             "frameIntervalsNs": intervals,
             "jvmStartEpochMs": own["started_epoch_ms"],
             "measureStartEpochMs": markers["captureStartEpochMs"],
@@ -1260,7 +1278,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         chat: o.chat.clone(),
         clouds: o.clouds.clone(),
         weather_time: o.weather_time,
-        render_distance: VIEW_DISTANCE as u32,
+        render_distance: o.view_distance as u32,
         gpu: o.gpu,
         fullscreen: o.fullscreen,
         mods: o.mods.clone(),
@@ -1304,7 +1322,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "server": "vanilla 26.3 dedicated server, same machine, loopback",
         "serverJarSha1": server::JAR_SHA1,
         "serverJvmArgs": server::JVM_ARGS,
-        "viewDistance": VIEW_DISTANCE,
+        "viewDistance": o.view_distance,
         "warmupSeconds": o.warmup,
         "captureSeconds": o.duration,
         "trials": harness.trials.display().to_string(),

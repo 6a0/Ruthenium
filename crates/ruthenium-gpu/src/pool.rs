@@ -753,7 +753,22 @@ impl RangePool {
         self.min_largest_free = bytes;
     }
 
-    /// The configuration the pool was made with.
+    /// Changes the most bytes of pages the pool may hold. Never under what it holds now
+    /// with the page that is on its way, nor under one page: pages beyond a smaller
+    /// budget stay until they are empty and released, and no further one is asked for
+    /// (set it again then, to hold the pool to it).
+    pub fn set_budget_bytes(&mut self, bytes: u64) {
+        let ahead = if self.page_pending {
+            self.config.page_bytes
+        } else {
+            0
+        };
+        self.config.budget_bytes = bytes
+            .max(self.stats.reserved_bytes.saturating_add(ahead))
+            .max(self.config.page_bytes);
+    }
+
+    /// The pool's configuration (its budget as last set).
     pub fn config(&self) -> &PoolConfig {
         &self.config
     }
@@ -1592,6 +1607,33 @@ mod tests {
         assert_eq!((stats.pages, stats.reserved_bytes), (4, 4096));
         assert_eq!((stats.failures, stats.failures_with_space), (5, 0));
         assert_eq!((stats.pages_added, stats.peak_reserved_bytes), (4, 4096));
+    }
+
+    #[test]
+    fn a_budget_can_change() {
+        let mut pool = pool_with_pages(small(), 4);
+        for _ in 0..4 {
+            assert!(pool.alloc(1024, 4).is_ok());
+        }
+        assert_eq!(pool.alloc(4, 4), Err(PoolError::Full));
+        assert!(!pool.wants_page(), "the budget is spent");
+        // A larger one lets the pool grow again.
+        pool.set_budget_bytes(6 * 1024);
+        assert_eq!(pool.config().budget_bytes, 6 * 1024);
+        assert_eq!(pool.alloc(4, 4), Err(PoolError::Growing));
+        assert!(pool.wants_page());
+        // A smaller one is never under the pages there are, nor under one on its way:
+        // adding that page does not panic, and no further one is wanted.
+        pool.page_requested();
+        pool.set_budget_bytes(1024);
+        assert_eq!(pool.config().budget_bytes, 5 * 1024);
+        assert_eq!(pool.add_page(), 4);
+        assert!(!pool.wants_page());
+        // Nor under one page.
+        let mut empty = RangePool::new(small());
+        empty.set_budget_bytes(0);
+        assert_eq!(empty.config().budget_bytes, 1024);
+        assert!(empty.wants_page());
     }
 
     #[test]

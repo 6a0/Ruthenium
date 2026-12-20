@@ -565,6 +565,10 @@ Latency is from the frame in which the render thread learns of a change to the f
 - **Fragmentation.** Every allocation that found no room did so with enough free bytes in total, spread over pages in pieces too small for it, and each made the pool add a page. In flight the pool added 55 pages of 4 MiB and released 6. Ranges are never moved.
 - **Against the targets** of 600 MB of RSS and 300 MB of GPU memory at this view distance: 357 MiB and 272 MiB at most. The vanilla client's runs took 4.9 GiB and 783 MiB.
 
+### Farther than 12 chunks
+
+The terrain's buffers were planned for 12 chunks (108 MiB, meshes left out at twice that) whatever the render distance: at 24 chunks 2,531 meshes found no room in the base scene (208 MiB of pages, full), and those sections were missing from the picture. The plan now follows the columns in view (415 MiB at 24 chunks, 730 at 32; as before up to 12), with meshes left out at twice it or at half the GPU's own memory, whichever is less. At 24 chunks on 2026-12-20 (RTX 5070, `--view-distance 24`, one 20 s run each): base 3,522 frames a second with 304 MiB of pages, the flight 1,574 with 368 MiB, no mesh left out. The flight there is no longer the GPU's alone: the main thread's work is 0.265 ms a frame against 0.415 ms of GPU time, 0.174 ms of it the terrain's draw (1,440 sections of 5,900 tested, every frame anew while the camera moves), and the 64 slowest frames are mostly the main thread's (1.5 to 4.7 ms).
+
 ## What the measurements changed
 
 Three things were found with the per-frame log (`--frame-log`) on the fly route and fixed before the runs above. Before them, the default options gave about 2,300 FPS there with 1% lows near 370.

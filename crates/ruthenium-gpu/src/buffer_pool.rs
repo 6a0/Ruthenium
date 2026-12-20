@@ -240,6 +240,13 @@ impl BufferPool {
         self.ranges.set_release_after_time(dur);
     }
 
+    /// Changes the most bytes of pages the pool may hold, as
+    /// [`RangePool::set_budget_bytes`] does: the pages it holds, and one on its way,
+    /// are within any budget.
+    pub fn set_budget(&mut self, bytes: u64) {
+        self.ranges.set_budget_bytes(bytes);
+    }
+
     /// Configures a minimum largest contiguous free interval before growing a new page.
     pub fn set_min_largest_free(&mut self, bytes: u64) {
         self.ranges.set_min_largest_free(bytes);

@@ -50,6 +50,8 @@ With no command, opens the game window. Options:
   --tearing <on|off>     without VSync: show a frame the moment it is done (on), or
                          whole frames only (mailbox, else FIFO), for this run
   --fullscreen <on|off>  fullscreen on the window's display, or a window, for this run
+  --render-distance <chunks>
+                         the Render Distance setting (2 to 32) for this run
   --fps-cap <fps>        frame limiter (sleep, then spin, to exact deadlines) for
                          this run, until Max Frame Rate changes
   --vrr-cap <auto|on|off>

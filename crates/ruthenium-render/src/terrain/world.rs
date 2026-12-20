@@ -80,14 +80,46 @@ const SORT_POOL_BUDGET: u64 = 16 << 20;
 /// shown in the statistics, and meshes are only left out at twice it.
 pub const POOL_ENVELOPE: u64 = 108 << 20;
 const POOL_BUDGET: u64 = 2 * POOL_ENVELOPE;
+/// The view distance [`POOL_ENVELOPE`] is planned for.
+const PLANNED_VIEW_DISTANCE: i32 = 12;
+
+/// What the terrain's buffers are planned to take at a view distance of this many
+/// chunks: [`POOL_ENVELOPE`] up to 12, and beyond that as many times it as there are
+/// columns in view.
+pub fn pool_envelope(view_distance: i32) -> u64 {
+    let columns = |chunks: i32| {
+        let side = 2 * u64::from(chunks.clamp(PLANNED_VIEW_DISTANCE, 64).unsigned_abs()) + 1;
+        side * side
+    };
+    POOL_ENVELOPE * columns(view_distance) / columns(PLANNED_VIEW_DISTANCE)
+}
+
+/// The most the terrain's buffers may take at a view distance, where meshes are left
+/// out: twice what is planned, but no more than `most` (half the GPU's own memory)
+/// where that is more than the budget at 12 chunks.
+fn pool_budget(view_distance: i32, most: u64) -> u64 {
+    (2 * pool_envelope(view_distance)).min(most.max(POOL_BUDGET))
+}
+
+/// Half of the largest heap of the GPU's own memory: what the terrain's buffers are
+/// held under at any view distance.
+fn most_pool_bytes(gpu: &Gpu) -> u64 {
+    gpu.memory_report()
+        .heaps
+        .iter()
+        .filter(|heap| heap.device_local)
+        .map(|heap| heap.size / 2)
+        .max()
+        .unwrap_or(u64::MAX)
+}
 /// How much more room than when it was refused there has to be before a mesh is tried again.
 const STARVED_ROOM: u64 = 1 << 20;
 
 /// Bytes of meshes out of the visibility graph's reach to let go of. They are kept for when
 /// the camera reaches them again, until the pool can have no further page and has less than
 /// one free (what is being let go of already counts as free).
-fn evict_bytes(pool: &PoolStats) -> u64 {
-    if pool.reserved_bytes + PAGE_BYTES <= POOL_BUDGET {
+fn evict_bytes(pool: &PoolStats, budget: u64) -> u64 {
+    if pool.reserved_bytes + PAGE_BYTES <= budget {
         return 0;
     }
     PAGE_BYTES.saturating_sub(pool.free_bytes + pool.retiring_bytes)
@@ -1425,6 +1457,9 @@ pub struct WorldStats {
     /// quad indices and the meshes on their way in or out.
     pub mesh_bytes: u64,
     pub pool: PoolStats,
+    /// What the terrain's buffers are planned to take at the view distance now
+    /// ([`pool_envelope`]).
+    pub envelope_bytes: u64,
     /// The last frame's block entities.
     pub block_entities: crate::block_entity::renderer::BlockEntityStats,
     /// Cave culling is on: only what the visibility graph reaches from the camera is
@@ -1666,6 +1701,12 @@ pub(crate) struct WorldRenderer {
     starved: Vec<SectionKey>,
     starved_free: u64,
     warned_envelope: bool,
+    /// The most the terrain's buffers may take whatever the view distance
+    /// ([`most_pool_bytes`]), and what they are planned to take and may take at the
+    /// view distance of the last update.
+    pool_most: u64,
+    pool_envelope: u64,
+    pool_budget: u64,
 }
 
 /// The series of [`WorldLatencies`], in its fields' order.
@@ -2081,6 +2122,7 @@ impl WorldRenderer {
         if !gpu.caps().unified_memory {
             uploads.enable_worker_staging(WORKER_STAGING_BYTES)?;
         }
+        let pool_most = most_pool_bytes(gpu);
         let mut pool = BufferPool::new_direct(
             gpu.clone(),
             PoolConfig {
@@ -2260,6 +2302,9 @@ impl WorldRenderer {
             starved: Vec::new(),
             starved_free: 0,
             warned_envelope: false,
+            pool_most,
+            pool_envelope: POOL_ENVELOPE,
+            pool_budget: POOL_BUDGET,
         })
     }
 
@@ -2411,6 +2456,7 @@ impl WorldRenderer {
             sorting: self.workers.sorts_out() + self.sorted.len(),
             animated_sprites: self.animations.len(),
             pool: self.pool.stats(),
+            envelope_bytes: self.pool_envelope,
             culling: self.visibility.is_some(),
             reached: self.tracker.reached(),
             hidden: meshed - self.tracker.meshes().count(),
@@ -2660,6 +2706,11 @@ impl WorldRenderer {
         frame: u64,
     ) {
         profiling::scope!("world_update");
+        // The terrain's memory follows the view distance (every frame: a budget made
+        // smaller takes hold as pages empty).
+        self.pool_envelope = pool_envelope(view_distance);
+        self.pool_budget = pool_budget(view_distance, self.pool_most);
+        self.pool.set_budget(self.pool_budget);
         let block = camera.position.map(|c| c.floor() as i32);
         let section: SectionKey = block.map(|b| b >> 4);
         self.camera = camera.position;
@@ -2692,7 +2743,7 @@ impl WorldRenderer {
             self.evacuate_sparse_tail(frame);
         }
         let reserved = self.pool.reserved_bytes();
-        let short = evict_bytes(&self.pool.stats());
+        let short = evict_bytes(&self.pool.stats(), self.pool_budget);
         if short > 0 {
             self.removed.clear();
             self.tracker
@@ -2713,12 +2764,12 @@ impl WorldRenderer {
                 self.tracker.retry(key);
             }
         }
-        if reserved > POOL_ENVELOPE && !self.warned_envelope {
+        if reserved > self.pool_envelope && !self.warned_envelope {
             self.warned_envelope = true;
             eprintln!(
                 "[render] the terrain's buffers hold {} MiB, more than the {} MiB planned for them",
                 reserved >> 20,
-                POOL_ENVELOPE >> 20
+                self.pool_envelope >> 20
             );
         }
         if !self.indices_ready
@@ -6964,14 +7015,43 @@ mod tests {
         };
         // Past what is planned for, with pages to come.
         let planned = POOL_ENVELOPE / PAGE_BYTES + 1;
-        assert_eq!(evict_bytes(&pool(planned, 0, 0)), 0);
+        assert_eq!(evict_bytes(&pool(planned, 0, 0), POOL_BUDGET), 0);
         let most = POOL_BUDGET / PAGE_BYTES;
-        assert_eq!(evict_bytes(&pool(most - 1, 0, 0)), 0);
-        assert_eq!(evict_bytes(&pool(most, 0, 0)), PAGE_BYTES);
+        assert_eq!(evict_bytes(&pool(most - 1, 0, 0), POOL_BUDGET), 0);
+        assert_eq!(evict_bytes(&pool(most, 0, 0), POOL_BUDGET), PAGE_BYTES);
         assert_eq!(
-            evict_bytes(&pool(most, 1 << 20, 2 << 20)),
+            evict_bytes(&pool(most, 1 << 20, 2 << 20), POOL_BUDGET),
             PAGE_BYTES - (3 << 20)
         );
-        assert_eq!(evict_bytes(&pool(most, PAGE_BYTES, 0)), 0);
+        assert_eq!(evict_bytes(&pool(most, PAGE_BYTES, 0), POOL_BUDGET), 0);
+        // A farther view has a larger budget: the same pool keeps what is hidden.
+        let far = pool_budget(24, u64::MAX);
+        assert_eq!(evict_bytes(&pool(most, 0, 0), far), 0);
+        assert_eq!(evict_bytes(&pool(far / PAGE_BYTES, 0, 0), far), PAGE_BYTES);
+    }
+
+    /// The terrain's memory is planned by the columns in view, and held under half
+    /// the GPU's own.
+    #[test]
+    fn the_terrains_memory_follows_the_view_distance() {
+        // As it was up to 12 chunks, and no less under them.
+        for chunks in [-1, 0, 2, 8, 12] {
+            assert_eq!(pool_envelope(chunks), POOL_ENVELOPE, "{chunks}");
+            assert_eq!(pool_budget(chunks, u64::MAX), POOL_BUDGET, "{chunks}");
+        }
+        // 49 x 49 columns against 25 x 25, and 65 x 65.
+        assert_eq!(pool_envelope(24), POOL_ENVELOPE * 2401 / 625);
+        assert_eq!(pool_envelope(32), POOL_ENVELOPE * 4225 / 625);
+        assert_eq!(pool_budget(32, u64::MAX), 2 * pool_envelope(32));
+        assert!(pool_envelope(13) > POOL_ENVELOPE);
+        // What no server sends plans no more than 64 chunks do.
+        assert_eq!(pool_envelope(i32::MAX), pool_envelope(64));
+        // Half of a 2 GiB card's memory holds the budget of 32 chunks down, not that
+        // of 16; a card with less than the budget at 12 chunks keeps that one.
+        let most = 1 << 30;
+        assert_eq!(pool_budget(32, most), most);
+        assert_eq!(pool_budget(16, most), 2 * pool_envelope(16));
+        assert_eq!(pool_budget(32, 64 << 20), POOL_BUDGET);
+        assert_eq!(pool_budget(12, 64 << 20), POOL_BUDGET);
     }
 }
