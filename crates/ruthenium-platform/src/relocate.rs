@@ -208,7 +208,7 @@ pub fn signed_like(own: &Path, copy: &Path) -> Result<(), String> {
     );
     let requirement = text
         .lines()
-        .find_map(|l| l.trim().strip_prefix("designated => "))
+        .find_map(designated_requirement)
         .ok_or_else(|| format!("{} is not signed: {}", own.display(), text.trim()))?;
     let mut verify = Command::new("/usr/bin/codesign");
     verify.args(["--verify", "--deep", "--strict"]);
@@ -227,6 +227,14 @@ pub fn signed_like(own: &Path, copy: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&checked.stderr).trim()
         ))
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn designated_requirement(line: &str) -> Option<&str> {
+    let line = line.trim();
+    line.strip_prefix("# ")
+        .unwrap_or(line)
+        .strip_prefix("designated => ")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -532,6 +540,17 @@ mod tests {
         assert!(is_ad_hoc_requirement("cdhash H\"0123456789abcdef\""));
         assert!(!is_ad_hoc_requirement("anchor apple generic"));
         assert!(!is_ad_hoc_requirement(""));
+    }
+
+    #[test]
+    fn an_implicit_requirement_is_read_too() {
+        let ad_hoc = "# designated => cdhash H\"905b\" or cdhash H\"aee9\"";
+        let req = designated_requirement(ad_hoc).unwrap();
+        assert_eq!(req, "cdhash H\"905b\" or cdhash H\"aee9\"");
+        assert!(is_ad_hoc_requirement(req));
+        let signed = "designated => anchor apple";
+        assert_eq!(designated_requirement(signed), Some("anchor apple"));
+        assert_eq!(designated_requirement("Executable=/x"), None);
     }
 
     #[test]
