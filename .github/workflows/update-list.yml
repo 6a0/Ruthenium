@@ -1,0 +1,68 @@
+name: Renew the update list
+
+# The signed list on the newest release is believed for 90 days. Twice a month this signs
+# it again, saying the same, so that copies installed long ago still find their update
+# when no release has been made for a while (docs/releasing.md).
+on:
+  schedule:
+    - cron: '17 5 1,15 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  renew:
+    # Given the signing key, like the release job: GitHub's own actions and this
+    # repository's tools only, and the key in the environment of one step.
+    name: Sign the newest release's list again
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The newest release
+        id: newest
+        run: |
+          # Only "there is none" is a quiet end: anything else that goes wrong fails the run.
+          if ! tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>&1); then
+            if grep -q 'HTTP 404' <<< "$tag"; then
+              echo "No release yet: nothing to renew." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::$tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern update-list.txt --dir old
+      # Built before the key is anywhere: no build script runs with it.
+      - name: Build the signing tool
+        if: steps.newest.outputs.tag
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked -p xtask
+      # Refused unless one of the updater's keys signed the list that is there.
+      - name: Sign it again
+        if: steps.newest.outputs.tag
+        env:
+          RUTHENIUM_UPDATE_KEY: ${{ secrets.RUTHENIUM_UPDATE_KEY }}
+        run: target/debug/xtask update-list --renew old/update-list.txt --out update-list.txt
+      - name: Put it in the old one's place
+        if: steps.newest.outputs.tag
+        env:
+          TAG: ${{ steps.newest.outputs.tag }}
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber update-list.txt
+          echo "Renewed the list of $TAG." >> "$GITHUB_STEP_SUMMARY"

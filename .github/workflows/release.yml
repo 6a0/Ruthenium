@@ -1,0 +1,265 @@
+name: Release
+
+# A tag v<version> on a commit of main whose CI passed makes a release: the builds, the
+# signed update list, and the release on GitHub that installed copies look at
+# (docs/releasing.md).
+#
+# Started by hand instead (Actions, "Run workflow", or `gh workflow run release.yml`) it
+# is a rehearsal: the same builds, kept with the run for 14 days, and the list signed and
+# thrown away. Nothing is released. That is also how to get a build to hand to a tester.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The release profile keeps line tables, for profiling: 100 MB of a Linux build. Players
+  # get the build without them, with the functions' names left in for backtraces.
+  CARGO_PROFILE_RELEASE_STRIP: debuginfo
+
+# bash everywhere, and a failure anywhere in a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: What is being released
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The version, and whether this is a release
+        id: version
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          # Numbers and dots only: the updater orders nothing else.
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::the workspace's version is \"$version\", not three numbers"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Ruthenium $version ($GITHUB_REF_TYPE $GITHUB_REF_NAME)" >> "$GITHUB_STEP_SUMMARY"
+      # A tag cannot be moved or deleted (the "versions" ruleset), so a wrong one is
+      # refused here, before anything is built.
+      - name: The tag is this version's, on main, and CI passed
+        if: steps.version.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, and Cargo.toml says $VERSION (so v$VERSION)"
+            exit 1
+          fi
+          if [[ "$VERSION" == 0.0.0 ]]; then
+            echo "::error::0.0.0 is no release: every other version is newer"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main"
+            exit 1
+          fi
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+            --status success --limit 1 --json databaseId --jq length)
+          if [[ "$passed" != 1 ]]; then
+            echo "::error::CI has not passed for $GITHUB_SHA: wait for it, then run this again"
+            exit 1
+          fi
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::there is a release $GITHUB_REF_NAME already"
+            exit 1
+          fi
+
+  exporters:
+    name: Exporter bundle
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      # Official jars, pinned by SHA-1, as build-time input only: they stay in
+      # git-ignored cache/ and are never cached or uploaded.
+      - run: cargo xtask fetch-compile-deps
+      # Fails if the bundle holds any class outside dev/ruthenium/.
+      - run: cargo xtask exporters --deps cache/compile-deps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruthenium-exporters
+          path: target/java/ruthenium-exporters.jar
+          if-no-files-found: error
+          retention-days: 1
+
+  # No build cache in these jobs: a release is built from the sources and Cargo.lock alone.
+  windows:
+    name: Windows (x86-64)
+    needs: [check, exporters]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: ruthenium-exporters
+          path: target/java
+      - run: cargo build --release --locked -p ruthenium --features ruthenium/self-install
+      - name: Check the build
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: bash .github/check-release-build.sh target/release/ruthenium.exe "$VERSION"
+      - run: cp target/release/ruthenium.exe ruthenium-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruthenium-windows-x86_64
+          path: ruthenium-windows-x86_64.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    # Built in Ubuntu 22.04, whatever the runner is, so that the build asks for no newer
+    # C library than 22.04's (glibc 2.35): it then starts on Debian 12, Fedora 36 and
+    # whatever came after them.
+    name: Linux (x86-64)
+    needs: [check, exporters]
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    env:
+      NEWEST_GLIBC: '2.35'
+    steps:
+      - name: Build tools and what SDL3 is built against
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            pkg-config cmake ninja-build binutils \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+            libegl1-mesa-dev libdrm-dev libgbm-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev \
+            libasound2-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: ruthenium-exporters
+          path: target/java
+      - run: cargo build --release --locked -p ruthenium --features ruthenium/sdl-static,ruthenium/self-install
+      - name: Check the build
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: bash .github/check-release-build.sh target/release/ruthenium "$VERSION"
+      - name: Check the C library it asks for
+        run: |
+          objdump -p target/release/ruthenium | grep NEEDED
+          asks=$(objdump -T target/release/ruthenium | grep -o 'GLIBC_[0-9.]*' | sort -u -V | tail -n 1)
+          echo "the newest it asks for: $asks"
+          newest=$(printf '%s\n' "${asks#GLIBC_}" "$NEWEST_GLIBC" | sort -V | tail -n 1)
+          if [[ "$newest" != "$NEWEST_GLIBC" ]]; then
+            echo "::error::the build asks for $asks, newer than glibc $NEWEST_GLIBC"
+            exit 1
+          fi
+      - run: cp target/release/ruthenium ruthenium-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruthenium-linux-x86_64
+          path: ruthenium-linux-x86_64
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    # The only job that is given the signing key, and the only one that may write to the
+    # repository. It runs GitHub's own actions and the tools in this repository, nothing
+    # else, and the key is in the environment of one step.
+    name: Sign and release
+    needs: [check, windows, linux]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      RELEASE: ${{ needs.check.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ruthenium-*-x86_64
+          path: dist
+          merge-multiple: true
+      - name: The files of the release
+        run: |
+          cd dist
+          ls -l
+          # Linux, for people: a browser's download has no right to run, a tarball keeps it.
+          # The bare file is what the updater fetches.
+          mkdir pack
+          cp ruthenium-linux-x86_64 pack/ruthenium
+          chmod 755 pack/ruthenium
+          tar -C pack --owner=0 --group=0 -czf ruthenium-linux-x86_64.tar.gz ruthenium
+          rm -r pack
+      # Built before the key is anywhere: no build script runs with it.
+      - name: Build the signing tool
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked -p xtask
+      - name: Sign the update list
+        env:
+          RUTHENIUM_UPDATE_KEY: ${{ secrets.RUTHENIUM_UPDATE_KEY }}
+        run: |
+          at="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+          target/debug/xtask update-list --version "$VERSION" --out dist/update-list.txt \
+            --build "windows-x86_64=dist/ruthenium-windows-x86_64.exe=$at/ruthenium-windows-x86_64.exe" \
+            --build "linux-x86_64=dist/ruthenium-linux-x86_64=$at/ruthenium-linux-x86_64"
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum ruthenium-* > SHA256SUMS.txt
+          {
+            echo '### Ruthenium '"$VERSION"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # A draft first, so that "latest" never names a release with files still to come:
+      # installed copies read the list from there.
+      - name: Release
+        if: env.RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$VERSION"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Ruthenium $VERSION" --notes-file .github/release-notes.md --generate-notes \
+            dist/ruthenium-windows-x86_64.exe dist/ruthenium-linux-x86_64.tar.gz \
+            dist/ruthenium-linux-x86_64 dist/update-list.txt dist/SHA256SUMS.txt
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+      # A rehearsal's list is signed to show that signing works, and goes no further.
+      - name: Nothing is released
+        if: env.RELEASE != 'true'
+        run: |
+          rm dist/update-list.txt
+          echo "A rehearsal: nothing was released. The builds are this run's artifacts." >> "$GITHUB_STEP_SUMMARY"
