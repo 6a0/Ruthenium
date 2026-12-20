@@ -15,6 +15,9 @@ use crate::sky::SkyImage;
 const KEPT: usize = 512;
 
 /// The default skins' pictures, in their order, below `textures/entity/player`.
+/// (A bit each in [`Skins::take_wanted_defaults`].)
+const _: () = assert!(DEFAULT_SKINS <= 32);
+
 const NAMES: [&str; DEFAULT_SKINS / 2] = [
     "alex", "ari", "efe", "kai", "makena", "noor", "steve", "sunny", "zuri",
 ];
@@ -252,6 +255,9 @@ pub(super) struct Skins {
     /// Pictures that were replaced.
     old: Vec<TextureId>,
     defaults: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS],
+    /// The default skins a look was asked with that are not there, a bit each: on the
+    /// fixed texture table they are made when first worn ([`Self::take_wanted_defaults`]).
+    wanted_defaults: std::cell::Cell<u32>,
     frame: u64,
     /// Pointer-keyed fast cache for ready skins (`Arc::as_ptr(source) as usize`), cleared
     /// whenever entries or defaults change so steady-state `look` avoids hashing strings.
@@ -278,6 +284,7 @@ impl Skins {
             found: false,
             old: Vec::new(),
             defaults,
+            wanted_defaults: std::cell::Cell::new(0),
             frame: 0,
             ptr_cache: FastMap::default(),
             rev: 1,
@@ -307,7 +314,20 @@ impl Skins {
     /// by their owner).
     pub fn set_defaults(&mut self, defaults: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS]) {
         self.defaults = defaults;
+        self.wanted_defaults.set(0);
         self.invalidate_ptr_cache();
+    }
+
+    /// One default skin's picture, made after the others (its owner destroys it).
+    pub fn set_default(&mut self, index: usize, id: TextureId, alpha: SkinAlpha) {
+        self.defaults[index] = Some((id, alpha));
+        self.invalidate_ptr_cache();
+    }
+
+    /// The default skins that looks were asked with since the last call and that are
+    /// not there: bit `i` for [`default_path`]`(i)`.
+    pub fn take_wanted_defaults(&mut self) -> u32 {
+        self.wanted_defaults.take()
     }
 
     /// A resource reload changed the packs: the skins of profiles that name pictures of
@@ -525,6 +545,10 @@ impl Skins {
         index: usize,
         ready: &mut impl FnMut(TextureId) -> bool,
     ) -> Option<(TextureId, SkinAlpha)> {
+        if self.defaults[index].is_none() {
+            self.wanted_defaults
+                .set(self.wanted_defaults.get() | 1 << index);
+        }
         self.defaults[index].filter(|(id, _)| ready(*id))
     }
 }
@@ -598,6 +622,24 @@ mod tests {
         assert!(s.take_requests().is_empty());
         // Without the defaults' pictures there is nothing to draw.
         assert!(s.look_by(&source(9), &|_| false).is_none());
+    }
+
+    /// On the fixed texture table no default skin is made before one is worn.
+    #[test]
+    fn a_default_skin_that_is_not_there_is_asked_for() {
+        let mut s = Skins::new([None; DEFAULT_SKINS]);
+        let ready = |_| true;
+        assert!(s.look_by(&source(9), &ready).is_none());
+        let index = default_skin(source(9).id());
+        assert_eq!(s.take_wanted_defaults(), 1 << index);
+        assert_eq!(s.take_wanted_defaults(), 0);
+        let before = s.revision();
+        s.set_default(index, TextureId::MISSING, SkinAlpha::CONSERVATIVE);
+        assert_ne!(s.revision(), before);
+        assert!(s.look_by(&source(9), &ready).is_some());
+        // One that is there, ready or not, is not asked for.
+        assert!(s.look_by(&source(9), &|_| false).is_none());
+        assert_eq!(s.take_wanted_defaults(), 0);
     }
 
     #[test]

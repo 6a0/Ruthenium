@@ -4222,6 +4222,48 @@ pub(crate) struct Pictures {
     shadow: Option<TextureId>,
     glints: [Option<TextureId>; 2],
     banner_base_opaque: bool,
+    /// On the fixed texture table, whose slots are few: none of the pictures below
+    /// `textures/entity` was made. Each is made when it is first wanted, as a mob's is
+    /// ([`BlockEntityRenderer::place_core_picture`]).
+    on_demand: bool,
+}
+
+/// The models a chest's three pictures are drawn on, in [`HALVES`]' order.
+const CHEST_MODELS: [Model; 3] = [Model::Chest, Model::ChestLeft, Model::ChestRight];
+
+/// The path of the picture at `[chest_index(chest)][row][half]` of [`ChestTextures`].
+fn chest_picture_path(chest: Chest, row: usize, half: usize) -> String {
+    let name = place::chest_texture(chest, row == 1);
+    format!("chest/{name}{}", HALVES[half])
+}
+
+/// Where in [`ChestTextures`] the picture at `path` belongs: several places when the
+/// game has one picture for them (a chest that Christmas does not change).
+fn chest_picture_places(path: &str) -> Vec<(usize, usize, usize)> {
+    let mut places = Vec::new();
+    for chest in CHESTS {
+        for row in 0..2 {
+            for half in 0..HALVES.len() {
+                if chest_picture_path(chest, row, half) == path {
+                    places.push((chest_index(chest), row, half));
+                }
+            }
+        }
+    }
+    places
+}
+
+/// The path of a shulker box's picture (0: undyed, then by [`DYES`]).
+fn shulker_picture_path(i: usize) -> String {
+    match i.checked_sub(1) {
+        None => "shulker/shulker".to_owned(),
+        Some(dye) => format!("shulker/shulker_{}", DYES[dye]),
+    }
+}
+
+/// Which shulker box's picture the one at `path` is.
+fn shulker_picture_place(path: &str) -> Option<usize> {
+    (0..=DYES.len()).find(|&i| shulker_picture_path(i) == path)
 }
 
 /// Returns `true` when every texel covered by any quad of `model` in `image` has
@@ -4290,6 +4332,10 @@ fn model_texture_opaque(models: &ModelSet, model: Model, image: &SkyImage) -> bo
 /// the glints'), and finds the chests', shulker boxes' and skulls' among them.
 /// A full upload ring or texture table is an error (see [`Made::picture`]), with the
 /// textures made so far in `made`.
+///
+/// On the fixed texture table only the shadow's and the glints' are made here
+/// ([`Pictures::on_demand`]): a world at rest took 116 of its 128 slots otherwise, most
+/// of them for chests, shulker boxes, heads and default skins that nothing showed.
 pub(crate) fn make_pictures(
     made: &mut Made,
     textures: &mut TextureTable,
@@ -4300,7 +4346,9 @@ pub(crate) fn make_pictures(
     let mut armour_alphas: FastMap<TextureId, ArmourTextureAlpha> = FastMap::default();
     let mut skin_alphas: FastMap<String, SkinAlpha> = FastMap::default();
     let mut images_by_path: FastMap<&str, &SkyImage> = FastMap::default();
-    for (path, i) in &assets.textures {
+    let on_demand = textures.path() == ruthenium_gpu::TextureTablePath::Fixed;
+    let eager: &[(String, SkyImage)] = if on_demand { &[] } else { &assets.textures };
+    for (path, i) in eager {
         if let Some(id) = made.picture(textures, uploads, Some(i))? {
             if path.starts_with("player/") {
                 skin_alphas.insert(path.clone(), SkinAlpha::analyze(i));
@@ -4328,7 +4376,6 @@ pub(crate) fn make_pictures(
             .unwrap_or(SkinAlpha::CONSERVATIVE);
         Some((id, alpha))
     });
-    const CHEST_MODELS: [Model; 3] = [Model::Chest, Model::ChestLeft, Model::ChestRight];
     let mut chests = [[[None; 3]; 2]; 7];
     for chest in CHESTS {
         for christmas in [false, true] {
@@ -4383,6 +4430,7 @@ pub(crate) fn make_pictures(
         shadow,
         glints,
         banner_base_opaque,
+        on_demand,
     })
 }
 
@@ -4424,6 +4472,9 @@ impl BlockEntityRenderer {
         );
         let mut mob_textures_waiting: HashMap<String, SkyImage> =
             assets.mob_textures.into_iter().collect();
+        if p.on_demand {
+            mob_textures_waiting.extend(assets.textures);
+        }
         // (Their atlas is too large to stage at once: it is streamed, from `stage` on.)
         let (items, item_atlas_waiting) = match assets.items {
             Some(mut i) => {
@@ -4846,6 +4897,9 @@ impl BlockEntityRenderer {
         self.banner_base_opaque = p.banner_base_opaque;
         self.held_assets_rev = self.held_assets_rev.wrapping_add(1);
         self.mob_textures_waiting = assets.mob_textures.into_iter().collect();
+        if p.on_demand {
+            self.mob_textures_waiting.extend(assets.textures);
+        }
         self.mob_textures_wanted.borrow_mut().clear();
         self.mob_textures_missing.clear();
         self.want_painting_atlas = false;
@@ -4978,6 +5032,87 @@ impl BlockEntityRenderer {
         }
     }
 
+    /// Asks for a picture of the core set (a chest's, a shulker box's, a head's, a
+    /// banner's cloth) that the fixed texture table left unmade, and notes that what is
+    /// gathered now is without it.
+    fn want_core_picture(&self, path: &str) {
+        if self.fixed_table && self.queue_lazy_texture(path) {
+            self.note_unsettled();
+        }
+    }
+
+    /// The picture of a chest's half (by [`HALVES`]) in a row of [`ChestTextures`] (1:
+    /// Christmas), and whether it is opaque on its model. One the fixed table has not
+    /// made yet is asked for.
+    fn chest_picture(&self, chest: Chest, row: usize, half: usize) -> Option<(TextureId, bool)> {
+        let made = self.chests[chest_index(chest)][row][half];
+        if made.is_none() && self.fixed_table {
+            self.want_core_picture(&chest_picture_path(chest, row, half));
+        }
+        made
+    }
+
+    /// The picture of a shulker box (0: undyed, then by [`DYES`]), as [`Self::chest_picture`].
+    fn shulker_picture(&self, i: usize) -> Option<(TextureId, bool)> {
+        let made = self.shulkers[i];
+        if made.is_none() && self.fixed_table {
+            self.want_core_picture(&shulker_picture_path(i));
+        }
+        made
+    }
+
+    /// The picture of a head (by [`SKULLS`]), as [`Self::chest_picture`].
+    fn skull_picture(&self, i: usize) -> Option<(TextureId, bool)> {
+        let made = self.skulls[i];
+        if made.is_none() && self.fixed_table {
+            self.want_core_picture(skull_texture(SKULLS[i]));
+        }
+        made
+    }
+
+    /// The two pictures of a banner's cloth, looked up once until a picture arrives.
+    fn banner_cloth_pictures(&mut self) -> [Option<TextureId>; 2] {
+        if let Some(found) = self.banner_pictures {
+            return found;
+        }
+        let found = ["banner/banner_base", "banner/base"].map(|path| {
+            let id = self.textures.get(path).copied();
+            if id.is_none() {
+                self.want_core_picture(path);
+            }
+            id
+        });
+        self.banner_pictures = Some(found);
+        found
+    }
+
+    /// Puts a picture the fixed table made when it was first wanted where
+    /// [`make_pictures`] puts it on the other tables: among the chests', the shulker
+    /// boxes', the heads' or the default skins', with what is read from its texels there.
+    /// (One picture can be several of them: a default skin is the player head's too.)
+    fn place_core_picture(&mut self, path: &str, id: TextureId, image: &SkyImage) {
+        for (chest, row, half) in chest_picture_places(path) {
+            let opaque = model_texture_opaque(&self.models, CHEST_MODELS[half], image);
+            self.chests[chest][row][half] = Some((id, opaque));
+        }
+        if let Some(i) = shulker_picture_place(path) {
+            let opaque = model_texture_opaque(&self.models, Model::Shulker, image);
+            self.shulkers[i] = Some((id, opaque));
+        }
+        for (i, skull) in SKULLS.into_iter().enumerate() {
+            if skull_texture(skull) == path {
+                let opaque = model_texture_opaque(&self.models, Model::Skull(skull), image);
+                self.skulls[i] = Some((id, opaque));
+            }
+        }
+        if path.starts_with("player/") {
+            let alpha = SkinAlpha::analyze(image);
+            for i in (0..DEFAULT_SKINS).filter(|&i| default_path(i) == path) {
+                self.skins.set_default(i, id, alpha);
+            }
+        }
+    }
+
     /// Stages the models, until that has worked once, and the glyphs that wait for it:
     /// before the frame's `UploadRing::record`.
     pub fn stage(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {
@@ -4989,6 +5124,13 @@ impl BlockEntityRenderer {
         }
         self.pages.stage(textures, uploads);
         self.skins.stage(textures, uploads);
+        // On the fixed table a default skin is made when a player first wears it.
+        let mut wanted_skins = self.skins.take_wanted_defaults();
+        while self.fixed_table && wanted_skins != 0 {
+            let i = wanted_skins.trailing_zeros() as usize;
+            wanted_skins &= wanted_skins - 1;
+            self.queue_lazy_texture(&default_path(i));
+        }
         for id in self.trims.take_gone() {
             textures.destroy(id);
         }
@@ -5045,6 +5187,9 @@ impl BlockEntityRenderer {
                         );
                     }
                     self.note_strip(&path, id, i.width, i.height);
+                    if self.fixed_table {
+                        self.place_core_picture(&path, id, &i);
+                    }
                     self.textures.insert(path, id);
                     self.banner_pictures = None;
                     self.villager_clothes_cache.clear();
@@ -5486,9 +5631,10 @@ impl BlockEntityRenderer {
             match kind {
                 Kind::Chest(chest) => {
                     let (model, half) = place::chest_half(state);
-                    let Some((texture, opaque)) = self.chests[chest_index(chest)][chest_row]
-                        [half_index(half)]
-                    .filter(|(t, _)| textures.is_ready(*t)) else {
+                    let Some((texture, opaque)) = self
+                        .chest_picture(chest, chest_row, half_index(half))
+                        .filter(|(t, _)| textures.is_ready(*t))
+                    else {
                         continue;
                     };
                     let pose = if open > 0.0 {
@@ -5501,8 +5647,9 @@ impl BlockEntityRenderer {
                 }
                 Kind::Shulker(dye) => {
                     let i = dye.map_or(0, |d| usize::from(d) + 1);
-                    let Some((texture, opaque)) =
-                        self.shulkers[i].filter(|(t, _)| textures.is_ready(*t))
+                    let Some((texture, opaque)) = self
+                        .shulker_picture(i)
+                        .filter(|(t, _)| textures.is_ready(*t))
                     else {
                         continue;
                     };
@@ -5537,7 +5684,7 @@ impl BlockEntityRenderer {
                     } else {
                         let i = SKULLS.iter().position(|s| *s == skull).unwrap_or(0);
                         let Some((texture, opaque)) =
-                            self.skulls[i].filter(|(t, _)| textures.is_ready(*t))
+                            self.skull_picture(i).filter(|(t, _)| textures.is_ready(*t))
                         else {
                             continue;
                         };
@@ -5575,10 +5722,7 @@ impl BlockEntityRenderer {
                         (Model::StandingBanner, Model::StandingFlag)
                     };
                     // The cloth's two pictures are looked up once.
-                    let [cloth, base] = *self.banner_pictures.get_or_insert_with(|| {
-                        ["banner/banner_base", "banner/base"]
-                            .map(|path| self.textures.get(path).copied())
-                    });
+                    let [cloth, base] = self.banner_cloth_pictures();
                     let Some(cloth) = usable(cloth) else {
                         continue;
                     };
@@ -5742,9 +5886,10 @@ impl BlockEntityRenderer {
                 }
                 Kind::Chest(chest) => {
                     let (model, half) = place::chest_half(state);
-                    let Some((texture, opaque)) = self.chests[chest_index(chest)][chest_row]
-                        [half_index(half)]
-                    .filter(|(t, _)| textures.is_ready(*t)) else {
+                    let Some((texture, opaque)) = self
+                        .chest_picture(chest, chest_row, half_index(half))
+                        .filter(|(t, _)| textures.is_ready(*t))
+                    else {
                         incomplete = true;
                         continue;
                     };
@@ -5768,8 +5913,9 @@ impl BlockEntityRenderer {
                 }
                 Kind::Shulker(dye) => {
                     let i = dye.map_or(0, |d| usize::from(d) + 1);
-                    let Some((texture, opaque)) =
-                        self.shulkers[i].filter(|(t, _)| textures.is_ready(*t))
+                    let Some((texture, opaque)) = self
+                        .shulker_picture(i)
+                        .filter(|(t, _)| textures.is_ready(*t))
                     else {
                         incomplete = true;
                         continue;
@@ -5850,7 +5996,7 @@ impl BlockEntityRenderer {
                     }
                     let i = SKULLS.iter().position(|s| *s == skull).unwrap_or(0);
                     let Some((texture, opaque)) =
-                        self.skulls[i].filter(|(t, _)| textures.is_ready(*t))
+                        self.skull_picture(i).filter(|(t, _)| textures.is_ready(*t))
                     else {
                         incomplete = true;
                         continue;
@@ -5883,10 +6029,7 @@ impl BlockEntityRenderer {
                     } else {
                         Model::StandingBanner
                     };
-                    let [cloth, base] = *self.banner_pictures.get_or_insert_with(|| {
-                        ["banner/banner_base", "banner/base"]
-                            .map(|path| self.textures.get(path).copied())
-                    });
+                    let [cloth, base] = self.banner_cloth_pictures();
                     let Some(cloth) = cloth.filter(|t| textures.is_ready(*t)) else {
                         incomplete = true;
                         continue;
@@ -6176,7 +6319,8 @@ impl BlockEntityRenderer {
                 (skin_layer(&look), look.body)
             } else {
                 let i = SKULLS.iter().position(|s| *s == Skull::Player).unwrap_or(0);
-                let Some((texture, _)) = self.skulls[i].filter(|(t, _)| textures.is_ready(*t))
+                let Some((texture, _)) =
+                    self.skull_picture(i).filter(|(t, _)| textures.is_ready(*t))
                 else {
                     continue;
                 };
@@ -10946,8 +11090,9 @@ impl BlockEntityRenderer {
                 };
                 (skin_layer(&look), look.body, false)
             } else {
-                let Some((texture, opaque)) =
-                    self.skulls[skull as usize].filter(|(t, _)| textures.is_ready(*t))
+                let Some((texture, opaque)) = self
+                    .skull_picture(skull as usize)
+                    .filter(|(t, _)| textures.is_ready(*t))
                 else {
                     return;
                 };
@@ -11440,7 +11585,8 @@ impl BlockEntityRenderer {
             Special::Head { kind, texture, .. } => {
                 let t = match texture {
                     Some(name) => self.mob_texture(items.name(name), textures),
-                    None => self.skulls[skull_of(kind) as usize]
+                    None => self
+                        .skull_picture(skull_of(kind) as usize)
                         .filter(|(t, _)| textures.is_ready(*t))
                         .map(|(t, _)| t),
                 };
@@ -11462,7 +11608,7 @@ impl BlockEntityRenderer {
                     };
                     (skin_layer(&look), look.body)
                 } else {
-                    let skull = self.skulls[Skull::Player as usize];
+                    let skull = self.skull_picture(Skull::Player as usize);
                     let Some((t, _)) = skull.filter(|(t, _)| textures.is_ready(*t)) else {
                         return;
                     };
@@ -16841,6 +16987,43 @@ pub(crate) fn model_push(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On the fixed texture table a chest's or a shulker box's picture is asked for by
+    /// its path and put by it when it is made: it must come back to where it was missed,
+    /// or its block is never drawn. Every picture the other tables make at once is one
+    /// that some place asks for.
+    #[test]
+    fn a_picture_made_on_demand_is_put_where_it_was_asked_for() {
+        for chest in CHESTS {
+            for row in 0..2 {
+                for half in 0..HALVES.len() {
+                    let path = chest_picture_path(chest, row, half);
+                    assert!(
+                        chest_picture_places(&path).contains(&(chest_index(chest), row, half)),
+                        "{path}"
+                    );
+                }
+            }
+        }
+        for i in 0..=DYES.len() {
+            assert_eq!(shulker_picture_place(&shulker_picture_path(i)), Some(i));
+        }
+        assert!(chest_picture_places("chest/normal_lef").is_empty());
+        assert_eq!(shulker_picture_place("shulker/shulker_"), None);
+        assert_eq!(shulker_picture_place("shulker/spark"), None);
+        for path in eager_texture_paths() {
+            let asked = !chest_picture_places(&path).is_empty()
+                || shulker_picture_place(&path).is_some()
+                || SKULLS.iter().any(|&s| skull_texture(s) == path)
+                || (0..DEFAULT_SKINS).any(|i| default_path(i) == path)
+                || path == "banner/banner_base"
+                || path == "banner/base";
+            assert!(
+                asked,
+                "{path}: made at once elsewhere, never asked for here"
+            );
+        }
+    }
 
     /// Through a spyglass, in first person only, glowing text keeps its outline at any
     /// distance (AbstractSignRenderer.java:90).
