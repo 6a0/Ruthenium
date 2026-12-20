@@ -41,6 +41,91 @@ const DISCRETE_GPU_POLL: Duration = Duration::from_millis(3);
 const INTEGRATED_GPU_POLL: Duration = Duration::from_millis(2);
 const IGPU_POLL_IOCTL_BACKOFF: Duration = Duration::from_micros(16);
 
+/// How long after the GPU is seen to have finished a frame the next one's submit is held
+/// back when it was ready before then ([`FrameLoop::set_overlap`]). Measured on an RTX 5070
+/// (NVIDIA 620.85, Wayland, 2026-12-20): a submit in the first 5 to 10 µs after a frame's
+/// end, or one queued behind a frame still being drawn, starts on the GPU about 50 µs after
+/// that end; one made 10 µs after it starts 18 µs later (28 µs after the end).
+const SUBMIT_SETTLE: Duration = Duration::from_micros(10);
+
+/// Recent frames' main-thread times kept by [`LeadEstimator`].
+const LEAD_WINDOW: usize = 8;
+
+/// How long before the GPU is expected to finish a frame the main thread starts the next
+/// one ([`FrameLoop::set_overlap`]): the second longest of the last [`LEAD_WINDOW`] times
+/// from sampling input to having the frame ready to submit. One long frame (a tick, a
+/// hitch) is so left out; a frame longer than the estimate leaves the GPU idle for the
+/// difference, a shorter one waits that long with its input sampled.
+#[derive(Clone, Copy, Debug, Default)]
+struct LeadEstimator {
+    recent: [Duration; LEAD_WINDOW],
+    count: usize,
+}
+
+impl LeadEstimator {
+    fn record(&mut self, observed: Duration) {
+        self.recent[self.count % LEAD_WINDOW] = observed;
+        self.count = self.count.saturating_add(1);
+    }
+
+    fn estimate(&self) -> Duration {
+        let n = self.count.min(LEAD_WINDOW);
+        let (mut longest, mut second) = (Duration::ZERO, Duration::ZERO);
+        for &d in &self.recent[..n] {
+            if d > longest {
+                second = longest;
+                longest = d;
+            } else if d > second {
+                second = d;
+            }
+        }
+        if n < 2 { longest } else { second }
+    }
+}
+
+/// When the main thread starts a frame that is to be ready `lead` before `end`, the
+/// expected end of the frame the GPU draws now: no sooner than that frame's submit, since
+/// what the main thread does before it belongs to that frame.
+fn start_before(end: Instant, lead: Duration, submitted: Instant) -> Instant {
+    end.checked_sub(lead)
+        .map_or(submitted, |s| s.max(submitted))
+}
+
+/// How long after a frame's end the next one starts on the GPU when it was queued behind it
+/// ([`Handover::BeforeEnd`]): 14 to 28 µs on a Radeon 890M (RADV, 2026-12-20).
+const QUEUED_START: Duration = Duration::from_micros(20);
+
+/// How an overlapping frame ([`FrameLoop::set_overlap`]) is handed to the GPU, which is
+/// what the driver's way of queueing asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handover {
+    /// Submitted once the GPU has finished the frame before, and [`SUBMIT_SETTLE`] later:
+    /// for a driver that starts a frame on an idle GPU at once and one queued behind
+    /// another late (NVIDIA's: 28 µs after the end against 50).
+    AfterEnd,
+    /// Submitted this long before the frame before is expected to end, so it waits its
+    /// turn in the kernel's queue: for a driver that starts a queued frame at once and one
+    /// on an idle GPU late (RADV on amdgpu: 22 µs after the end against 150 to 180).
+    BeforeEnd(Duration),
+}
+
+impl Handover {
+    /// What suits the driver, as far as it has been measured (2026-12-20: NVIDIA 620.85
+    /// and RADV, on Linux); elsewhere the submit after the end, which in both was no
+    /// slower than not overlapping at all.
+    pub fn for_driver(driver: vk::DriverId) -> Handover {
+        match driver {
+            vk::DriverId::MESA_RADV => Handover::BeforeEnd(RADV_AHEAD),
+            _ => Handover::AfterEnd,
+        }
+    }
+}
+
+/// How long before the end of the frame before a frame is submitted on RADV: with 100 µs
+/// as many frames found their place in the queue as with 400 (Radeon 890M, 2026-12-20:
+/// 1,568 against 1,579 frames a second where 0 gave 1,232), and their input is younger.
+const RADV_AHEAD: Duration = Duration::from_micros(100);
+
 /// Number of recent submit-to-completion wall times kept by [`WallWaitEstimator`].
 const WALL_WAIT_WINDOW: usize = 4;
 
@@ -218,6 +303,9 @@ pub struct FrameTimings {
     /// The `vkAcquireNextImageKHR` call (0: there was none), and how it ended.
     pub acquire_ns: u64,
     pub acquired: Acquired,
+    /// Holding the finished frame back until the GPU was done with the one before
+    /// ([`FrameLoop::set_overlap`]; 0: it was done already, or frames don't overlap).
+    pub hold_ns: u64,
     /// The `vkQueueSubmit2` call.
     pub submit_ns: u64,
     /// The `vkQueuePresentKHR` call (0: nothing was presented).
@@ -408,6 +496,23 @@ pub struct FrameLoop {
     gpu_spin: Duration,
     last_gpu: Duration,
     wait_wall: std::cell::Cell<WallWaitEstimator>,
+    /// Whether, without VSync, a frame is recorded while the GPU draws the one before and
+    /// submitted when that one is done ([`Self::set_overlap`]); the main thread's recent
+    /// times for a frame; and when [`Self::wait_for_gpu`] last let a frame start.
+    overlap: bool,
+    handover: Handover,
+    lead: LeadEstimator,
+    released: Option<Instant>,
+    /// The last frame whose end was seen by polling, with its time from submit to that end;
+    /// and what such times were longer than the frames' GPU times (starting on the GPU and
+    /// being seen to end), by which [`Self::wait_to_start`] tells a frame's end from the
+    /// GPU time of the one before.
+    seen_done: std::cell::Cell<(u64, Duration)>,
+    beyond_gpu: WallWaitEstimator,
+    /// The GPU times of the last frames read back; the shortest is what a frame handed
+    /// over before the end of the one before is taken to need ([`Handover::BeforeEnd`]):
+    /// one that ends sooner than expected finds nothing queued behind it.
+    gpu_recent: WallWaitEstimator,
     policy: PresentPolicy,
     frames_ahead_hint: u64,
     min_images: Option<u32>,
@@ -472,6 +577,7 @@ impl FrameLoop {
         // SAFETY: plain object creation; everything is destroyed in Drop (or below on error).
         let timeline = unsafe { d.create_semaphore(&timeline_info, None) }
             .ctx("vkCreateSemaphore(timeline)")?;
+        let handover = Handover::for_driver(gpu.caps().driver_id);
         let mut fl = FrameLoop {
             slots: std::array::from_fn(|_| Slot {
                 pool: vk::CommandPool::null(),
@@ -520,6 +626,13 @@ impl FrameLoop {
             gpu_spin: DEFAULT_GPU_SPIN,
             last_gpu: Duration::ZERO,
             wait_wall: std::cell::Cell::new(WallWaitEstimator::default()),
+            overlap: true,
+            handover,
+            lead: LeadEstimator::default(),
+            released: None,
+            seen_done: std::cell::Cell::new((0, Duration::ZERO)),
+            beyond_gpu: WallWaitEstimator::default(),
+            gpu_recent: WallWaitEstimator::default(),
             policy,
             frames_ahead_hint: 0,
             min_images: None,
@@ -705,10 +818,12 @@ impl FrameLoop {
     pub fn set_policy(&mut self, policy: PresentPolicy) {
         if policy != self.policy {
             let old_default =
-                crate::swapchain::default_image_count(self.policy, self.frames_ahead_hint);
-            let new_default = crate::swapchain::default_image_count(policy, self.frames_ahead_hint);
+                crate::swapchain::default_image_count(self.policy, self.image_ring_ahead());
+            let new_default =
+                crate::swapchain::default_image_count(policy, self.image_ring_ahead());
             self.policy = policy;
             self.wait_wall.set(WallWaitEstimator::default());
+            self.lead = LeadEstimator::default();
             if self.present_mode_override.is_none()
                 && (self.min_images.is_some() || old_default == new_default)
                 && let Some(sc) = &self.swapchain
@@ -734,14 +849,63 @@ impl FrameLoop {
     pub fn set_frames_ahead_hint(&mut self, frames_ahead: u64) {
         if frames_ahead != self.frames_ahead_hint {
             let old_default =
-                crate::swapchain::default_image_count(self.policy, self.frames_ahead_hint);
-            let new_default = crate::swapchain::default_image_count(self.policy, frames_ahead);
+                crate::swapchain::default_image_count(self.policy, self.image_ring_ahead());
             self.frames_ahead_hint = frames_ahead;
+            let new_default =
+                crate::swapchain::default_image_count(self.policy, self.image_ring_ahead());
             self.wait_wall.set(WallWaitEstimator::default());
             if self.min_images.is_none() && old_default != new_default {
                 self.stale = true;
             }
         }
+    }
+
+    /// Whether, without VSync, the main thread records a frame while the GPU still draws
+    /// the one before, and submits it when that one is done (on by default). A frame then
+    /// takes the longer of the two times instead of their sum, and its input is no older
+    /// when it is shown: [`Self::wait_for_gpu`] lets the frame start only as long before the
+    /// GPU's expected end as the main thread has lately needed, and nothing is queued behind
+    /// a frame the GPU has not finished. Off: the frame starts when the GPU is done.
+    pub fn set_overlap(&mut self, on: bool) {
+        if on != self.overlap {
+            let old_default =
+                crate::swapchain::default_image_count(self.policy, self.image_ring_ahead());
+            self.overlap = on;
+            let new_default =
+                crate::swapchain::default_image_count(self.policy, self.image_ring_ahead());
+            self.wait_wall.set(WallWaitEstimator::default());
+            self.lead = LeadEstimator::default();
+            self.beyond_gpu = WallWaitEstimator::default();
+            self.released = None;
+            if self.min_images.is_none() && old_default != new_default {
+                self.stale = true;
+            }
+        }
+    }
+
+    /// Whether frames overlap ([`Self::set_overlap`]).
+    pub fn overlap(&self) -> bool {
+        self.overlap
+    }
+
+    /// How overlapping frames are handed to the GPU (by default what suits the driver:
+    /// [`Handover::for_driver`]).
+    pub fn set_handover(&mut self, handover: Handover) {
+        if handover != self.handover {
+            self.handover = handover;
+            self.wait_wall.set(WallWaitEstimator::default());
+            self.beyond_gpu = WallWaitEstimator::default();
+        }
+    }
+
+    pub fn handover(&self) -> Handover {
+        self.handover
+    }
+
+    /// The frames the image ring is sized for: an overlapping frame has its image while
+    /// the one before is drawn, as a frame ahead has.
+    fn image_ring_ahead(&self) -> u64 {
+        self.frames_ahead_hint.max(u64::from(self.overlap))
     }
 
     /// Overrides the minimum swapchain image count requested (clamped to surface caps).
@@ -834,6 +998,7 @@ impl FrameLoop {
         let gpu_time = self.read_timestamps_and_zones(slot_index);
         if let Some(t) = gpu_time {
             self.last_gpu = Duration::from_nanos(t.nanos);
+            self.gpu_recent.record(self.last_gpu);
         }
         #[cfg(feature = "tracy")]
         self.upload_zones(slot_index);
@@ -952,6 +1117,16 @@ impl FrameLoop {
             }
         }
         self.drain_present_timing();
+        if self.overlap && frames_ahead == 0 && self.policy == PresentPolicy::NoVSync {
+            match self.handover {
+                Handover::AfterEnd => self.wait_to_start()?,
+                Handover::BeforeEnd(ahead) => self.wait_to_start_queued(ahead)?,
+            }
+            self.anti_lag_input();
+            self.released = Some(Instant::now());
+            return Ok(());
+        }
+        self.released = None;
         let target = self.frame.saturating_sub(frames_ahead);
         let wait_res = if target == 0 || self.gpu_spin.is_zero() {
             self.wait_timeline(target)
@@ -963,18 +1138,195 @@ impl FrameLoop {
         Ok(())
     }
 
+    /// With overlapping frames ([`Self::set_overlap`]): waits until the main thread should
+    /// start the next frame, which is its recent time for one ([`LeadEstimator`]) before the
+    /// GPU is expected to finish the last frame submitted, or at once when the GPU already
+    /// has. The frame is then ready about when the GPU is free, and [`Self::submit`] holds
+    /// it for what is left.
+    fn wait_to_start(&mut self) -> Result<(), Error> {
+        let target = self.frame;
+        if target == 0 || self.completed()? >= target {
+            return Ok(());
+        }
+        let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
+        let Some(sub) = (slot.frame == target).then_some(slot.submitted).flatten() else {
+            return self.wait_timeline(target);
+        };
+        let record_wall = || {
+            let wall = sub.elapsed();
+            let mut est = self.wait_wall.get();
+            est.record(wall);
+            self.wait_wall.set(est);
+            self.seen_done.set((target, wall));
+        };
+        let is_igpu = self.gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        // The frame before took `last_gpu` on the GPU (read back just now), and this one
+        // will take about as long, after the time a frame needs to start there.
+        let end = sub + self.last_gpu + self.beyond_gpu.estimate();
+        let start = start_before(end, self.lead.estimate(), sub);
+        loop {
+            let Some(left) = start
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            else {
+                // The GPU is still drawing: the frame recorded now is ready as it ends.
+                return Ok(());
+            };
+            // Sleep through what is long, the core kept awake for the last of it: by the
+            // clock, not on the semaphore, whose timeout Mesa counts in scheduler ticks (a
+            // 0.4 ms wait came back when the frame was done, 1.3 ms later). Seeing the GPU
+            // finish after it means the start came late: it is idle from now on, and the
+            // time it took corrects the next start.
+            if self.gpu_spin.is_zero() || left > self.gpu_spin {
+                std::thread::sleep(left.saturating_sub(self.gpu_spin));
+                if self.gpu_spin.is_zero() {
+                    return Ok(());
+                }
+                continue;
+            }
+            self.wait_polls.set(self.wait_polls.get().wrapping_add(1));
+            if self.completed()? >= target {
+                record_wall();
+                return Ok(());
+            }
+            if is_igpu {
+                let backoff_end = Instant::now() + IGPU_POLL_IOCTL_BACKOFF;
+                while Instant::now() < backoff_end {
+                    std::hint::spin_loop();
+                }
+            } else {
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    /// [`Self::wait_to_start`] for [`Handover::BeforeEnd`]: the last frame submitted waits
+    /// behind the one before it or is being drawn, and the next one is to be ready `ahead`
+    /// before it ends. The frame before must be done first, for its slot.
+    fn wait_to_start_queued(&mut self, ahead: Duration) -> Result<(), Error> {
+        let target = self.frame;
+        if target == 0 {
+            return Ok(());
+        }
+        let before = target - 1;
+        let mut before_done = None;
+        if self.completed()? < before {
+            if self.gpu_spin.is_zero() {
+                self.wait_timeline(before)?;
+            } else {
+                self.wait_for_gpu_spun(before)?;
+            }
+            before_done = Some(Instant::now());
+            // Its GPU time, the newest there is, for the estimate below.
+            self.prepare_next_slot()?;
+        }
+        if self.completed()? >= target {
+            return Ok(());
+        }
+        let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
+        let Some(sub) = (slot.frame == target).then_some(slot.submitted).flatten() else {
+            return Ok(());
+        };
+        // It started when the frame before ended, or when it was submitted if that was
+        // later (then on an idle GPU, and later than this says: the next start is early).
+        let began = before_done.map_or(sub, |done| done.max(sub));
+        let end = began + QUEUED_START + self.gpu_recent.estimate();
+        let start = start_before(end, self.lead.estimate() + ahead, sub);
+        let is_igpu = self.gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        loop {
+            let Some(left) = start
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            else {
+                return Ok(());
+            };
+            if self.gpu_spin.is_zero() || left > self.gpu_spin {
+                std::thread::sleep(left.saturating_sub(self.gpu_spin));
+                if self.gpu_spin.is_zero() {
+                    return Ok(());
+                }
+                continue;
+            }
+            self.wait_polls.set(self.wait_polls.get().wrapping_add(1));
+            if self.completed()? >= target {
+                return Ok(());
+            }
+            if is_igpu {
+                let backoff_end = Instant::now() + IGPU_POLL_IOCTL_BACKOFF;
+                while Instant::now() < backoff_end {
+                    std::hint::spin_loop();
+                }
+            } else {
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    /// With overlapping frames: holds the frame that is ready to submit until the GPU has
+    /// finished the one before, and [`SUBMIT_SETTLE`] longer. Nothing then waits on the GPU
+    /// behind another frame, where it would start later and its input would age.
+    fn hold_for_previous(&mut self, number: u64) -> Result<(), Error> {
+        let Some(released) = self.released.take() else {
+            return Ok(());
+        };
+        let ready = Instant::now();
+        self.lead.record(ready.saturating_duration_since(released));
+        let previous = number.saturating_sub(1);
+        if previous == 0 || matches!(self.handover, Handover::BeforeEnd(_)) {
+            return Ok(());
+        }
+        if self.completed()? >= previous {
+            // Done already, but when? If by the estimate it has only just ended, the
+            // submit waits out the rest of the settling time as well.
+            let slot = &self.slots[(previous % MAX_FRAMES_IN_FLIGHT as u64) as usize];
+            if let Some(sub) = (slot.frame == previous).then_some(slot.submitted).flatten() {
+                let settled = sub + self.last_gpu + self.beyond_gpu.estimate() + SUBMIT_SETTLE;
+                if settled.saturating_duration_since(ready) <= SUBMIT_SETTLE {
+                    while Instant::now() < settled {
+                        std::hint::spin_loop();
+                    }
+                    self.timings.hold_ns = ready.elapsed().as_nanos() as u64;
+                }
+            }
+            return Ok(());
+        }
+        if self.gpu_spin.is_zero() {
+            self.wait_timeline(previous)?;
+        } else {
+            self.wait_for_gpu_spun(previous)?;
+        }
+        let done = Instant::now();
+        while done.elapsed() < SUBMIT_SETTLE {
+            std::hint::spin_loop();
+        }
+        self.timings.hold_ns = ready.elapsed().as_nanos() as u64;
+        Ok(())
+    }
+
     fn wait_for_gpu_spun(&mut self, target: u64) -> Result<(), Error> {
         let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
         let submitted = (slot.frame == target).then_some(slot.submitted).flatten();
         let record_wall = |submitted: Option<Instant>| {
             if let Some(sub) = submitted {
+                let wall = sub.elapsed();
+                let mut est = self.wait_wall.get();
+                est.record(wall);
+                self.wait_wall.set(est);
+                self.seen_done.set((target, wall));
+            }
+        };
+        if self.completed()? >= target {
+            // Done before the first look: when is not known, so it is no measure of how
+            // long the frame took past its GPU time.
+            if let Some(sub) = submitted {
                 let mut est = self.wait_wall.get();
                 est.record(sub.elapsed());
                 self.wait_wall.set(est);
             }
-        };
-        if self.completed()? >= target {
-            record_wall(submitted);
             return Ok(());
         }
         let is_igpu = self.gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
@@ -1266,6 +1618,7 @@ impl FrameLoop {
             let gpu_time = self.read_timestamps_and_zones(slot_index);
             if let Some(t) = gpu_time {
                 self.last_gpu = Duration::from_nanos(t.nanos);
+                self.gpu_recent.record(self.last_gpu);
             }
             #[cfg(feature = "tracy")]
             self.upload_zones(slot_index);
@@ -1397,6 +1750,12 @@ impl FrameLoop {
             frame: slot.frame,
             nanos: ns as u64,
         };
+        let (seen_frame, seen_wall) = self.seen_done.get();
+        if seen_frame == gpu_time.frame && seen_frame != 0 {
+            self.beyond_gpu
+                .record(seen_wall.saturating_sub(Duration::from_nanos(gpu_time.nanos)));
+            self.seen_done.set((0, Duration::ZERO));
+        }
         if zones > 0
             && let Some(stats) = &mut self.zone_stats
         {
@@ -1562,6 +1921,9 @@ impl FrameLoop {
             d.end_command_buffer(ctx.cmd).ctx("vkEndCommandBuffer")?;
             self.timings.end_cmd_ns = end_started.elapsed().as_nanos() as u64;
         }
+        self.hold_for_previous(ctx.number)?;
+        let gpu = &self.gpu;
+        let slot = &self.slots[ctx.slot];
         let render_done = target.and_then(|t| {
             self.swapchain
                 .as_ref()
@@ -2005,7 +2367,7 @@ impl FrameLoop {
             srgb_only,
             self.min_images,
             self.present_mode_override,
-            self.frames_ahead_hint,
+            self.image_ring_ahead(),
             self.screenshot_usage,
             self.present_timing_enabled,
         );
@@ -2344,6 +2706,67 @@ mod tests {
         assert_eq!(stats[1].total_ns, 3_900_000);
         assert_eq!(stats[1].max_ns, 2_200_000);
         assert!(stats[1].total_ns / frames <= stats[1].max_ns);
+    }
+
+    #[test]
+    fn a_frame_starts_its_lead_before_the_end_but_not_before_the_submit() {
+        let us = Duration::from_micros;
+        let submitted = Instant::now();
+        // The GPU needs 230 µs and the main thread 150: the frame starts 80 µs in.
+        assert_eq!(
+            start_before(submitted + us(230), us(150), submitted),
+            submitted + us(80)
+        );
+        // The main thread needs longer than the GPU: at once, and the GPU will idle.
+        assert_eq!(
+            start_before(submitted + us(100), us(150), submitted),
+            submitted
+        );
+        assert_eq!(
+            start_before(submitted + us(150), us(150), submitted),
+            submitted
+        );
+    }
+
+    #[test]
+    fn the_handover_is_the_drivers() {
+        assert_eq!(
+            Handover::for_driver(vk::DriverId::NVIDIA_PROPRIETARY),
+            Handover::AfterEnd
+        );
+        assert_eq!(
+            Handover::for_driver(vk::DriverId::MESA_RADV),
+            Handover::BeforeEnd(RADV_AHEAD)
+        );
+        // Not measured: the hand-over that was no slower than none on both that were.
+        assert_eq!(
+            Handover::for_driver(vk::DriverId::INTEL_OPEN_SOURCE_MESA),
+            Handover::AfterEnd
+        );
+    }
+
+    #[test]
+    fn lead_is_the_second_longest_recent_frame() {
+        let us = Duration::from_micros;
+        let mut lead = LeadEstimator::default();
+        assert_eq!(lead.estimate(), Duration::ZERO);
+        lead.record(us(60));
+        assert_eq!(lead.estimate(), us(60));
+        lead.record(us(80));
+        assert_eq!(lead.estimate(), us(60));
+        // One hitch among ordinary frames is left out; a second long frame counts.
+        for v in [62, 61, 3000, 64, 63, 60] {
+            lead.record(us(v));
+        }
+        assert_eq!(lead.estimate(), us(80));
+        lead.record(us(90));
+        lead.record(us(2000));
+        assert_eq!(lead.estimate(), us(2000));
+        // The window forgets: eight ordinary frames later the hitches are gone.
+        for _ in 0..LEAD_WINDOW {
+            lead.record(us(70));
+        }
+        assert_eq!(lead.estimate(), us(70));
     }
 
     #[test]

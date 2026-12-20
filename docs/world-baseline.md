@@ -766,9 +766,39 @@ The release build used the working tree over `00ba6c6` with telemetry and all th
 
 Round 1 ran baseline, armour, clusters and greedy in order on all six routes. Rounds 2 and 3 repeated `crowd` and `lobby` in the orders greedy/armour/baseline and armour/baseline/greedy. Each variant enabled just one experiment. The CSV uses `base` for the all-off variant independently of the scene named `base`. Model parts, quads and visible records are end-of-capture snapshots. The single-pair results are screening measurements. Even repeated low-FPS measurements were noisy, particularly on Nvidia. The first Intel greedy `lobby` capture had a 9.31 ms P99 image acquisition wait and is included in the median.
 
+## Frames that overlap
+
+Since 2026-12-20, without VSync, the main thread records a frame while the GPU still draws the one before. Until then a frame started when the GPU was done (0 frames ahead), so a frame took the main thread's time and the GPU's one after the other. Now it takes the longer of the two, and the frame's input is no older when the GPU finishes it: the frame starts only as long before the GPU's expected end as the main thread has lately needed for one, and is handed over as the GPU comes free. `--overlap off` gives the old order.
+
+One 20-second run a scene, RTX 5070 Laptop (NVIDIA 620.85), 1920×1080 windowed on KDE Wayland, IMMEDIATE, the same binary with `--overlap off` and on:
+
+| Scene | fps off | fps on | change | 1% low off | 1% low on | change | 0.1% low | GPU ms | work ms | input to submit ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| base | 4407 | 5700 | +29% | 1678 | 2052 | +22% | 897 → 1000 | 0.126 | 0.063 | 0.086 → 0.104 |
+| blocks | 3461 | 4898 | +42% | 1376 | 1869 | +36% | 792 → 907 | 0.153 | 0.096 | 0.118 → 0.132 |
+| crowd | 2266 | 3442 | +52% | 951 | 1312 | +38% | 592 → 769 | 0.230 | 0.161 | 0.185 → 0.204 |
+| dig | 9675 | 10444 | +8% | 2497 | 3324 | +33% | 1145 → 1168 | 0.054 | 0.020 | 0.040 → 0.053 |
+| fly | 3217 | 3803 | +18% | 1180 | 1405 | +19% | 713 → 829 | 0.201 | 0.069 | 0.091 → 0.107 |
+| idle | 5304 | 5920 | +12% | 2006 | 2377 | +18% | 975 → 1013 | 0.124 | 0.033 | 0.056 → 0.067 |
+| lobby | 5321 | 7261 | +36% | 1776 | 2280 | +28% | 997 → 1083 | 0.093 | 0.059 | 0.082 → 0.093 |
+| walk | 3256 | 3905 | +20% | 1047 | 1095 | +5% | 385 → 453 | 0.188 | 0.068 | 0.090 → 0.107 |
+
+"Input to submit" is the median time from sampling input to the present call returning: the overlap costs 11 to 19 µs of it, the settling time below and what a frame is ready early. The dig route's 0.1% low and the walk's 1% low are set by meshing and by the compositor's turn on the GPU ([the 1% lows](#the-1-lows)), which a faster frame does not move.
+
+How a frame is handed over is the driver's matter, and the two measured want opposite things:
+
+| Driver | Queued behind a frame still drawn | Submitted to the idle GPU | Chosen |
+|---|---|---|---|
+| NVIDIA 620.85, Linux | starts 43 to 53 µs after that frame's end | 18 µs after the submit, but 50 µs when submitted in the first 5 to 10 µs after the end | hold the submit until 10 µs after the end |
+| RADV (Radeon 890M), Linux | starts 14 to 28 µs after the end | 150 to 180 µs after the submit | submit 100 µs before the expected end |
+
+On the Radeon 890M (its frames cross to the compositor on the NVIDIA GPU, so only the comparison counts): base 1179 → 1568 frames a second (1% low 701 → 872), crowd 580 → 723 (387 → 451). A frame ahead (`--frames-ahead 1`) reaches the same rates there with lower lows (768, 382) and input a GPU frame older. Other drivers hold the submit as on NVIDIA, which on both was at least as fast as not overlapping (Radeon: 1363 and 649); they are not measured.
+
+Two things found on the way. The wait for the start must sleep by the clock: `vkWaitSemaphores` with a 0.4 ms timeout came back on Mesa only when the frame was done, 1.3 ms later, and the overlap gained nothing. And at this run length the dig route ends in water, where the server's timing decides one tick: 3 of 19 runs, with the overlap and without, differ from the others from tick 268 on, and the bench then reports that the runs are not the same.
+
 ## Not measured yet
 
-- **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu), every number here is one discrete NVIDIA GPU's. Whether a frame ahead pays may differ where the GPU is slow and memory is shared; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).
+- **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu) and the [overlap on a Radeon 890M](#frames-that-overlap), every number here is one discrete NVIDIA GPU's. How an overlapping frame is best handed over on Intel's drivers, on Windows and on macOS is not measured; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).
 - **The whole picture.** Everything [still left out](#what-ruthenium-draws-and-what-it-does-not) has yet to be drawn, and no ratio here is a result until it is. Stationary comparisons cover three times of day at spawn and six views with fluids and glass. [Time of day](#the-two-pictures) · [Fluids and glass](#pictures-at-rest).
 - **The sky's order on the Intel iGPU.** The shader's variants were measured there: [a frame is bound by its vertices](#crowded-scenes-and-the-integrated-gpu), not its pixels, and RGSS costs next to nothing.
 - **Fewer vertices on the Intel iGPU**: what is left of the terrain's pass there is some 11 ns a quad, drawn or thrown away. Sections behind other terrain are [left out](#terrain-hidden-behind-terrain) since; the quads of the sections that are seen remain.

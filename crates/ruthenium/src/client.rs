@@ -2,7 +2,9 @@
 //!
 //! Each frame does, in this order (research 04 §5.4):
 //! 1. **Wait**, the only intentional wait: the frame limiter's deadline (FPS cap), then the
-//!    GPU governor, so input is never sampled and then left queued behind the GPU.
+//!    GPU governor, so input is never sampled and then left queued behind the GPU. Without
+//!    VSync the governor lets the frame start while the GPU still draws the one before,
+//!    just so early that it is ready as the GPU comes free (`FrameLoop::set_overlap`).
 //! 2. **Input**: drain SDL's events.
 //! 3. **Simulation** (not yet: ticks, packets, camera turn).
 //! 4. **Render**: record, acquire the swapchain image late, submit, present.
@@ -160,6 +162,12 @@ pub struct Options {
     /// Benchmarks: how many frames the GPU may still be working on when the next one
     /// samples input (0 or 1), over what the present policy would choose.
     pub frames_ahead: Option<u64>,
+    /// `--overlap on|off`: whether, without VSync, a frame is recorded while the GPU draws
+    /// the one before (`FrameLoop::set_overlap`; on unless said).
+    pub overlap: Option<bool>,
+    /// `--handover after|<µs>`: how an overlapping frame is handed to the GPU, instead of
+    /// what suits the driver (`ruthenium_gpu::Handover`; development).
+    pub handover: Option<ruthenium_gpu::Handover>,
     /// Benchmarks: draw only the background, no menus (an empty window's cost).
     pub empty_window: bool,
     /// Benchmarks: write a CSV line per frame here at exit.
@@ -393,6 +401,8 @@ impl Options {
             server_packs: None,
             rejoin_address: None,
             frames_ahead: None,
+            overlap: None,
+            handover: None,
             empty_window: false,
             frame_log: None,
             slow_frame_ms: None,
@@ -529,6 +539,22 @@ impl Options {
                         "1" => Some(1),
                         _ => return Err(format!("--frames-ahead: not 0 or 1: {v}")),
                     };
+                }
+                "--overlap" => match value("on or off")?.as_str() {
+                    "on" => o.overlap = Some(true),
+                    "off" => o.overlap = Some(false),
+                    v => return Err(format!("--overlap: not on or off: {v}")),
+                },
+                "--handover" => {
+                    let v = value("after, or microseconds before the end")?;
+                    o.handover = Some(match v.as_str() {
+                        "after" => ruthenium_gpu::Handover::AfterEnd,
+                        us => ruthenium_gpu::Handover::BeforeEnd(Duration::from_micros(
+                            us.parse().map_err(|_| {
+                                format!("--handover: not after or microseconds: {v}")
+                            })?,
+                        )),
+                    });
                 }
                 "--empty-window" => o.empty_window = true,
                 "--frame-log" => o.frame_log = Some(value("a file")?.into()),
@@ -1765,6 +1791,12 @@ fn run_inner(
     if let Some(ahead) = opts.frames_ahead {
         renderer.frames_mut().set_frames_ahead_hint(ahead);
     }
+    if let Some(on) = opts.overlap {
+        renderer.frames_mut().set_overlap(on);
+    }
+    if let Some(handover) = opts.handover {
+        renderer.frames_mut().set_handover(handover);
+    }
 
     let mut sleeper = Sleeper::new();
     let mut deadline = Instant::now();
@@ -2946,6 +2978,7 @@ fn run_inner(
             frames_ahead: opts
                 .frames_ahead
                 .unwrap_or_else(|| frames_ahead(policy, vrr_capped)),
+            overlap: renderer.frames().overlap(),
             acquire_wait: &acquire_wait,
             fps_cap: period.map(|p| 1.0 / p.as_secs_f64()),
             vrr_cap_active: vrr_capped,

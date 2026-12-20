@@ -64,7 +64,7 @@ The medians repeat within about 5%; the average and the lows do not. The tail is
 
 ### Frames ahead
 
-By default, without VSync, a frame samples input only once the GPU has finished the frame before it (0 frames ahead). `--frames-ahead 1` lets one frame overlap, as vanilla does. On the menus:
+When this was measured, without VSync, a frame sampled input only once the GPU had finished the frame before it (0 frames ahead). Since 2026-12-20 a frame is recorded while the GPU draws the one before and handed over as it comes free ([frames that overlap](world-baseline.md#frames-that-overlap)); `--overlap off` gives the order measured here. `--frames-ahead 1` lets one frame queue behind another, as vanilla does. On the menus:
 
 | Metric | 0 ahead | 1 ahead | Change | Verdict |
 |---|---:|---:|---:|---|

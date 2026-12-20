@@ -80,6 +80,14 @@ With no command, opens the game window. Options:
                          (--terrain-occlusion) left out wrongly (development)
   --frames-ahead <0|1>   frames the GPU may still be working on when the next one
                          samples input (default: 0 without VSync, 1 with it)
+  --overlap <on|off>     without VSync and no frame ahead: record a frame while the
+                         GPU draws the one before, started so late that it is ready
+                         as the GPU comes free (default: on; off: start when the
+                         GPU is done)
+  --handover <after|µs>  how an overlapping frame reaches the GPU: submitted after
+                         the frame before has ended, or so many microseconds before
+                         its expected end (default: what suits the driver;
+                         development)
   --gpu-spin <µs>        how long before the GPU is expected to finish a frame the
                          wait for it stops sleeping and polls (default 250; 0: it
                          sleeps until the GPU is done)

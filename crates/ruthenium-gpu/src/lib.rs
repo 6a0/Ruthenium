@@ -49,8 +49,8 @@ pub use device::{
 pub use encoder::{Encoder, MAX_INDIRECT_DRAWS, Pass};
 pub use frame::{
     ACQUIRE_TIMEOUT, Acquired, FrameCounters, FrameCtx, FrameLoop, FrameTimings, GpuTime, GpuZone,
-    MAX_FRAME_WAITS, MAX_FRAMES_IN_FLIGHT, MAX_GPU_ZONES, Presented, SwapchainInfo, Target,
-    ZoneStat,
+    Handover, MAX_FRAME_WAITS, MAX_FRAMES_IN_FLIGHT, MAX_GPU_ZONES, Presented, SwapchainInfo,
+    Target, ZoneStat,
 };
 pub use frame_data::{DRAW_COMMAND_BYTES, DynamicBuffer, FRAME_DATA_SET, FrameData};
 pub use instance::{Instance, InstanceDesc, Validation, validation_messages};

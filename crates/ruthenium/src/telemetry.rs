@@ -25,24 +25,27 @@ pub const RECORD: usize = 5;
 pub const BEGIN_WAIT: usize = 6;
 pub const RECREATE: usize = 7;
 pub const ACQUIRE: usize = 8;
-pub const SUBMIT: usize = 9;
-pub const PRESENT: usize = 10;
-pub const WORK: usize = 11;
-pub const WORLD_STAGE: usize = 12;
-pub const WORLD_DRAW: usize = 13;
+pub const HOLD: usize = 9;
+pub const SUBMIT: usize = 10;
+pub const PRESENT: usize = 11;
+pub const WORK: usize = 12;
+pub const WORLD_STAGE: usize = 13;
+pub const WORLD_DRAW: usize = 14;
 /// The first of the world's parts (`ruthenium_render::part`), which follow in its order.
-pub const WORLD_PARTS: usize = 14;
+pub const WORLD_PARTS: usize = 15;
 pub const PHASE_COUNT: usize = WORLD_PARTS + ruthenium_render::part::COUNT;
 
 /// Their names in the summary and the frame log:
 /// - `limiter`: sleeping to the frame limiter's deadline;
-/// - `governor`: waiting for the GPU to finish earlier frames, before input is sampled;
+/// - `governor`: waiting for the GPU before input is sampled: until it has finished earlier
+///   frames, or with overlapping frames until this one would be ready as it finishes;
 /// - `events`: draining events and handing input on;
 /// - `game`: the game's frame (packets, ticks, settings);
 /// - `gui`: building the GUI's draw list;
-/// - `record`: the render call, less the five calls that follow;
-/// - `begin_wait`, `recreate`, `acquire`, `submit`, `present`: waiting for the frame
-///   slot, rebuilding the swapchain, and the three Vulkan calls;
+/// - `record`: the render call, less the six parts that follow;
+/// - `begin_wait`, `recreate`, `acquire`, `hold`, `submit`, `present`: waiting for the
+///   frame slot, rebuilding the swapchain, the acquire, holding the finished frame until
+///   the GPU is done with the one before, and the other two Vulkan calls;
 /// - `work`: events, game, GUI, record and submit: the thread's own work, without waits;
 /// - `world_stage`, `world_draw`: the terrain's part of `record`: taking in what
 ///   changed and the finished meshes and staging their uploads; and choosing the
@@ -72,6 +75,7 @@ const MAIN_PHASES: [&str; WORLD_PARTS] = [
     "begin_wait",
     "recreate",
     "acquire",
+    "hold",
     "submit",
     "present",
     "work",
@@ -176,9 +180,11 @@ impl FrameSample {
         phases[BEGIN_WAIT] = t.begin_wait_ns;
         phases[RECREATE] = t.recreate_ns;
         phases[ACQUIRE] = t.acquire_ns;
+        phases[HOLD] = t.hold_ns;
         phases[SUBMIT] = t.submit_ns;
         phases[PRESENT] = t.present_ns;
-        let calls = t.begin_wait_ns + t.recreate_ns + t.acquire_ns + t.submit_ns + t.present_ns;
+        let calls =
+            t.begin_wait_ns + t.recreate_ns + t.acquire_ns + t.hold_ns + t.submit_ns + t.present_ns;
         phases[RECORD] = ns(m.end - m.render).saturating_sub(calls);
         phases[WORK] =
             phases[EVENTS] + phases[GAME] + phases[GUI] + phases[RECORD] + phases[SUBMIT];
@@ -781,6 +787,7 @@ impl Telemetry {
             "policy": format!("{:?}", run.policy),
             "present_mode": format!("{:?}", run.swapchain.map(|s| s.present_mode).unwrap_or_default()),
             "frames_ahead": run.frames_ahead,
+            "overlap": run.overlap,
             "acquire_wait": run.acquire_wait,
             "fps_cap": run.fps_cap,
             "vrr_cap_active": run.vrr_cap_active,
@@ -978,6 +985,8 @@ pub struct RunInfo<'a> {
     pub transfer_queue: bool,
     pub policy: PresentPolicy,
     pub frames_ahead: u64,
+    /// Whether frames overlap without VSync (`FrameLoop::set_overlap`).
+    pub overlap: bool,
     /// `pace`, or the longest an acquire may block.
     pub acquire_wait: &'a str,
     pub fps_cap: Option<f64>,
@@ -1176,6 +1185,7 @@ mod tests {
             recreate_ns: 0,
             acquire_ns: 100_000,
             acquired: Acquired::Image,
+            hold_ns: 25_000,
             submit_ns: 40_000,
             present_ns: 50_000,
             reap_ns: 0,
@@ -1213,9 +1223,12 @@ mod tests {
         assert_eq!(s.phases[EVENTS], 50_000);
         assert_eq!(s.phases[GAME], 20_000);
         assert_eq!(s.phases[GUI], 30_000);
-        // The render call took 500 µs, 200 µs of it in the five calls.
-        assert_eq!(s.phases[RECORD], 300_000);
-        assert_eq!(s.phases[WORK], 50_000 + 20_000 + 30_000 + 300_000 + 40_000);
+        // The render call took 500 µs, 225 µs of it in the five calls and the hold: the
+        // hold is a wait for the GPU, no part of the thread's work.
+        assert_eq!(s.phases[HOLD], 25_000);
+        assert_eq!(s.phases[RECORD], 275_000);
+        assert_eq!(s.phases[WORK], 50_000 + 20_000 + 30_000 + 275_000 + 40_000);
+        assert_eq!(PHASE_NAMES[HOLD], "hold");
         // What follows input adds up to the frame's CPU time.
         let after_input: u64 = s.phases[EVENTS..=PRESENT].iter().sum();
         assert_eq!(after_input, s.cpu_ns);
@@ -1294,6 +1307,7 @@ mod tests {
             transfer_queue: false,
             policy: PresentPolicy::NoVSync,
             frames_ahead: 1,
+            overlap: true,
             acquire_wait: "100 ms",
             fps_cap: None,
             vrr_cap_active: false,
@@ -1385,6 +1399,7 @@ mod tests {
             transfer_queue: false,
             policy: PresentPolicy::NoVSync,
             frames_ahead: 0,
+            overlap: false,
             acquire_wait: "pace",
             fps_cap: None,
             vrr_cap_active: false,
