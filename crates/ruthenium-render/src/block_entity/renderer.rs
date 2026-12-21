@@ -2042,9 +2042,9 @@ struct LaidDisplayText {
     single_page: Option<u32>,
     /// `Some(page)` when every text+shadow glyph (`glyphs[has_bg..]`) shares one font page index.
     text_single_page: Option<u32>,
-    /// Records as [`sign::records`] makes them, and the newest picture they need.
+    /// Records as [`sign::records`] makes them, and the pictures they need.
     glyphs: Arc<[[u32; GLYPH_WORDS]]>,
-    newest: u64,
+    newest: sign::Needs,
     /// Some of its characters change every frame.
     obfuscated: bool,
     /// Cached `(terrain_epoch, terrain_stamp, eye_block, (block_light, sky_light))`.
@@ -2090,10 +2090,10 @@ struct Head {
 /// One side of a sign, laid out.
 struct Side {
     text: SignText,
-    /// Records as [`sign::records`] makes them, and the newest picture they need.
+    /// Records as [`sign::records`] makes them, and the pictures they need.
     glyphs: Vec<[u32; GLYPH_WORDS]>,
     single_page: Option<u32>,
-    newest: u64,
+    newest: sign::Needs,
     obfuscated: bool,
 }
 
@@ -2128,8 +2128,8 @@ struct NameGlyphs {
     sheer: Box<[[u32; GLYPH_WORDS]]>,
     solid_page: Option<u32>,
     sheer_page: Option<u32>,
-    /// The newest picture they need.
-    newest: u64,
+    /// The pictures they need.
+    newest: sign::Needs,
     obfuscated: bool,
 }
 
@@ -2141,7 +2141,7 @@ impl Default for NameGlyphs {
             sheer: Box::new([]),
             solid_page: None,
             sheer_page: None,
-            newest: 0,
+            newest: sign::Needs::default(),
             obfuscated: false,
         }
     }
@@ -3345,7 +3345,7 @@ struct CachedPlayerName {
     offset: i32,
     named_rev: u64,
     slot: u32,
-    newest: u64,
+    newest: sign::Needs,
     has_below: bool,
     solid_len: [u16; 2],
     sheer_len: [u16; 2],
@@ -3563,7 +3563,7 @@ struct TickAvatar {
     name_settled: bool,
     name_rev: u64,
     name_slot: u32,
-    name_newest: u64,
+    name_newest: sign::Needs,
     name_distance_sq: f64,
     name_below_distance_sq: f64,
     name_discrete: bool,
@@ -3630,7 +3630,7 @@ struct TickTextDisplay {
     ty: f32,
     opacity: u8,
     has_bg: bool,
-    newest: u64,
+    newest: sign::Needs,
     glyphs_ptr: usize,
     glyphs_len: u32,
     single_page: Option<u32>,
@@ -4276,7 +4276,7 @@ pub(crate) struct Pictures {
 
 /// Slots of the fixed texture table that pictures made on demand leave free: a resource
 /// reload makes about seventeen textures before the old ones go, and a screen a few.
-const KEPT_BACK: u32 = 24;
+pub(crate) const KEPT_BACK: u32 = 24;
 
 /// The models a chest's three pictures are drawn on, in [`HALVES`]' order.
 const CHEST_MODELS: [Model; 3] = [Model::Chest, Model::ChestLeft, Model::ChestRight];
@@ -6746,7 +6746,7 @@ impl BlockEntityRenderer {
                         false,
                         0,
                         0,
-                        0,
+                        sign::Needs::default(),
                         0.0,
                         0.0,
                         false,
@@ -8319,7 +8319,7 @@ impl BlockEntityRenderer {
                         {
                             let l1 = named.lines[1].as_ref();
                             let obf = l0.obfuscated || l1.is_some_and(|g| g.obfuscated);
-                            let newest = l0.newest.max(l1.map_or(0, |g| g.newest));
+                            let newest = l1.map_or(l0.newest, |g| l0.newest.and(g.newest));
                             if !obf && self.pages.arrived(newest) {
                                 let solid_len = [
                                     l0.solid.len() as u16,
@@ -10620,7 +10620,7 @@ impl BlockEntityRenderer {
                             text,
                             glyphs: Vec::new(),
                             single_page: None,
-                            newest: 0,
+                            newest: sign::Needs::default(),
                             obfuscated: false,
                         }))
                     });
@@ -10644,7 +10644,7 @@ impl BlockEntityRenderer {
                         text,
                         glyphs: Vec::new(),
                         single_page: None,
-                        newest: 0,
+                        newest: sign::Needs::default(),
                         obfuscated: false,
                     }))
                 });
@@ -16729,7 +16729,7 @@ fn lay_out_name(
     glyphs.sheer_page = single_glyph_page(&sheer);
     glyphs.solid = solid.into();
     glyphs.sheer = sheer.into();
-    glyphs.newest = a.max(b);
+    glyphs.newest = a.and(b);
     glyphs.obfuscated = laid.obfuscated;
 }
 
@@ -18100,7 +18100,7 @@ mod tests {
             single_page: None,
             text_single_page: None,
             glyphs: Vec::new().into(),
-            newest: 0,
+            newest: sign::Needs::default(),
             obfuscated,
             light_cache: None,
         };

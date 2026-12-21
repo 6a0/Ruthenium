@@ -96,8 +96,8 @@ struct Marks {
     version: u64,
     /// Quads, each run in a space of its own within the map's.
     runs: Vec<(Affine, Vec<[u32; GLYPH_WORDS]>)>,
-    /// The newest picture they need.
-    newest: u64,
+    /// The pictures they need.
+    newest: sign::Needs,
 }
 
 /// A map to draw this frame.
@@ -307,7 +307,7 @@ impl BlockEntityRenderer {
         let mut marks = Marks {
             version: data.version,
             runs: Vec::new(),
-            newest: 0,
+            newest: sign::Needs::default(),
         };
         let shown = data.decorations.iter().filter(|d| d.render_on_frame());
         for (count, d) in shown.enumerate() {
@@ -329,7 +329,7 @@ impl BlockEntityRenderer {
                 let (records, newest) = sign::records(quads, pages, &self.font, false);
                 if !records.is_empty() {
                     marks.runs.push((at, records));
-                    marks.newest = marks.newest.max(newest);
+                    marks.newest = marks.newest.and(newest);
                 }
             };
             add(mark_at(d), &[sprite], &mut self.pages);
