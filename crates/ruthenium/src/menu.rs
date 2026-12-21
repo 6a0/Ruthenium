@@ -4193,7 +4193,14 @@ impl Menu {
                     }
                 }
                 match (atlas_texture, logo_texture, symbols_texture) {
-                    _ if failed => Atlas::Failed,
+                    _ if failed => {
+                        // (Those made before the one that failed.)
+                        let made = [atlas_texture, logo_texture, symbols_texture];
+                        for t in made.into_iter().flatten() {
+                            renderer.destroy_texture(t);
+                        }
+                        Atlas::Failed
+                    }
                     (Some(texture), Some(logo), Some(symbols)) => {
                         atlas.drop_pixels();
                         Atlas::Ready {
