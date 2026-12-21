@@ -588,18 +588,21 @@ impl GlyphPages {
                 } else {
                     match font.texels(c) {
                         Some(i) if i.width < PAGE && i.height < PAGE => {
-                            let rgba = i.to_rgba8();
+                            let mut rgba = i.to_rgba8();
                             let (ow, oh) = (i.width, i.height);
                             let (mut min_x, mut min_y, mut max_x, mut max_y) = (ow, oh, 0u32, 0u32);
                             let mut binary = true;
                             for y in 0..oh {
                                 let row = (y * ow) as usize;
                                 for x in 0..ow {
-                                    // Match the 0.1 alpha discard threshold (26/255) of
-                                    // `gui_uniform.frag` and `sign_text.frag`.
-                                    let a = rgba[(row + x as usize) * 4 + 3];
-                                    if a >= 26 {
-                                        if a != 255 {
+                                    // The game's text leaves out what covers less than a
+                                    // tenth (`text.fsh`). `gui_uniform.frag` draws all
+                                    // that is not wholly clear, so it is made clear here.
+                                    let a = &mut rgba[(row + x as usize) * 4 + 3];
+                                    if *a < 26 {
+                                        *a = 0;
+                                    } else {
+                                        if *a != 255 {
                                             binary = false;
                                         }
                                         min_x = min_x.min(x);
@@ -1473,6 +1476,44 @@ mod tests {
         let gone = chars(serde_json::json!({"text": "m", "font": "lobby:gone"}));
         assert_eq!(size(Ink::of(gone[0].0, gone[0].1)), (5, 8));
         assert_eq!(width(&gone, &font), Glyph::MISSING.advance);
+    }
+
+    /// What the game's text shader leaves out (under a tenth covered) is clear on the page:
+    /// a page of otherwise whole texels is drawn without blending, where it would show as
+    /// solid.
+    #[test]
+    fn the_faint_edge_of_a_glyph_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("ruthenium-faint-font-{}", std::process::id()));
+        let put = |path: &str, bytes: &[u8]| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let mut image = ruthenium_assets::image::Image::new(8, 8);
+        image.pixels.fill(u32::MAX);
+        image.pixels[9] = 25 << 24 | 0xFF_FFFF;
+        put(
+            "pack.mcmeta",
+            br#"{"pack":{"description":"","min_format":97,"max_format":97}}"#,
+        );
+        put("assets/minecraft/textures/faint.png", &image.encode_png());
+        put(
+            "assets/minecraft/font/default.json",
+            br#"{"providers":[{"type":"bitmap","file":"faint.png","ascent":7,"chars":["m"]}]}"#,
+        );
+        let pack = ruthenium_assets::Pack::open(&dir).unwrap();
+        let font = Font::load_all(
+            &ruthenium_assets::Resources::new(vec![pack]),
+            ruthenium_assets::font::FontOptions::default(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut pages = GlyphPages::default();
+        pages.slot(Ink::Char('m'), &font).unwrap();
+        assert!(pages.pages[0].binary_alpha);
+        let alphas: Vec<u8> =
+            (pages.pending[0].texels.iter().skip(3).step_by(4).copied()).collect();
+        assert_eq!(alphas.iter().filter(|a| **a == 255).count(), 63);
+        assert_eq!(alphas[9], 0);
     }
 
     #[test]
