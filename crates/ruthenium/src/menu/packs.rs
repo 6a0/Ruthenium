@@ -408,6 +408,11 @@ impl Menu {
     pub(super) fn packs_session_over(&mut self) {
         let number = self.packs.session_number;
         self.packs.wanted.retain(|r| r.session != number);
+        // (One built that still waits for room, too: the session left stays a moment to
+        // close, and would have it put in place.)
+        self.packs
+            .reload_installs
+            .retain(|b| b.request.session != number);
         self.packs.prompt = None;
         self.system_toast_hide(SystemToastId::PackDownload);
         let max = self.packs.max_texture.unwrap_or(16384);
@@ -470,12 +475,18 @@ impl Menu {
 
     /// A transfer in play kept the server's packs (`Minecraft.disconnect(screen, true)`):
     /// they go on into the session that now has the number `session_number`, which was
-    /// `from`'s. Its reloads, asked for, under way or ended and not yet answered, are the
-    /// next session's to hear of; the resources, the language and the sounds in use
-    /// stay.
+    /// `from`'s. Its reloads, asked for, under way, ended and not yet answered or waiting
+    /// to be put in place, are the next session's to hear of; the resources, the language
+    /// and the sounds in use stay.
     pub(super) fn packs_carried_over(&mut self, from: u64) {
         let to = self.packs.session_number;
-        for r in &mut self.packs.wanted {
+        let waiting = self.packs.reload_installs.iter_mut();
+        for r in self
+            .packs
+            .wanted
+            .iter_mut()
+            .chain(waiting.map(|b| &mut b.request))
+        {
             if r.session == from {
                 r.session = to;
             }
@@ -1024,6 +1035,31 @@ mod tests {
         m.start_transfer(to(KeptPacks::handed_for_tests()));
         assert!(m.session.is_none());
         assert!(m.packs.stale);
+    }
+
+    /// A reload built and waiting for room goes with its session, unless a transfer
+    /// carries the packs on: then it is the next session's. The client's own stays.
+    #[test]
+    fn a_built_reload_waiting_for_room_follows_its_session() {
+        use crate::account::Accounts;
+        use crate::settings::SettingsFile;
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        let waiting = |m: &Menu| -> Vec<u64> {
+            let built = m.packs.reload_installs.iter();
+            built.map(|b| b.request.session).collect()
+        };
+        for session in [0, 4] {
+            m.packs.reload_installs.push_back(Built {
+                request: Request::new(Vec::new(), session, crate::local_packs::vanilla_stack()),
+                result: Err("not built in this test".into()),
+                retry: None,
+            });
+        }
+        m.packs.session_number = 5;
+        m.packs_carried_over(4);
+        assert_eq!(waiting(&m), [0, 5]);
+        m.packs_session_over();
+        assert_eq!(waiting(&m), [0]);
     }
 
     /// The notices are system toasts (`SystemToast`): the warning that the server's chat
