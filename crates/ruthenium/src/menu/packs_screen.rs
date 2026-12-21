@@ -954,6 +954,55 @@ mod tests {
         assert!(m.packs.view.is_some());
     }
 
+    /// Whatever takes the Options window's place, picks not yet confirmed go with it:
+    /// nothing is chosen, nothing is made again. The settings changed there stay.
+    #[test]
+    fn picks_not_confirmed_go_when_another_screen_comes() {
+        use ruthenium_protocol::dialog::Dialog;
+        use ruthenium_protocol::nbt::{Compound, Tag};
+        let dir = tempfile::tempdir().unwrap();
+        let format = ruthenium_assets::pack_meta::Format::game().major;
+        pack(dir.path(), "a", format);
+        let dialog = || {
+            let mut c = Compound::new();
+            c.put("type", Tag::String("notice".into()));
+            c.put("title", Tag::String("t".into()));
+            std::sync::Arc::new(Dialog::from_tag(&Tag::Compound(c)).unwrap())
+        };
+        type Way<'a> = (&'a str, &'a dyn Fn(&mut Menu));
+        let ways: [Way; 7] = [
+            ("a container", &|m| m.container_opened()),
+            ("a dialog", &|m| m.dialog_test_show(dialog(), false)),
+            ("a book", &|m| m.book_open_view(std::sync::Arc::new([]))),
+            ("the world", &|m| m.enter_game()),
+            ("the connecting screen", &|m| m.reconfiguring()),
+            ("the server closing it", &|m| m.closing_server_closed()),
+            ("the session left", &|m| m.leave()),
+        ];
+        for (what, way) in ways {
+            let mut m = menu(dir.path());
+            m.settings_of = SettingsOf::Game;
+            refresh(&mut m);
+            m.packs_event(PacksEvent::Select(0));
+            refresh(&mut m);
+            assert_eq!(lists(&m)[1], ["file/a", "vanilla"]);
+            m.packs.wanted.clear();
+            way(&mut m);
+            // The next frame.
+            m.packs_follow_window();
+            assert!(!matches!(m.screen, Screen::Settings), "{what}");
+            assert!(m.packs.view.is_none(), "{what}");
+            assert!(m.settings_screen.is_none(), "{what}");
+            assert!(
+                m.settings.settings.resource_packs.packs.is_empty(),
+                "{what}"
+            );
+            assert!(m.packs.wanted.is_empty(), "{what}");
+            let repository = m.packs.repository.as_ref().unwrap();
+            assert_eq!(repository.selected(), ["vanilla"], "{what}");
+        }
+    }
+
     /// An incompatible pack is asked about first; No leaves it, Yes takes it in; the
     /// search narrows both lists.
     #[test]

@@ -352,10 +352,7 @@ impl Menu {
                 self.dialogs.chat = Some(chat);
             }
         }
-        if matches!(self.screen, Screen::Settings) {
-            self.settings_screen = None;
-            self.save_settings();
-        }
+        self.options_gone();
         self.pause = None;
         self.game.release(self.session.as_ref());
         self.screen = Screen::Dialog;

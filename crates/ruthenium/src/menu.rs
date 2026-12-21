@@ -1546,10 +1546,7 @@ impl Menu {
         self.chat_removed(ExitReason::Interrupted);
         self.chat_return_dropped();
         // (Options that were open over the world.)
-        if matches!(self.screen, Screen::Settings) {
-            self.settings_screen = None;
-            self.save_settings();
-        }
+        self.options_gone();
         self.hub_gone();
         let message = lines
             .iter()
@@ -1771,10 +1768,7 @@ impl Menu {
             self.game
                 .enter(self.session.as_ref(), self.keys.physical().into_iter());
         }
-        if matches!(self.screen, Screen::Settings) {
-            self.settings_screen = None;
-            self.save_settings();
-        }
+        self.options_gone();
         self.hub_gone();
         match (&self.screen, &mut self.pause) {
             // The Game Menu goes as it came.
@@ -2088,6 +2082,9 @@ impl Menu {
         self.bed = false;
         self.leaving = true;
         self.pause = None;
+        // (Open yet when the session is left without the player's asking.)
+        self.options_gone();
+        self.hub_gone();
         self.transition.end();
         self.screen = Screen::Servers;
     }
@@ -2259,7 +2256,7 @@ impl Menu {
                                     )
                             );
                         if session_bound {
-                            self.settings_screen = None;
+                            self.options_gone();
                             self.hub_gone();
                             self.screen = Screen::Servers;
                         }
@@ -2535,6 +2532,16 @@ impl Menu {
         screen.set_reduce_motion(self.settings.settings.reduce_motion);
         self.settings_screen = Some(screen);
         self.screen = Screen::Settings;
+    }
+
+    /// The Options window goes though the player didn't close it (another screen takes its
+    /// place, or none): the settings changed in it are kept, the packs picked in its lists
+    /// aren't taken (`setScreen` calls no `onClose`, which is what commits them).
+    pub(super) fn options_gone(&mut self) {
+        self.closing_packs_dropped();
+        if self.settings_screen.take().is_some() {
+            self.save_settings();
+        }
     }
 
     /// Reduced motion for every screen alive.
