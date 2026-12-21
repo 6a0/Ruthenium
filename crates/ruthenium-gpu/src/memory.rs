@@ -127,6 +127,21 @@ pub(crate) struct Allocation {
     slab: Option<u32>,
 }
 
+#[cfg(test)]
+impl Allocation {
+    /// Of no memory, for tests without a device.
+    pub(crate) fn unbacked() -> Allocation {
+        Allocation {
+            memory: vk::DeviceMemory::null(),
+            offset: 0,
+            mapped: std::ptr::null_mut(),
+            size: 0,
+            usage: MemoryUse::GpuOnly,
+            slab: None,
+        }
+    }
+}
+
 /// Shared 2 MiB device-local slabs for small sampled images (`<= 1 MiB`), reducing
 /// `vkAllocateMemory` count and per-allocation driver alignment padding (including Intel
 /// ANV's CCS_E aux metadata and NVIDIA's 64/128 KiB block-linear alignment on 256×256 and

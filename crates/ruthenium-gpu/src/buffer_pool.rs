@@ -13,6 +13,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 
@@ -21,6 +22,10 @@ use crate::device::Gpu;
 use crate::memory::{Buffer, MemoryUse};
 use crate::pool::{PoolConfig, PoolError, PoolStats, RangeHandle, RangePool};
 use crate::users::{Completed, Users};
+
+/// How long after a page could not be created the next try waits: memory that has run out
+/// is not back a frame later.
+const PAGE_RETRY: Duration = Duration::from_secs(1);
 
 /// A page as its worker thread hands it over.
 struct NewPage(Result<Buffer, Error>);
@@ -103,6 +108,22 @@ impl PageWorker {
     }
 }
 
+/// Gives `buffer` to the worker behind `tx` to destroy; back it comes if there is none.
+fn hand_over(tx: Option<&Sender<PageTask>>, buffer: Buffer) -> Option<Buffer> {
+    let Some(tx) = tx else {
+        return Some(buffer);
+    };
+    match tx.send(PageTask::Free(buffer)) {
+        Err(mpsc::SendError(PageTask::Free(buffer))) => Some(buffer),
+        _ => None,
+    }
+}
+
+/// Whether a page may be asked for, given when the last one could not be created.
+fn may_ask(failed: Option<Instant>, now: impl FnOnce() -> Instant) -> bool {
+    failed.is_none_or(|at| now().saturating_duration_since(at) >= PAGE_RETRY)
+}
+
 impl Drop for PageWorker {
     fn drop(&mut self) {
         self.tx.take();
@@ -142,6 +163,8 @@ pub struct BufferPool {
     pending: bool,
     /// Pages that could not be created (out of device memory).
     failed_pages: u32,
+    /// When the last one could not be, until one was created since.
+    page_failed_at: Option<Instant>,
 }
 
 impl std::fmt::Debug for BufferPool {
@@ -196,6 +219,7 @@ impl BufferPool {
             worker: None,
             pending: false,
             failed_pages: 0,
+            page_failed_at: None,
         }
     }
 
@@ -291,7 +315,8 @@ impl BufferPool {
     /// Once per frame: takes back the retired ranges whose users have finished, adopts a
     /// page a worker has finished creating, has the next one created if free space is
     /// down to the low watermark (or an allocation failed for want of one), and releases
-    /// an empty page that has waited long enough.
+    /// an empty page that has waited long enough. After a page that could not be created
+    /// it waits a moment before it asks for another.
     pub fn maintain(&mut self, completed: &Completed) {
         self.ranges.reclaim(completed);
         if self.pending
@@ -314,7 +339,7 @@ impl BufferPool {
                 }
             }
         }
-        if !self.pending && self.ranges.wants_page() {
+        if !self.pending && self.ranges.wants_page() && may_ask(self.page_failed_at, Instant::now) {
             let size = self.ranges.config().page_bytes;
             let usage = self.usage;
             let memory_use = self.memory_use;
@@ -342,12 +367,9 @@ impl BufferPool {
         if let Some(index) = self.ranges.take_empty_page()
             && let Some(buffer) = self.pages[index as usize].take()
         {
-            let sent = self
-                .ensure_worker()
-                .ok()
-                .and_then(|worker| worker.tx.as_ref()?.send(PageTask::Free(buffer)).err());
-            // If the worker could not be started or disconnected, destroy directly as fallback.
-            if let Some(mpsc::SendError(PageTask::Free(buffer))) = sent {
+            let worker = self.ensure_worker().ok();
+            // Without a worker (it could not be started, or has gone) it is destroyed here.
+            if let Some(buffer) = hand_over(worker.and_then(|w| w.tx.as_ref()), buffer) {
                 // SAFETY: the page has no live or retiring range, so every frame that drew
                 // from it and every copy into it have finished (retire's contract).
                 unsafe { buffer.destroy(&self.gpu) };
@@ -375,6 +397,7 @@ impl BufferPool {
             self.pages.resize_with(index + 1, || None);
         }
         self.pages[index] = Some(buffer);
+        self.page_failed_at = None;
     }
 
     fn page_failed(&mut self, why: &str) {
@@ -382,6 +405,7 @@ impl BufferPool {
             eprintln!("[gpu] a page of pooled buffer memory could not be created: {why}");
         }
         self.failed_pages += 1;
+        self.page_failed_at = Some(Instant::now());
         self.ranges.page_failed();
     }
 
@@ -422,5 +446,42 @@ impl Drop for BufferPool {
                 buffer.destroy(&self.gpu);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::Allocation;
+    use ash::vk::Handle;
+
+    #[test]
+    fn a_page_no_worker_takes_comes_back_to_be_destroyed() {
+        let page = || Buffer {
+            raw: vk::Buffer::from_raw(7),
+            memory: Allocation::unbacked(),
+        };
+        // No worker could be started.
+        assert_eq!(hand_over(None, page()).map(|b| b.raw.as_raw()), Some(7));
+        // The worker has gone.
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        assert_eq!(
+            hand_over(Some(&tx), page()).map(|b| b.raw.as_raw()),
+            Some(7)
+        );
+        // It is there: the page is its to destroy.
+        let (tx, rx) = mpsc::channel();
+        assert!(hand_over(Some(&tx), page()).is_none());
+        assert!(matches!(rx.try_recv(), Ok(PageTask::Free(b)) if b.raw.as_raw() == 7));
+    }
+
+    #[test]
+    fn a_page_that_could_not_be_created_is_not_asked_for_again_at_once() {
+        let failed = Instant::now();
+        assert!(may_ask(None, || unreachable!("no clock without a failure")));
+        assert!(!may_ask(Some(failed), || failed));
+        assert!(!may_ask(Some(failed), || failed + PAGE_RETRY / 2));
+        assert!(may_ask(Some(failed), || failed + PAGE_RETRY));
     }
 }
