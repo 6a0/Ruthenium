@@ -4,6 +4,7 @@
 
 #include "push.glsl"
 #include "fog.glsl"
+#include "sign_light.glsl"
 
 layout(push_constant) uniform Push {
     uint lightmap;
@@ -18,6 +19,7 @@ layout(push_constant) uniform Push {
 
 layout(location = 0) flat in vec4 v_color;
 layout(location = 1) in vec4 v_uv_fog;
+layout(location = 2) flat in uint v_light;
 layout(location = 0) out vec4 o_color;
 
 void main() {
@@ -26,5 +28,6 @@ void main() {
     float amount = max(
         fog_amount(v_uv_fog.z, pc.fog_environmental),
         fog_amount(v_uv_fog.w, pc.fog_render_distance));
-    o_color = vec4(mix(v_color.rgb, pc.fog_color.rgb, amount * pc.fog_color.a), v_color.a);
+    vec3 lit = v_color.rgb * sign_lit(v_light);
+    o_color = vec4(mix(lit, pc.fog_color.rgb, amount * pc.fog_color.a), v_color.a);
 }

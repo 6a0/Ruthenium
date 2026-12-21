@@ -360,8 +360,9 @@ mod tests {
         for vertex in [&shaders::SIGN_TEXT_VERT, &shaders::SIGN_OUTLINE_VERT] {
             let vert = interface(vertex.words());
             let outputs = Interface::located(&vert.outputs);
-            // The colour, then where in the glyphs' picture and the fog's two distances.
-            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4))]);
+            // The colour, where in the glyphs' picture with the fog's two distances, and
+            // the sign's light word.
+            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4)), (2, &Type::Uint)]);
             for fragment in [&shaders::SIGN_TEXT_FRAG, &shaders::NAMETAG_BG_FRAG] {
                 let frag = interface(fragment.words());
                 assert_eq!(Interface::located(&frag.inputs), outputs);
@@ -374,14 +375,14 @@ mod tests {
         ] {
             let vert = interface(vertex.words());
             let outputs = Interface::located(&vert.outputs);
-            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2))]);
+            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2)), (2, &Type::Uint)]);
             let frag = interface(shaders::SIGN_TEXT_NOFOG_FRAG.words());
             assert_eq!(Interface::located(&frag.inputs), outputs);
             assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
         }
         let bg_nofog_vert = interface(shaders::NAMETAG_BG_NOFOG_VERT.words());
         let bg_nofog_outputs = Interface::located(&bg_nofog_vert.outputs);
-        assert_eq!(bg_nofog_outputs, vec![(0, &vec(4))]);
+        assert_eq!(bg_nofog_outputs, vec![(0, &vec(4)), (2, &Type::Uint)]);
         let bg_nofog_frag = interface(shaders::NAMETAG_BG_NOFOG_FRAG.words());
         assert_eq!(Interface::located(&bg_nofog_frag.inputs), bg_nofog_outputs);
         assert_eq!(

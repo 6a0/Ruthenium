@@ -194,6 +194,12 @@ pub const GLYPH_VERTEX_INPUT: VertexInput = VertexInput {
             offset: 32,
             format: vk::Format::R32G32B32A32_UINT,
         },
+        // The colour again, as its four bytes: the vertex stage takes it from here and
+        // unpacks nothing.
+        VertexAttribute {
+            offset: 40,
+            format: vk::Format::R8G8B8A8_UNORM,
+        },
     ],
     per_instance: true,
     instance_stride: 0,
@@ -17618,8 +17624,8 @@ mod tests {
         assert_eq!((word(12), word(13)), (0x8000_0000, 0));
         // No light a block can have sets that bit.
         assert_eq!(record_light(15, 15) & UNLIT, 0);
-        let glsl = include_str!("../../../ruthenium-shaders/glsl/include/sign_vert.glsl");
-        assert!(glsl.contains("const uint UNLIT = 0x80000000u;"));
+        let glsl = include_str!("../../../ruthenium-shaders/glsl/include/sign_light.glsl");
+        assert!(glsl.contains("const uint SIGN_UNLIT = 0x80000000u;"));
     }
 
     #[test]
