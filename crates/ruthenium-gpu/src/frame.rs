@@ -7,7 +7,7 @@ use ash::vk;
 use ash::vk::{Handle, TaggedStructure};
 
 use crate::device::{Gpu, PretendSrgb, SwapchainMaintenance};
-use crate::swapchain::{DisplayTiming, PresentPolicy, Swapchain, TIMING_QUEUE_SIZE};
+use crate::swapchain::{DisplayTiming, ModeChange, PresentPolicy, Swapchain, TIMING_QUEUE_SIZE};
 use crate::{Error, VkContext};
 
 /// Frames the CPU may record while the GPU works on earlier ones. The governor in the
@@ -844,22 +844,27 @@ impl FrameLoop {
             self.lead = LeadEstimator::default();
             if self.present_mode_override.is_none()
                 && (self.min_images.is_some() || old_default == new_default)
-                && let Some(sc) = &self.swapchain
-                && let Some(&target_mode) = policy
-                    .preference(self.tearing)
-                    .iter()
-                    .find(|m| sc.compatible_modes.contains(m))
             {
-                if target_mode == sc.present_mode {
-                    self.pending_present_mode = None;
-                } else {
-                    self.pending_present_mode = Some(target_mode);
-                }
+                self.change_mode();
             } else {
                 self.pending_present_mode = None;
                 self.stale = true;
             }
         }
+    }
+
+    /// Goes over to the policy's best present mode: within the swapchain where it can take
+    /// the mode as it is; else with a new one, whose creation sees what the surface offers.
+    fn change_mode(&mut self) {
+        let wanted = self.policy.preference(self.tearing)[0];
+        let change = self.swapchain.as_ref().map_or(ModeChange::Rebuild, |sc| {
+            ModeChange::to(wanted, sc.present_mode, &sc.compatible_modes)
+        });
+        self.pending_present_mode = match change {
+            ModeChange::Inline(mode) => Some(mode),
+            ModeChange::None | ModeChange::Rebuild => None,
+        };
+        self.stale |= change == ModeChange::Rebuild;
     }
 
     /// Whether, without VSync, a frame is shown the moment it is presented, in the middle
@@ -878,19 +883,7 @@ impl FrameLoop {
         if self.present_mode_override.is_some() || self.policy != PresentPolicy::NoVSync {
             return;
         }
-        // Within the swapchain where it can take the wanted mode as it is; else a new
-        // one, whose creation sees what the surface offers.
-        let wanted = self.policy.preference(tearing)[0];
-        match &self.swapchain {
-            Some(sc) if sc.present_mode == wanted => self.pending_present_mode = None,
-            Some(sc) if sc.compatible_modes.contains(&wanted) => {
-                self.pending_present_mode = Some(wanted);
-            }
-            _ => {
-                self.pending_present_mode = None;
-                self.stale = true;
-            }
-        }
+        self.change_mode();
     }
 
     /// See [`Self::set_tearing`].
