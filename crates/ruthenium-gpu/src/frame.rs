@@ -1889,9 +1889,9 @@ impl FrameLoop {
             self.counters.no_surface += 1;
             return Ok(None);
         }
-        // Without present fences, the acquire's fence says when the image's last present
-        // was over.
-        let interval = self.present_interval.filter(|_| self.policy == PresentPolicy::NoVSync);
+        let interval = self
+            .present_interval
+            .filter(|_| self.policy == PresentPolicy::NoVSync);
         if let (Some(iv), Some(last)) = (interval, self.last_present)
             && last.elapsed() < iv
         {
@@ -1900,6 +1900,8 @@ impl FrameLoop {
             self.counters.not_ready += 1;
             return Ok(None);
         }
+        // Without present fences, the acquire's fence says when the image's last present
+        // was over.
         let fence = match self.gpu.caps().swapchain_maintenance {
             SwapchainMaintenance::None => take_fence(&self.gpu, &mut self.fences)?,
             _ => vk::Fence::null(),
