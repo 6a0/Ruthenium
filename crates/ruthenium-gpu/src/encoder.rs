@@ -9,7 +9,7 @@
 //! data and the texture table; indexed draws from a vertex buffer; and many of those in
 //! one call, their commands read from the frame's data (multi-draw indirect, where the
 //! GPU has it); and a pause in a pass that lets what its draws wrote into buffers
-//! settle, for the steps that hide terrain behind terrain ([`Occlusion`]).
+//! settle, for the steps that hide terrain behind terrain ([`Pass::run_cull_write`]).
 
 use std::sync::Arc;
 
@@ -156,9 +156,9 @@ impl<'f> Encoder<'f> {
 
     /// A pass over the whole window image, cleared to `clear` (a display-encoded
     /// colour), with `depth` as its depth attachment, cleared to the far distance and
-    /// not kept when the pass ends unless `keep_depth` says so (for [`Pass::settle`], and
-    /// in development for [`Pass::finish_with_depths`]). Only pipelines built for a
-    /// depth attachment draw in it.
+    /// not kept when the pass ends unless `keep_depth` says so (for
+    /// [`Pass::run_cull_write`], and in development for [`Pass::finish_with_depths`]).
+    /// Only pipelines built for a depth attachment draw in it.
     ///
     /// # Panics
     /// If `pipelines` were built for another format than the window's or the depth
@@ -402,8 +402,8 @@ impl<'f> Encoder<'f> {
         // and every pixel is drawn.
         clear: Option<[f32; 4]>,
         depth: Option<&DepthTarget>,
-        // Whether the depths are kept when the pass ends (for [`Pass::settle`] and
-        // [`Pass::finish_with_depths`]).
+        // Whether the depths are kept when the pass ends (for
+        // [`Pass::run_cull_write`] and [`Pass::finish_with_depths`]).
         keep_depth: bool,
         end: End<'e>,
     ) -> Pass<'e> {
@@ -808,12 +808,28 @@ impl Pass<'_> {
             .src_access_mask(A::SHADER_STORAGE_WRITE)
             .dst_stage_mask(S::VERTEX_SHADER)
             .dst_access_mask(A::SHADER_STORAGE_READ)];
-        // 2. CullWrite vertex shader SSBO writes -> indirect draw command & vertex reads.
-        let write_to_draw = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::VERTEX_SHADER)
-            .src_access_mask(A::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(S::DRAW_INDIRECT | S::VERTEX_SHADER)
-            .dst_access_mask(A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ)];
+        // 2. CullWrite vertex shader SSBO writes -> indirect draw command & vertex reads;
+        // and the colours and depths of the pass that ended -> the resumed one, which
+        // loads them: nothing orders two rendering passes on the same attachments by itself.
+        let write_to_draw = [
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(S::VERTEX_SHADER)
+                .src_access_mask(A::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(S::DRAW_INDIRECT | S::VERTEX_SHADER)
+                .dst_access_mask(A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ),
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(A::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(DEPTH_STAGES)
+                .src_access_mask(A::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(DEPTH_STAGES)
+                .dst_access_mask(
+                    A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ),
+        ];
         let raw_pipeline = self.pipelines.get(pipeline);
         // SAFETY: inside the pass this value began; ends it, runs the attachment-less
         // rasterizer-discard draw between tight SSBO barriers, and resumes the pass on
@@ -850,76 +866,6 @@ impl Pass<'_> {
         // The `NoAttachments` `CullWrite` pipeline is not valid for subsequent draws in
         // the resumed colour+depth pass, so force the next draw to bind its own pipeline.
         self.bound = None;
-    }
-
-    /// Lets what the draws so far wrote into buffers settle, so that the draws after
-    /// this may read it: what the boxes' fragments wrote of their sections, for the
-    /// vertices that write it into draw commands, and what those wrote, for the draws
-    /// the commands are of ([`Occlusion`]). The pass is ended and begun again for it:
-    /// what was drawn stays, and the pass goes on as before.
-    ///
-    /// # Safety
-    /// The pass is being recorded, as for any draw.
-    ///
-    /// # Panics
-    /// If the pass has no depth attachment or does not keep its depths
-    /// ([`Encoder::window_pass_with_depth`]'s `keep_depth`).
-    pub unsafe fn settle(&mut self) {
-        let (_, depth_view) = self.depth_image.expect("a pass with a depth attachment");
-        assert!(self.keep_depth, "the pass keeps its depths");
-        let gpu = self.gpu;
-        let cmd = self.ctx.cmd;
-        // What was drawn is loaded again, and kept as the pass's start said.
-        let attachments = [vk::RenderingAttachmentInfo::default()
-            .image_view(self.colour)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)];
-        let depth_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(depth_view)
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE);
-        let area = vk::Rect2D {
-            offset: vk::Offset2D::default(),
-            extent: self.extent,
-        };
-        let rendering = vk::RenderingInfo::default()
-            .render_area(area)
-            .layer_count(1)
-            .color_attachments(&attachments)
-            .depth_attachment(&depth_attachment);
-        let viewport = vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: self.extent.width as f32,
-            height: self.extent.height as f32,
-            min_depth: self.depth_range.0,
-            max_depth: self.depth_range.1,
-        };
-        type S = vk::PipelineStageFlags2;
-        type A = vk::AccessFlags2;
-        let written = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::VERTEX_SHADER | S::FRAGMENT_SHADER)
-            .src_access_mask(A::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(S::DRAW_INDIRECT | S::VERTEX_SHADER | S::FRAGMENT_SHADER)
-            .dst_access_mask(
-                A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
-            )];
-        // SAFETY: inside the pass this value began, which is ended here and begun
-        // again on the same attachments, in the layouts it left them in.
-        unsafe {
-            gpu.cmd_end_rendering(cmd);
-            gpu.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().memory_barriers(&written),
-            );
-            gpu.cmd_begin_rendering(cmd, &rendering);
-            gpu.device.cmd_set_viewport(cmd, 0, &[viewport]);
-            gpu.device.cmd_set_scissor(cmd, 0, &[self.scissor]);
-        }
-        self.bound_vertex = None;
-        self.bound_index = None;
     }
 
     /// Restricts drawing to the pixel rectangle `[x0, y0, x1, y1]`, clamped to the
@@ -1403,9 +1349,11 @@ impl Pass<'_> {
     /// not a window's.
     ///
     /// # Panics
-    /// In debug builds, if the pass did not keep the depths of `depth`.
+    /// In debug builds, if the pass did not keep the depths of `depth`, or they cannot be
+    /// copied out ([`DepthTarget::read_back`]).
     pub fn finish_with_depths(mut self, depth: &DepthTarget) -> Result<Option<DepthShot>, Error> {
-        debug_assert!(self.depth, "the pass has a depth attachment");
+        debug_assert!(self.keep_depth, "the pass keeps its depths");
+        debug_assert!(depth.read_back(), "the depths can be copied out");
         Ok(self.end_with(false, Some(depth))?.1)
     }
 
