@@ -163,6 +163,9 @@ pub(crate) struct ParticleRenderer {
     /// `prepare`. Each entry stores `(dist_sq, record_bytes)` so dense solid buckets can
     /// sort front-to-back for Early-Z culling.
     opaque_buckets: Vec<OpaqueBucket>,
+    /// Where the camera was when the lists were written, and how far from there the
+    /// farthest particle of each is at most until they are written again.
+    seen_from: [f64; 3],
     max_opaque_dist: f32,
     max_translucent_dist: f32,
     /// Biome colours by block and kind, as far as pieces have asked for them, and the
@@ -210,6 +213,7 @@ impl ParticleRenderer {
             translucent_runs: Vec::new(),
             gpu_buf: CachedParticleBuf::default(),
             opaque_buckets: Vec::new(),
+            seen_from: [0.0; 3],
             max_opaque_dist: 0.0,
             max_translucent_dist: 0.0,
             tints: HashMap::new(),
@@ -306,6 +310,7 @@ impl ParticleRenderer {
         self.translucent_runs.clear();
         self.max_opaque_dist = 0.0;
         self.max_translucent_dist = 0.0;
+        self.seen_from = camera;
         for (_, _, buf) in &mut self.opaque_buckets {
             buf.clear();
         }
@@ -324,7 +329,9 @@ impl ParticleRenderer {
             let dy = (r.position[1] - camera[1]) as f32;
             let dz = (r.position[2] - camera[2]) as f32;
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            let bound = dist_sq.sqrt() + r.size.max(r.size_end) * 2.0 + 4.0;
+            // (It is drawn between where it was a tick ago and where it is.)
+            let old: f64 = (0..3).map(|i| (r.old[i] - camera[i]).powi(2)).sum();
+            let bound = dist_sq.max(old as f32).sqrt() + r.size.max(r.size_end) * 2.0 + 4.0;
             if look.translucent {
                 self.max_translucent_dist = self.max_translucent_dist.max(bound);
                 let idx = (self.translucent.len() / RECORD_BYTES) as u32;
@@ -547,6 +554,26 @@ impl ParticleRenderer {
         )
     }
 
+    /// The fog a list is drawn in, seen from `camera`: none if all of it is nearer than
+    /// where the fog starts. The lists are written once a tick, and not at all while the
+    /// server has the game frozen: the camera goes on meanwhile.
+    fn fog_for<'a>(&self, fog: &'a Fog, camera: [f64; 3], translucent: bool) -> &'a Fog {
+        let farthest = if translucent {
+            self.max_translucent_dist
+        } else {
+            self.max_opaque_dist
+        };
+        let moved: f64 = (0..3)
+            .map(|i| (camera[i] - self.seen_from[i]).powi(2))
+            .sum();
+        let start = fog.environmental[0].min(fog.render_distance[0]);
+        if fog.colour[3] > 0.0 && farthest + (moved.sqrt() as f32) < start {
+            &Fog::NONE
+        } else {
+            fog
+        }
+    }
+
     /// Draws one of the two lists: the particles drawn with the world's solid things, or
     /// (`translucent`) those blended over what is behind them. `records` are the word
     /// offsets of the frame's WORLD_MATRIX and WORLD records.
@@ -609,17 +636,7 @@ impl ParticleRenderer {
             return;
         }
         self.stats.drawn += count_u32;
-        let max_dist = if translucent {
-            self.max_translucent_dist
-        } else {
-            self.max_opaque_dist
-        };
-        let draw_fog =
-            if fog.colour[3] > 0.0 && max_dist < fog.environmental[0].min(fog.render_distance[0]) {
-                &Fog::NONE
-            } else {
-                fog
-            };
+        let draw_fog = self.fog_for(fog, camera.position, translucent);
         let mut push = particle_push(records, 0, draw_fog, camera, self.origin, 0);
         // SAFETY: `buf_raw` holds `[opaque, translucent]` 104-byte per-instance records for
         // this frame-in-flight slot, and the shared quad index buffer has >= 6 u16 indices.
@@ -910,6 +927,53 @@ mod tests {
         );
     }
 
+    /// A renderer without a GPU or pictures.
+    fn empty() -> ParticleRenderer {
+        ParticleRenderer {
+            gpu: None,
+            sheet: TextureId::MISSING,
+            sets: Vec::new(),
+            items: Vec::new(),
+            on: true,
+            built: None,
+            origin: [0; 3],
+            opaque: Vec::new(),
+            opaque_runs: Vec::new(),
+            translucent: Vec::new(),
+            translucent_runs: Vec::new(),
+            gpu_buf: CachedParticleBuf::default(),
+            opaque_buckets: Vec::new(),
+            seen_from: [0.0; 3],
+            max_opaque_dist: 0.0,
+            max_translucent_dist: 0.0,
+            tints: HashMap::new(),
+            tints_read: None,
+            scratch: TintScratch::default(),
+            active_block_animated: 0,
+            stats: ParticleStats::default(),
+        }
+    }
+
+    /// The lists are written once a tick, and not again while the game is frozen: the
+    /// fog reaches particles the camera has moved away from since.
+    #[test]
+    fn particles_are_fogged_by_where_the_camera_is_now() {
+        let mut renderer = empty();
+        renderer.seen_from = [100.0, 64.0, 100.0];
+        (renderer.max_opaque_dist, renderer.max_translucent_dist) = (6.0, 12.0);
+        let fog = Fog {
+            colour: [0.2, 0.0, 0.0, 1.0],
+            environmental: [10.0, 96.0],
+            render_distance: [180.0, 200.0],
+            sky_end: 96.0,
+        };
+        let there = [100.0, 64.0, 100.0];
+        assert_eq!(*renderer.fog_for(&fog, there, false), Fog::NONE);
+        assert_eq!(*renderer.fog_for(&fog, there, true), fog);
+        let away = [100.0, 64.0, 130.0];
+        assert_eq!(*renderer.fog_for(&fog, away, false), fog);
+    }
+
     /// Leaves fall to pieces in plains, the biome all around becomes swamp, and more
     /// leaves fall at the same block: the new pieces take the swamp's colour, as the
     /// terrain does, not the plains' colour read for the first ones.
@@ -926,28 +990,7 @@ mod tests {
             block_atlas: TextureId::MISSING,
             item_atlas: None,
         };
-        let mut renderer = ParticleRenderer {
-            gpu: None,
-            sheet: TextureId::MISSING,
-            sets: Vec::new(),
-            items: Vec::new(),
-            on: true,
-            built: None,
-            origin: [0; 3],
-            opaque: Vec::new(),
-            opaque_runs: Vec::new(),
-            translucent: Vec::new(),
-            translucent_runs: Vec::new(),
-            gpu_buf: CachedParticleBuf::default(),
-            opaque_buckets: Vec::new(),
-            max_opaque_dist: 0.0,
-            max_translucent_dist: 0.0,
-            tints: HashMap::new(),
-            tints_read: None,
-            scratch: TintScratch::default(),
-            active_block_animated: 0,
-            stats: ParticleStats::default(),
-        };
+        let mut renderer = empty();
         let chunks: Vec<(i32, i32)> = (-1..=1)
             .flat_map(|x| (-1..=1).map(move |z| (x, z)))
             .collect();
