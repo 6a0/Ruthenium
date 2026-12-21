@@ -122,6 +122,8 @@ With no command, opens the game window. Options:
                          (development; a wrong byte or a broken rule fails the run)
   --texture-slots <n>    slots of the texture table to ask the GPU for (default 1024,
                          at least 256; a fixed table at least 96)
+  --skin-page-cells <n>  use only the first n of the 64 cells of each page of skins and
+                         capes (development: a few skins then take several pages)
   --texture-table <auto|ordinary|update-after-bind|fixed>
                          make the texture table of this kind only (default auto:
                          ordinary, update-after-bind for a larger table, fixed on a GPU

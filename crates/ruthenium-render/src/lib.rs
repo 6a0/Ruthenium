@@ -1241,6 +1241,8 @@ pub struct Renderer {
     /// Whether the outline's passes are kept to the tiles of the screen its shapes
     /// reach (`--outline-regions off` gives them the whole screen).
     outline_regions: bool,
+    /// Development (`--skin-page-cells`): the cells of a page of skins that are used.
+    skin_page_cells: Option<u32>,
     post: Option<post::Targets>,
     post_requests: post::Requests,
     /// A target could not be made: said once until one is.
@@ -1454,6 +1456,7 @@ impl Renderer {
             glass_fallbacks: 0,
             post_effects: true,
             outline_regions: true,
+            skin_page_cells: None,
             post: None,
             post_requests: post::Requests::default(),
             post_failed: false,
@@ -1687,6 +1690,9 @@ impl Renderer {
         if let Some(b) = &mut self.block_entities {
             b.map_sprites_set(rest.map_decorations.clone());
             b.set_shadows(self.entity_shadows);
+            if let Some(cells) = self.skin_page_cells {
+                b.set_skin_page_cells(cells);
+            }
             b.set_cull_model_backs(self.cull_model_backs);
             b.enchant_set_book_shown(self.enchant_book_shown);
             b.set_gui_glint_options(self.gui_glint_options);
@@ -1809,6 +1815,9 @@ impl Renderer {
                         .ok();
                 if let Some(b) = &mut self.block_entities {
                     b.set_shadows(self.entity_shadows);
+                    if let Some(cells) = self.skin_page_cells {
+                        b.set_skin_page_cells(cells);
+                    }
                     b.set_cull_model_backs(self.cull_model_backs);
                     b.enchant_set_book_shown(self.enchant_book_shown);
                     b.set_gui_glint_options(self.gui_glint_options);
@@ -3211,6 +3220,15 @@ impl Renderer {
     /// shapes reach (they are unless said otherwise; the picture is the same).
     pub fn set_outline_regions(&mut self, on: bool) {
         self.outline_regions = on;
+    }
+
+    /// Development: only the first `cells` cells of each page of skins and capes are
+    /// used (64 by default), so that a handful of skins is enough to take several pages.
+    pub fn set_skin_page_cells(&mut self, cells: u32) {
+        self.skin_page_cells = Some(cells);
+        if let Some(b) = &mut self.block_entities {
+            b.set_skin_page_cells(cells);
+        }
     }
 
     /// The icons' image, while a menu over the world shows items.

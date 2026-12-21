@@ -296,11 +296,14 @@ pub(super) struct Skins {
 /// players, its characters and the heads in its menus filled the table by themselves.
 ///
 /// A picture of another size (a pack's own for a mannequin) is a texture of its own.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Cells {
     pages: Vec<CellPage>,
     /// Cells that were let go of, with the frame from which each can be taken again.
     resting: Vec<(u64, TextureId)>,
+    /// A bit for each cell of a page that pictures go in: all of them, but for
+    /// [`Skins::set_page_cells`].
+    used: u64,
 }
 
 #[derive(Debug)]
@@ -334,8 +337,9 @@ impl Cells {
         frame: u64,
     ) -> Result<TextureId, ()> {
         self.wake(frame);
+        let used = self.used;
         let pages = &mut self.pages;
-        let Some(page) = pages.iter_mut().find(|p| p.taken != u64::MAX) else {
+        let Some(page) = pages.iter_mut().find(|p| p.room(used)) else {
             // Every page is full, or there is none: another one, whose cells can be
             // written once it has arrived.
             let empty = vec![0; (PAGE * PAGE * 4) as usize];
@@ -357,7 +361,7 @@ impl Cells {
         if !textures.is_ready(page.texture) {
             return Err(());
         }
-        let cell = page.taken.trailing_ones();
+        let cell = page.free_cell(used);
         let region = ImageRegion {
             mip: 0,
             x: cell % TextureId::PAGE_CELLS * CELL,
@@ -409,18 +413,47 @@ impl Cells {
         }
     }
 
-    /// Destroys the pages no cell of which is taken, but for one.
+    /// Destroys the pages no cell of which is taken, but for the one the next picture
+    /// goes in: the first with room, which is an empty one when the others are full (a
+    /// page is made a frame before its first cell is written, and destroying it then
+    /// would have the next frame make it again, for ever).
     fn trim(&mut self, textures: &mut TextureTable) {
-        let mut kept = 0;
+        self.trim_with(|page| textures.destroy(page));
+    }
+
+    fn trim_with(&mut self, mut destroy: impl FnMut(TextureId)) {
+        let used = self.used;
+        let mut next = false;
         self.pages.retain(|p| {
-            kept += 1;
-            if p.taken != 0 || kept == 1 {
+            let is_next = p.room(used) && !std::mem::replace(&mut next, true);
+            if p.taken != 0 || is_next {
                 return true;
             }
-            kept -= 1;
-            textures.destroy(p.texture);
+            destroy(p.texture);
             false
         });
+    }
+}
+
+impl Default for Cells {
+    fn default() -> Cells {
+        Cells {
+            pages: Vec::new(),
+            resting: Vec::new(),
+            used: u64::MAX,
+        }
+    }
+}
+
+impl CellPage {
+    /// Whether a cell of those in use is free.
+    fn room(&self, used: u64) -> bool {
+        self.taken & used != used
+    }
+
+    /// The first free cell of those in use ([`Self::room`]).
+    fn free_cell(&self, used: u64) -> u32 {
+        (self.taken | !used).trailing_ones()
     }
 }
 
@@ -526,6 +559,16 @@ impl Skins {
             self.invalidate_ptr_cache();
         }
         gone
+    }
+
+    /// Development (`--skin-page-cells`): only the first `cells` cells of a page are
+    /// used, so that a few skins already take several pages.
+    pub fn set_page_cells(&mut self, cells: u32) {
+        self.cells.used = match cells {
+            0 => 1,
+            n if n >= PAGE_CELLS as u32 => u64::MAX,
+            n => (1 << n) - 1,
+        };
     }
 
     /// The pages of cells there are, and the cells taken in them.
@@ -1059,7 +1102,7 @@ mod tests {
                 taken: 0b111,
                 staged: [0; PAGE_CELLS],
             }],
-            resting: Vec::new(),
+            ..Cells::default()
         };
         cells.pages[0].staged[1] = 40;
         let one = page.cell(1, false);
@@ -1081,6 +1124,61 @@ mod tests {
         assert_eq!(cape.rect(), [0.25, 0.125, 0.125, 0.0625]);
         assert_eq!(one.rect(), [0.125, 0.0, 0.125, 0.125]);
         assert_eq!(page.rect(), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    /// A page that was just made has no cell taken yet, and stays when the others are
+    /// full: the next picture goes in it. (Destroyed, it was made again by every frame,
+    /// once a 65th picture was wanted: the table filled with pages waiting to go, and
+    /// their megabyte of zeroes each held every other upload back.)
+    #[test]
+    fn the_page_the_next_picture_goes_in_stays() {
+        let page = |taken: u64| CellPage {
+            texture: TextureId::MISSING,
+            taken,
+            staged: [0; PAGE_CELLS],
+        };
+        let trimmed = |pages: &[u64], used: u64| {
+            let mut cells = Cells {
+                pages: pages.iter().map(|&t| page(t)).collect(),
+                used,
+                ..Cells::default()
+            };
+            let mut destroyed = 0;
+            cells.trim_with(|_| destroyed += 1);
+            let left: Vec<u64> = cells.pages.iter().map(|p| p.taken).collect();
+            (left, destroyed)
+        };
+        let all = u64::MAX;
+        // The only page, empty: kept.
+        assert_eq!(trimmed(&[0], all), (vec![0], 0));
+        // A full page and the new one after it: both kept.
+        assert_eq!(trimmed(&[all, 0], all), (vec![all, 0], 0));
+        assert_eq!(trimmed(&[all, all, 0], all), (vec![all, all, 0], 0));
+        // Room in an earlier page: the empty ones go.
+        assert_eq!(trimmed(&[0b1, 0], all), (vec![0b1], 1));
+        assert_eq!(trimmed(&[all, 0b1, 0, 0], all), (vec![all, 0b1], 2));
+        // Two empty ones and no room elsewhere: one is enough.
+        assert_eq!(trimmed(&[all, 0, 0], all), (vec![all, 0], 1));
+        assert_eq!(trimmed(&[0, all, 0], all), (vec![0, all], 1));
+        // With fewer cells in use a page is full sooner.
+        assert_eq!(trimmed(&[0b11, 0], 0b11), (vec![0b11, 0], 0));
+        assert_eq!(trimmed(&[0b01, 0], 0b11), (vec![0b01], 1));
+        assert!(page(0b11).room(all) && !page(0b11).room(0b11) && !page(all).room(all));
+        assert_eq!(page(0b101).free_cell(all), 1);
+        assert_eq!(page(0b01).free_cell(0b11), 1);
+        assert_eq!(page(0).free_cell(all), 0);
+        let mut s = skins();
+        for (cells, used) in [
+            (0, 1),
+            (1, 1),
+            (4, 0b1111),
+            (63, all >> 1),
+            (64, all),
+            (99, all),
+        ] {
+            s.set_page_cells(cells);
+            assert_eq!(s.cells.used, used, "{cells}");
+        }
     }
 
     /// picture.glsl reads a cell's word as [`TextureId::cell`] writes it.

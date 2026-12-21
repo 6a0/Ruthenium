@@ -5034,6 +5034,11 @@ impl BlockEntityRenderer {
         self.skins.let_go(textures)
     }
 
+    /// Development: [`Skins::set_page_cells`].
+    pub(crate) fn set_skin_page_cells(&mut self, cells: u32) {
+        self.skins.set_page_cells(cells);
+    }
+
     /// What the pictures made when first wanted are of, for a census of a full table:
     /// their paths below `textures/entity`, and how many skins and capes share pages.
     pub(crate) fn pictures_census(&self) -> String {

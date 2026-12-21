@@ -202,6 +202,9 @@ pub struct Options {
     pub screenshot_resize: Option<(u32, u32)>,
     /// Texture-table slots to ask the GPU for (default: the GPU crate's).
     pub texture_slots: Option<u32>,
+    /// Development: the cells of a page of skins and capes that are used (default all
+    /// 64), so that a few skins take several pages.
+    pub skin_page_cells: Option<u32>,
     /// Make the texture table of this kind of descriptor set only (default: ordinary
     /// sets, update-after-bind when that gives a larger table).
     pub texture_table: Option<TextureTablePath>,
@@ -428,6 +431,7 @@ impl Options {
             pretend_srgb: PretendSrgb::Never,
             screenshot_resize: None,
             texture_slots: None,
+            skin_page_cells: None,
             texture_table: None,
             split_image_copies: None,
             hotbar_picture: None,
@@ -770,6 +774,15 @@ impl Options {
                             range.start(),
                             range.end()
                         ))?);
+                }
+                "--skin-page-cells" => {
+                    let v = value("a number of cells")?;
+                    o.skin_page_cells = Some(
+                        v.parse()
+                            .ok()
+                            .filter(|n| (1..=64).contains(n))
+                            .ok_or(format!("--skin-page-cells: not 1 to 64: {v}"))?,
+                    );
                 }
                 "--texture-table" => {
                     let v = value("auto, ordinary, update-after-bind or fixed")?;
@@ -1729,6 +1742,9 @@ fn run_inner(
     }
     if let Some(on) = opts.outline_regions {
         renderer.set_outline_regions(on);
+    }
+    if let Some(cells) = opts.skin_page_cells {
+        renderer.set_skin_page_cells(cells);
     }
     if let Some(on) = opts.translucent {
         renderer.set_translucent(on);
