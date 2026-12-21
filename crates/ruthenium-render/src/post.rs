@@ -61,9 +61,17 @@ pub struct Requests {
 }
 
 impl Requests {
-    /// The native effects of `ids`, in order; ids with none are left out, and said the
-    /// first time.
-    pub fn resolve<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) -> Vec<Effect> {
+    /// The native effects of `ids`, in order; ids with none are left out, and said when
+    /// they are first asked for.
+    pub fn resolve<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a str, IntoIter: Clone>,
+    ) -> Vec<Effect> {
+        let ids = ids.into_iter();
+        // Those no longer asked for are let go: a server can name any number of them.
+        if !self.failed.is_empty() {
+            self.failed.retain(|f| ids.clone().any(|id| id == f));
+        }
         let mut out = Vec::new();
         for id in ids {
             match Effect::from_id(id) {
@@ -553,6 +561,14 @@ mod tests {
         // Left out again, said once.
         assert_eq!(r.resolve(["pack:glow"]), []);
         assert_eq!(r.failed.len(), 1);
+        // However many a server names, only those asked for now are kept.
+        for i in 0..100 {
+            let id = format!("pack:{i}");
+            assert_eq!(r.resolve(["pack:glow", id.as_str()]), []);
+        }
+        assert_eq!(r.failed.len(), 2);
+        assert_eq!(r.resolve([]), []);
+        assert!(r.failed.is_empty());
     }
 
     #[test]
