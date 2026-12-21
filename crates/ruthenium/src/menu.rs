@@ -4741,6 +4741,15 @@ impl Menu {
 
     /// Development: opens the server list straight away (for screenshots).
     /// Development: joins `address` straight away (`--join`).
+    /// Whether the account is still being signed in: no session yet, and none refused.
+    pub fn signing_in(&self) -> bool {
+        self.accounts.session().is_none()
+            && matches!(
+                self.accounts.status(),
+                crate::account::AccountStatus::Checking(_)
+            )
+    }
+
     pub fn join_now(&mut self, address: &str, pixel_size: (u32, u32)) {
         self.layout(pixel_size);
         self.start_join(address, address);

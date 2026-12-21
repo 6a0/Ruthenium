@@ -2582,7 +2582,11 @@ fn run_inner(
                 menu.open_form_named(&name, window.pixel_size());
             }
         }
-        if let Some(address) = start_join.take() {
+        // (Once the account's sign-in at start-up has ended, one way or the other: before
+        // that there is no session to join with.)
+        if !menu.signing_in()
+            && let Some(address) = start_join.take()
+        {
             menu.open_servers(window.pixel_size());
             menu.join_now(&address, window.pixel_size());
         }
