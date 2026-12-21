@@ -76,6 +76,22 @@ impl Peer {
         self.stream.write_all(&bytes).unwrap();
     }
 
+    /// Ends the configuration phase: the client registers its channels as the last
+    /// thing of the phase, then acknowledges.
+    fn finish_configuration(&mut self) {
+        self.send(cfg_ids::Clientbound::FinishConfiguration.id(), |_| {});
+        let (id, body) = self.recv();
+        assert_eq!(id, cfg_ids::Serverbound::CustomPayload.id());
+        assert_eq!(
+            Reader::new(&body).identifier().unwrap(),
+            "minecraft:register"
+        );
+        assert_eq!(
+            self.recv().0,
+            cfg_ids::Serverbound::FinishConfiguration.id()
+        );
+    }
+
     /// The handshake (its intent) and the hello; returns the player's name.
     fn opening(&mut self, port: u16) -> (i32, String) {
         let (id, body) = self.recv();
@@ -195,7 +211,6 @@ fn options(to: ServerAddress, transfer: Option<TransferState>) -> SessionOptions
             },
             auth: Auth::Online(Arc::new(NoJoin)),
             brand: "ruthenium".into(),
-            channels: Vec::new(),
             information: ClientInformation::default(),
             local_only: false,
             transfer,
@@ -269,8 +284,7 @@ fn server_packs_go_on_through_a_transfer_in_play() {
         s.finish_login(&name);
         s.push_pack(PACK, &served, HASH);
         assert_eq!(s.pack_statuses(3), applied, "A");
-        s.send(cfg_ids::Clientbound::FinishConfiguration.id(), |_| {});
-        assert_eq!(s.recv().0, cfg_ids::Serverbound::FinishConfiguration.id());
+        s.finish_configuration();
         s.transfer(play_ids::Clientbound::Transfer.id(), port_b);
         s.rest();
 
@@ -381,8 +395,7 @@ fn transfers_carry_the_cookies_from_server_to_server() {
         s.finish_login(&name);
         assert_eq!(s.config_cookie("test:a"), Some(vec![1]));
         s.store(cfg_ids::Clientbound::StoreCookie.id(), "test:b", &[2, 2]);
-        s.send(cfg_ids::Clientbound::FinishConfiguration.id(), |_| {});
-        assert_eq!(s.recv().0, cfg_ids::Serverbound::FinishConfiguration.id());
+        s.finish_configuration();
         assert_eq!(
             s.cookie(
                 play_ids::Clientbound::CookieRequest.id(),

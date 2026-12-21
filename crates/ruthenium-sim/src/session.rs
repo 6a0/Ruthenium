@@ -4390,6 +4390,12 @@ impl Game {
                 self.tooltip_configure();
                 self.dialog_configure();
                 log_configured(&self.configured, self.server_brand.as_deref());
+                // The channels a plugin may send on, as the last thing of the phase: the
+                // server that ends it is there to hear them. Sent when the phase began,
+                // a proxy (Velocity) that had not reached its server yet closed the
+                // connection ("An internal error occurred in your connection").
+                self.connection
+                    .send(cfg::register(&[crate::policy::CHANNEL]));
                 // The connection thread reads the play phase's chunks as they come.
                 self.connection.read_sections(self.biome_bits());
                 self.connection
@@ -6285,6 +6291,17 @@ mod tests {
             })
             .expect("the switch to play");
         assert_eq!(sent[at - 1], Sent::ReadSections { biome_bits: 7 });
+        // The channels are registered as the phase ends, not as it begins: only then is
+        // a proxy sure to have the server it passes them on to.
+        assert_eq!(
+            sent[at - 2],
+            Sent::Packet(cfg::register(&[crate::policy::CHANNEL]))
+        );
+        assert!(
+            !sent[..at - 2]
+                .iter()
+                .any(|s| *s == Sent::Packet(cfg::register(&[crate::policy::CHANNEL])))
+        );
     }
 
     /// The session's packets go past the packet-order checker, which panics in tests: an
