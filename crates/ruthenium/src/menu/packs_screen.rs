@@ -37,14 +37,28 @@ const ICONS_A_FRAME: usize = 3;
 /// vanilla's link for the symlink warning (`CommonLinks.SYMLINK_HELP`).
 const SYMLINK_HELP: &str = "https://aka.ms/MinecraftSymLinks";
 
-/// A pack's icon on its way to the GPU.
+/// An icon's levels, and its texture while a row in view (or nearly) shows it.
+#[derive(Debug)]
+struct Picture {
+    levels: Vec<Vec<u8>>,
+    texture: Option<TextureId>,
+}
+
+impl Picture {
+    fn new(rgba: Vec<u8>) -> Picture {
+        Picture {
+            levels: super::server_icon::mip_levels(rgba, local_packs::ICON_SIZE),
+            texture: None,
+        }
+    }
+}
+
+/// What a pack's row shows as its icon.
 #[derive(Debug)]
 enum Icon {
-    /// Read, waiting for room in the upload ring.
-    Read(Vec<Vec<u8>>),
-    Ready(TextureId),
-    /// It has none (the screen's own stands in).
-    None,
+    Own(Picture),
+    /// It has none: vanilla's for such packs, one for all of them.
+    Unknown,
 }
 
 /// What a question on the way is about.
@@ -74,7 +88,7 @@ pub(super) struct PacksView {
     keep: Option<String>,
     pub(super) question: Option<(Question, Box<FormScreen>)>,
     /// vanilla's icon for a pack without one, once read.
-    unknown_icon: Option<Option<Vec<u8>>>,
+    unknown_icon: Option<Option<Picture>>,
 }
 
 /// Vanilla's English for the components the packs screen's lists show, for while the
@@ -159,7 +173,7 @@ impl PacksView {
         &mut self,
         fonts: &ruthenium_ui::text::Fonts,
         lang: &dyn Lang,
-        ready: impl Fn(&Icon) -> Option<u32>,
+        ready: impl Fn(TextureId) -> Option<u32>,
     ) {
         let words = self.ui.search().to_owned();
         let keep = self.keep.take();
@@ -180,7 +194,7 @@ impl PacksView {
                     title,
                     description,
                     hover: warning.as_ref().map(|(t, d)| (t, d)),
-                    icon: self.icons.get(&p.id).and_then(&ready),
+                    icon: self.icon_texture(&p.id).and_then(&ready),
                     incompatible: !p.compatibility.is_compatible(),
                     moves: Moves {
                         overlay: self.model.shows_overlay(&p.id),
@@ -198,6 +212,64 @@ impl PacksView {
             self.shown[side as usize] = packs.iter().map(|p| p.id.clone()).collect();
         }
         self.stale = false;
+    }
+
+    /// The texture of a pack's icon, if it is on the GPU.
+    fn icon_texture(&self, id: &str) -> Option<TextureId> {
+        match self.icons.get(id)? {
+            Icon::Own(p) => p.texture,
+            Icon::Unknown => self.unknown_icon.as_ref()?.as_ref()?.texture,
+        }
+    }
+
+    /// The packs whose rows are in view or nearly.
+    fn near(&self) -> Vec<String> {
+        [Side::Available, Side::Selected]
+            .into_iter()
+            .flat_map(|side| {
+                let rows = self.shown[side as usize].iter().enumerate();
+                rows.filter(move |(i, _)| self.ui.row_near(side, *i))
+            })
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
+    /// The icons a row of `near` shows that are not on the GPU yet, and the textures no
+    /// such row needs any more. (A folder of hundreds of packs has only its rows in view
+    /// there: the textures' table is the world's too.)
+    fn icons_follow(&mut self, near: &[String]) -> (Vec<&mut Picture>, Vec<TextureId>) {
+        let (mut wanted, mut over) = (Vec::new(), Vec::new());
+        let mut unknown_shows = false;
+        for (id, icon) in &mut self.icons {
+            let shows = near.contains(id);
+            match icon {
+                Icon::Own(p) if !shows => over.extend(p.texture.take()),
+                Icon::Own(p) if p.texture.is_none() => wanted.push(p),
+                Icon::Own(_) => {}
+                Icon::Unknown => unknown_shows |= shows,
+            }
+        }
+        if let Some(Some(p)) = &mut self.unknown_icon {
+            if !unknown_shows {
+                over.extend(p.texture.take());
+            } else if p.texture.is_none() {
+                wanted.push(p);
+            }
+        }
+        (wanted, over)
+    }
+
+    /// The icons are let go: their textures.
+    fn drop_icons(&mut self) -> Vec<TextureId> {
+        let own = self.icons.drain().filter_map(|(_, i)| match i {
+            Icon::Own(p) => p.texture,
+            Icon::Unknown => None,
+        });
+        let mut textures: Vec<TextureId> = own.collect();
+        if let Some(Some(p)) = self.unknown_icon.take() {
+            textures.extend(p.texture);
+        }
+        textures
     }
 
     /// The pack of row `i` of a list.
@@ -321,12 +393,7 @@ impl Menu {
         let Some(mut view) = self.packs.view.take() else {
             return;
         };
-        self.packs
-            .icons_to_free
-            .extend(view.icons.drain().filter_map(|(_, i)| match i {
-                Icon::Ready(t) => Some(t),
-                _ => None,
-            }));
+        self.packs.icons_to_free.extend(view.drop_icons());
     }
 
     /// Leaving the section, Done or Escape (`onClose`): the model is committed, the
@@ -336,12 +403,7 @@ impl Menu {
             return;
         };
         let committed = view.model.commit().clone();
-        self.packs
-            .icons_to_free
-            .extend(view.icons.drain().filter_map(|(_, i)| match i {
-                Icon::Ready(t) => Some(t),
-                _ => None,
-            }));
+        self.packs.icons_to_free.extend(view.drop_icons());
         let changed = self
             .settings
             .settings
@@ -410,63 +472,62 @@ impl Menu {
         let Some(view) = self.packs.view.as_mut() else {
             return;
         };
-        // Icons: read a few a frame, then uploaded with their levels.
-        let wanted: Vec<PackInfo> = view
-            .shown
+        // Icons: read a few a frame as their rows come near, uploaded with their levels.
+        let near = view.near();
+        let wanted: Vec<PackInfo> = near
             .iter()
-            .flatten()
             .filter(|id| !view.icons.contains_key(*id))
             .filter_map(|id| view.model.pack(id).cloned())
             .take(ICONS_A_FRAME)
             .collect();
         let game = self.joiner.as_ref().and_then(|j| j.game());
         for p in wanted {
-            let rgba = match p.source {
+            let own = match p.source {
                 local_packs::Source::Vanilla => game
                     .as_deref()
                     .and_then(|g| local_packs::jar_icon(g, "pack.png")),
                 _ => local_packs::icon(&p),
+            };
+            let icon = own.map_or(Icon::Unknown, |rgba| Icon::Own(Picture::new(rgba)));
+            if matches!(icon, Icon::Unknown) {
+                view.unknown_icon.get_or_insert_with(|| {
+                    let rgba = local_packs::jar_icon(game.as_deref()?, local_packs::UNKNOWN_ICON);
+                    rgba.map(Picture::new)
+                });
             }
-            .or_else(|| {
-                view.unknown_icon
-                    .get_or_insert_with(|| {
-                        game.as_deref()
-                            .and_then(|g| local_packs::jar_icon(g, local_packs::UNKNOWN_ICON))
-                    })
-                    .clone()
-            });
-            let icon = rgba.map_or(Icon::None, |rgba| {
-                Icon::Read(super::server_icon::mip_levels(rgba, local_packs::ICON_SIZE))
-            });
             view.icons.insert(p.id.clone(), icon);
         }
-        for icon in view.icons.values_mut() {
-            let Icon::Read(levels) = icon else { continue };
-            let mips: Vec<&[u8]> = levels.iter().map(Vec::as_slice).collect();
+        let (wanted, over) = view.icons_follow(&near);
+        for t in over {
+            renderer.destroy_texture(t);
+        }
+        for p in wanted {
+            // (One that failed for good has no levels any more: the initial shows.)
+            if p.levels.is_empty() {
+                continue;
+            }
+            let mips: Vec<&[u8]> = p.levels.iter().map(Vec::as_slice).collect();
             let desc = TextureDesc {
                 mip_levels: mips.len() as u32,
                 ..TextureDesc::rgba8(local_packs::ICON_SIZE, local_packs::ICON_SIZE)
             };
             match renderer.create_texture(desc, &mips, Arrival::NextFrame) {
-                Ok(t) => *icon = Icon::Ready(t),
+                Ok(t) => p.texture = Some(t),
                 Err(e) if e.try_again() => break,
                 Err(e) => {
                     eprintln!("[ruthenium] pack icon upload: {e}");
-                    *icon = Icon::None;
+                    p.levels.clear();
                 }
             }
         }
-        let ready = |i: &Icon| match i {
-            Icon::Ready(t) if renderer.texture_ready(*t) => Some(t.index()),
-            _ => None,
-        };
+        let ready = |t: TextureId| renderer.texture_ready(t).then(|| t.index());
         if view.stale {
             view.refresh(&self.fonts, &lang, ready);
         } else {
             for side in [Side::Available, Side::Selected] {
                 let icons: Vec<Option<u32>> = view.shown[side as usize]
                     .iter()
-                    .map(|id| view.icons.get(id).and_then(ready))
+                    .map(|id| view.icon_texture(id).and_then(ready))
                     .collect();
                 view.ui.set_icons(side, icons);
             }
@@ -492,15 +553,7 @@ impl Menu {
             view.model.find_new_packs(available);
             view.stale = true;
             // (`packIcons.clear()`: they are read again.)
-            let old: Vec<TextureId> = view
-                .icons
-                .drain()
-                .filter_map(|(_, i)| match i {
-                    Icon::Ready(t) => Some(t),
-                    _ => None,
-                })
-                .collect();
-            self.packs.icons_to_free.extend(old);
+            self.packs.icons_to_free.extend(view.drop_icons());
         }
     }
 
@@ -893,6 +946,70 @@ mod tests {
         let lang = m.packs_lang();
         let v = m.packs.view.as_mut().unwrap();
         v.refresh(&m.fonts, &lang, |_| None);
+    }
+
+    /// Only the rows in view or nearly have their icons on the GPU, and the packs without
+    /// one share vanilla's; everything goes with the lists.
+    #[test]
+    fn icons_are_on_the_gpu_for_the_rows_in_view_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let format = ruthenium_assets::pack_meta::Format::game().major;
+        for i in 0..60 {
+            pack(dir.path(), &format!("p{i:02}"), format);
+        }
+        let mut m = menu(dir.path());
+        refresh(&mut m);
+        let view = m.packs.view.as_mut().unwrap();
+        // Every other pack has an icon.
+        for (i, id) in view.shown[0].clone().into_iter().enumerate() {
+            let icon = match i % 2 {
+                0 => Icon::Own(Picture::new(vec![7; 64 * 64 * 4])),
+                _ => Icon::Unknown,
+            };
+            view.icons.insert(id, icon);
+        }
+        view.unknown_icon = Some(Some(Picture::new(vec![9; 64 * 64 * 4])));
+        let upload = |view: &mut PacksView| {
+            let near = view.near();
+            let (wanted, over) = view.icons_follow(&near);
+            let n = wanted.len();
+            for p in wanted {
+                p.texture = Some(TextureId::MISSING);
+            }
+            (near, n, over.len())
+        };
+        let (near, made, over) = upload(view);
+        let packs = near.iter().filter(|id| *id != "vanilla").count();
+        assert!((6..20).contains(&packs), "{packs} rows in view");
+        // One for each second pack, and one for all the others.
+        assert_eq!((made, over), (packs.div_ceil(2) + 1, 0));
+        assert!(
+            near[..packs]
+                .iter()
+                .all(|id| view.icon_texture(id).is_some())
+        );
+        assert_eq!(view.icon_texture("file/p58"), None);
+        assert_eq!(upload(view).1, 0, "nothing twice");
+        // At the other end: those from here go, the shared one stays.
+        let own = made - 1;
+        let a = view.ui.frame().unwrap();
+        view.ui.pointer(Some((a.x + 60.0, a.y + 0.6 * a.h)));
+        view.ui.wheel(-1000.0);
+        for _ in 0..600 {
+            view.ui.update(0.1);
+        }
+        let (near, _, over) = upload(view);
+        assert!(near.iter().any(|id| id == "file/p59"));
+        assert_eq!(over, own);
+        assert_eq!(view.icon_texture("file/p00"), None);
+        assert!(view.icon_texture("file/p58").is_some());
+        let on_gpu = 1 + view
+            .icons
+            .values()
+            .filter(|i| matches!(i, Icon::Own(p) if p.texture.is_some()))
+            .count();
+        m.closing_packs_dropped();
+        assert_eq!(m.packs.icons_to_free.len(), on_gpu);
     }
 
     /// Taking packs in and out and moving them changes nothing until Done; Done keeps the
