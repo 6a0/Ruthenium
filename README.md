@@ -33,7 +33,7 @@ Ruthenium is a client of its own for ordinary Minecraft servers (currently versi
 
 ## Status
 
-**Pre-alpha, with no release yet.** To try it, [build it from source](#trying-it). As of December 2026 it can:
+**Pre-alpha.** The first release, 0.0.1, is out for Windows and Linux: [try it](#trying-it). As of December 2026 it can:
 
 - sign in with Microsoft, and set itself up from the Minecraft you already have installed (or download the game's files from Mojang);
 - join Minecraft 26.3 servers: move, fight, build, chat, and use the inventory and containers;
@@ -45,7 +45,7 @@ Ruthenium is a client of its own for ordinary Minecraft servers (currently versi
 
 Not there yet:
 
-- **A download.** The first releases will be for Windows and Linux on x86-64. macOS runs from source only, until its builds are signed.
+- **A macOS download.** macOS runs from source only, until its builds are signed.
 - **The whole game.** The less common screens, mobs and blocks are still being filled in.
 - **Other versions.** Only 26.3 servers.
 
@@ -55,9 +55,14 @@ Ruthenium only joins servers. It has no singleplayer.
 
 You need:
 
-- Windows or Linux (macOS works from source), and a GPU with a Vulkan 1.2 driver;
-- a Microsoft account that owns Minecraft: Java Edition;
-- to build: Rust 1.100 or newer and JDK 25, plus CMake on Windows and macOS, or the SDL3 and ALSA development packages on Linux.
+- Windows or Linux on x86-64 (macOS works from source), and a GPU with a Vulkan 1.2 driver;
+- a Microsoft account that owns Minecraft: Java Edition.
+
+[Download the latest release](https://github.com/6a0/Ruthenium/releases/latest) and open it: its page says how on each system. It installs itself for your user and keeps itself up to date.
+
+### From source
+
+You also need Rust 1.100 or newer and JDK 25, plus CMake on Windows and macOS, or the SDL3 and ALSA development packages on Linux.
 
 ```sh
 git clone https://github.com/6a0/Ruthenium.git
@@ -67,7 +72,7 @@ cargo xtask exporters              # Ruthenium's data exporters
 cargo run --release -p ruthenium
 ```
 
-The first run asks you to sign in and brings in the game's files. [docs/building.md](docs/building.md) has the details for each platform, the options and the development tools.
+Either way, the first run asks you to sign in and brings in the game's files. [docs/building.md](docs/building.md) has the details for each platform, the options and the development tools.
 
 ## Mojang's content and accounts
 

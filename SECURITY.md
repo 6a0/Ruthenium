@@ -8,4 +8,4 @@ Ruthenium handles Microsoft and Minecraft account tokens. Please report vulnerab
 
 Please don't open public issues or post in public channels for security problems. Expect an acknowledgement within 7 days.
 
-Only the latest release, and the `main` branch before the first release, receive fixes.
+Only the latest release receives fixes.
