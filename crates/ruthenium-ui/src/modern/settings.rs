@@ -1291,7 +1291,7 @@ impl SettingsScreen {
             lines.truncate(OPEN_LINES);
             let last = lines.last_mut().expect("a line");
             while !last.is_empty()
-                && fonts.shape(&format!("{last}\u{2026}"), style).width > room * s.px
+                && fonts.shape_kept(&format!("{last}\u{2026}"), style).width > room * s.px
             {
                 last.pop();
             }

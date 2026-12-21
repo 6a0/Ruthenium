@@ -116,7 +116,29 @@ pub struct Fonts {
     fallback: Fallback,
     /// Obfuscated text's stand-ins, by font (made the first time a font's are needed).
     obf_pools: Mutex<HashMap<FaceId, Arc<ObfPool>>>,
+    /// The lines [`Fonts::shape_kept`] has shaped.
+    kept: Mutex<KeptLines>,
 }
+
+/// Lines of a [`Fonts`], by [`line_hash`], and the fallback fonts they were shaped with
+/// ([`fallback::revision`] and the mode: a line may have other glyphs with others).
+#[derive(Default)]
+struct KeptLines {
+    with: (u32, u8),
+    lines: HashMap<u64, KeptLine>,
+}
+
+/// A line with the words and the style it is of.
+struct KeptLine {
+    words: Box<str>,
+    style: (u32, u16, u32),
+    line: Arc<Line>,
+}
+
+/// So many lines are kept at most: one more, and all are forgotten (those still wanted
+/// are shaped again as they are asked for; words that change with every frame would
+/// otherwise be kept for ever).
+const KEPT_LINES: usize = 8192;
 
 /// Where the characters Nunito lacks come from.
 #[derive(Clone, Copy)]
@@ -301,6 +323,7 @@ impl Fonts {
             faces,
             fallback: Fallback::None,
             obf_pools: Mutex::new(HashMap::new()),
+            kept: Mutex::new(KeptLines::default()),
         }
     }
 
@@ -413,6 +436,48 @@ impl Fonts {
             width,
             obf: Vec::new(),
         }
+    }
+
+    /// [`Fonts::shape`], or the line it shaped the last time it was asked for these words
+    /// in this style: for a screen's labels, which are the same every time it is laid
+    /// out and often the same as each other (a settings screen shapes the words of
+    /// every step of every slider, thousands of them, each time it opens).
+    pub fn shape_kept(&self, text: &str, style: TextStyle) -> Arc<Line> {
+        let style_bits = (
+            style.size.to_bits(),
+            style.weight.0,
+            style.tracking.to_bits(),
+        );
+        let hash = line_hash(text, style_bits);
+        let with = (fallback::revision(), fallback::mode() as u8);
+        {
+            let mut kept = self.kept.lock().expect("kept lines lock");
+            if kept.with != with {
+                kept.with = with;
+                kept.lines.clear();
+            }
+            // (Two lines of one hash take each other's place: shaped again, never mixed up.)
+            if let Some(k) = kept.lines.get(&hash)
+                && *k.words == *text
+                && k.style == style_bits
+            {
+                return k.line.clone();
+            }
+        }
+        let line = Arc::new(self.shape(text, style));
+        let mut kept = self.kept.lock().expect("kept lines lock");
+        if kept.with == with {
+            if kept.lines.len() >= KEPT_LINES {
+                kept.lines.clear();
+            }
+            let k = KeptLine {
+                words: text.into(),
+                style: style_bits,
+                line: line.clone(),
+            };
+            kept.lines.insert(hash, k);
+        }
+        line
     }
 
     /// Shapes `text` as [`Fonts::shape`] does, all of it obfuscated (`§k`): each glyph
@@ -1794,6 +1859,41 @@ mod tests {
     /// [`nunitos_fields_are_unchanged`]'s hash, made before the fallback fonts' fields were
     /// cut (at 5af5359).
     const NUNITO_FIELDS: u64 = 0x5515_e6c0_f30c_5e61;
+
+    /// A label asked for again is the line shaped the first time, not shaped again; other
+    /// words or another style are another line; and the lines kept are bounded.
+    #[test]
+    fn a_kept_line_is_shaped_once() {
+        let fonts = Fonts::nunito(&[Weight::REGULAR, Weight::SEMIBOLD]);
+        let style = |size, weight| TextStyle {
+            size,
+            weight,
+            tracking: 0.0,
+        };
+        let regular = style(14.5, Weight::REGULAR);
+        let a = fonts.shape_kept("12 Chunks", regular);
+        assert_eq!(*a, fonts.shape("12 Chunks", regular));
+        assert!(Arc::ptr_eq(&a, &fonts.shape_kept("12 Chunks", regular)));
+        for other in [style(15.0, Weight::REGULAR), style(14.5, Weight::SEMIBOLD)] {
+            let b = fonts.shape_kept("12 Chunks", other);
+            assert!(!Arc::ptr_eq(&a, &b));
+            assert_eq!(*b, fonts.shape("12 Chunks", other));
+        }
+        let tracked = TextStyle {
+            tracking: 0.08,
+            ..regular
+        };
+        assert!(fonts.shape_kept("12 Chunks", tracked).width > a.width);
+        assert!(!Arc::ptr_eq(&a, &fonts.shape_kept("13 Chunks", regular)));
+        assert_eq!(fonts.kept.lock().unwrap().lines.len(), 5);
+        // Words that change every time (a counter's) do not pile up.
+        for i in 0..2 * KEPT_LINES {
+            fonts.shape_kept(&i.to_string(), regular);
+            assert!(fonts.kept.lock().unwrap().lines.len() <= KEPT_LINES);
+        }
+        // Forgotten or not, the answer is the same line of glyphs.
+        assert_eq!(*fonts.shape_kept("12 Chunks", regular), *a);
+    }
 
     /// FNV-1a over every field of every glyph of the bundled weights: Nunito's fields
     /// are as they were before fallback fonts' overlapping outlines were handled.

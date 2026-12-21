@@ -343,7 +343,9 @@ impl TextStyle {
 /// between characters where a word is wider than a line (text without spaces, as Chinese
 /// and Japanese are written).
 pub(super) fn wrap_to(fonts: &Fonts, text: &str, style: TextStyle, max: f32) -> Vec<String> {
-    wrap_by(text, max, |s| fonts.shape(s, style).width)
+    // (Kept: a screen wraps the same words again each time it is laid out, and every
+    // word of a line is measured with the line before it.)
+    wrap_by(text, max, |s| fonts.shape_kept(s, style).width)
 }
 
 /// [`wrap_to`] with `width` measuring a string. A word wider than a line is cut where a
