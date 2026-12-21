@@ -258,7 +258,7 @@ impl BlockMarks {
         let few_slots = textures.path() == ruthenium_gpu::TextureTablePath::Fixed;
         let all: Vec<&SkyImage> = pictures.iter().collect();
         let sheet = (few_slots && all.len() == STAGES)
-            .then(|| crate::sky::sheet_of(&all, 1))
+            .then(|| crate::sky::sheet_of(&all, 1, textures.max_dimension()))
             .flatten();
         if let Some(sheet) = sheet {
             return Ok([made.picture(textures, uploads, Some(&sheet))?; STAGES]);

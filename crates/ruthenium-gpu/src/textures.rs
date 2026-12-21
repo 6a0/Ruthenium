@@ -663,6 +663,11 @@ impl TextureTable {
         }
     }
 
+    /// The largest width or height a texture can have on this GPU.
+    pub fn max_dimension(&self) -> u32 {
+        self.gpu.caps().max_image_dimension_2d
+    }
+
     /// The kind of descriptor set the table is made of.
     pub fn path(&self) -> TextureTablePath {
         self.path

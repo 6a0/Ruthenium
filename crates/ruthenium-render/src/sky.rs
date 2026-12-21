@@ -335,8 +335,9 @@ fn body(out: &mut Vec<u8>, moon: Option<Option<usize>>) {
 const MOON_SHEET: [usize; 2] = [4, 2];
 
 /// Pictures of one size laid out as the cells of one, `across` to a row; `None` unless
-/// each is whole and they are all of one size.
-pub(crate) fn sheet_of(pictures: &[&SkyImage], across: usize) -> Option<SkyImage> {
+/// each is whole, they are all of one size, and the sheet is at most `max` texels a side
+/// (the largest texture the GPU takes).
+pub(crate) fn sheet_of(pictures: &[&SkyImage], across: usize, max: u32) -> Option<SkyImage> {
     let first = pictures.first()?;
     let (w, h) = (first.width as usize, first.height as usize);
     let whole = |i: &&SkyImage| {
@@ -346,6 +347,9 @@ pub(crate) fn sheet_of(pictures: &[&SkyImage], across: usize) -> Option<SkyImage
         return None;
     }
     let down = pictures.len().div_ceil(across);
+    if (w * across).max(h * down) > max as usize {
+        return None;
+    }
     let mut rgba = vec![0; w * across * h * down * 4];
     for (n, picture) in pictures.iter().enumerate() {
         let (x, y) = (n % across * w, n / across * h);
@@ -473,6 +477,14 @@ struct Pieces {
     /// The moon again, for its phases in one picture ([`moon_sheet`]): each reads its
     /// own cell of it.
     moon_cells: [Piece; 8],
+}
+
+impl Pieces {
+    /// Whether `piece` is the sun or the moon, in whichever way the moon is drawn: a
+    /// square that is often out of view as a whole.
+    fn is_body(&self, piece: Piece) -> bool {
+        piece == self.sun || piece == self.moon || self.moon_cells.contains(&piece)
+    }
 }
 
 /// Every mesh of the sky, packed, and where each is.
@@ -778,6 +790,7 @@ impl SkyPictures {
         images: &SkyImages,
     ) -> Result<SkyPictures, Error> {
         let few_slots = textures.path() == ruthenium_gpu::TextureTablePath::Fixed;
+        let largest = textures.max_dimension();
         let mut picture =
             |image: &Option<SkyImage>| made.picture(textures, uploads, image.as_ref());
         let sun = picture(&images.sun)?;
@@ -786,7 +799,7 @@ impl SkyPictures {
         // can be: eight slots less in every world, and in what a reload makes anew.
         let phases: Vec<&SkyImage> = images.moon.iter().flatten().collect();
         let sheet = (few_slots && phases.len() == moon.len())
-            .then(|| sheet_of(&phases, MOON_SHEET[0]))
+            .then(|| sheet_of(&phases, MOON_SHEET[0], largest))
             .flatten();
         let moon_sheet = sheet.is_some();
         if let Some(sheet) = sheet {
@@ -1027,9 +1040,7 @@ impl SkyRenderer {
                     }
                 }
                 let transform = after(&view.view_projection, &model);
-                if (piece == self.pieces.sun || piece == self.pieces.moon)
-                    && !quad_visible(&transform)
-                {
+                if self.pieces.is_body(piece) && !quad_visible(&transform) {
                     continue;
                 }
                 pass.draw_vertices(
@@ -1154,7 +1165,7 @@ mod tests {
         };
         let pictures: Vec<SkyImage> = (0..8).map(picture).collect();
         let all: Vec<&SkyImage> = pictures.iter().collect();
-        let sheet = sheet_of(&all, MOON_SHEET[0]).unwrap();
+        let sheet = sheet_of(&all, MOON_SHEET[0], 16384).unwrap();
         assert_eq!((sheet.width, sheet.height), (8, 2));
         let texel = |x: usize, y: usize| sheet.rgba[(y * 8 + x) * 4];
         assert_eq!(
@@ -1163,7 +1174,7 @@ mod tests {
         );
         assert_eq!([texel(0, 1), texel(3, 1), texel(6, 1)], [4, 5, 7]);
         // Under one another, as the stages of a block's cracks.
-        let column = sheet_of(&all[..3], 1).unwrap();
+        let column = sheet_of(&all[..3], 1, 16384).unwrap();
         assert_eq!((column.width, column.height), (2, 3));
         assert_eq!(column.rgba[2 * 8], 2);
         // Not of one size, or not whole: no sheet.
@@ -1172,8 +1183,14 @@ mod tests {
             height: 1,
             rgba: vec![0; 4],
         };
-        assert!(sheet_of(&[&pictures[0], &odd], 2).is_none());
-        assert!(sheet_of(&[], 2).is_none());
+        assert!(sheet_of(&[&pictures[0], &odd], 2, 16384).is_none());
+        assert!(sheet_of(&[], 2, 16384).is_none());
+        // One larger than the GPU takes stays separate pictures, which it does take.
+        let (width, height) = (sheet.width, sheet.height);
+        let largest = width.max(height);
+        assert!(sheet_of(&all, MOON_SHEET[0], largest).is_some());
+        assert!(sheet_of(&all, MOON_SHEET[0], largest - 1).is_none());
+        assert!(sheet_of(&all[..3], 1, column.height - 1).is_none());
         // The sixth phase is the second cell of the second row.
         let (bytes, pieces) = meshes();
         let whole = vertices(&bytes, pieces.moon);
@@ -1192,6 +1209,9 @@ mod tests {
             planned(&sky, p).iter().map(|d| d.piece).collect::<Vec<_>>()
         };
         assert!(moon_of(&pictures).contains(&pieces.moon));
+        // Either is left out while it is out of view.
+        assert!(pieces.is_body(pieces.moon) && pieces.is_body(pieces.moon_cells[5]));
+        assert!(!pieces.is_body(pieces.stars));
         pictures.moon_sheet = true;
         assert!(moon_of(&pictures).contains(&pieces.moon_cells[5]));
         assert!(!moon_of(&pictures).contains(&pieces.moon));
