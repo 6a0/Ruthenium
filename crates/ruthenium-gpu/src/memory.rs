@@ -511,6 +511,7 @@ impl Gpu {
             // SAFETY: valid allocate info; `image` is live and unbound.
             match unsafe { self.device.allocate_memory(&info, None) } {
                 Ok(memory) => {
+                    self.allocations_total.fetch_add(1, Ordering::Relaxed);
                     self.allocated[MemoryUse::GpuOnly.index()]
                         .fetch_add(req.size, Ordering::Relaxed);
                     return Ok((
