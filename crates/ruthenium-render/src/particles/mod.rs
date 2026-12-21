@@ -574,8 +574,8 @@ impl ParticleRenderer {
         };
         let opaque_len = self.opaque.len();
         let total_bytes = opaque_len + self.translucent.len();
-        // Only allow idle buffer shrinking on the first particle draw of this frame so a
-        // buffer bound in the opaque pass is never destroyed before the translucent pass.
+        // Only allow idle buffer shrinking on the first particle draw of this frame: a
+        // buffer replaced after it would be written a second time for the translucent pass.
         let allow_shrink = !translucent || opaque_len == 0;
         let Some(slot) =
             self.gpu_buf

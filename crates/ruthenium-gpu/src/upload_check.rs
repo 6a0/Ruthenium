@@ -5,7 +5,9 @@
 //!   host-visible buffer, and after that frame has finished the CPU compares the bytes;
 //! - a texture in the table gets a background first upload, then random partial updates
 //!   of all its mip levels; after each step the whole texture is read back and compared
-//!   with a CPU copy. Now and then a texture is destroyed before its upload arrived.
+//!   with a CPU copy. Now and then a texture is destroyed before its upload arrived;
+//! - a [`DynamicBuffer`] is dropped as soon as the frame has been told to copy it, and
+//!   what the frame copied is compared once it has finished.
 //!
 //! Run under validation (with synchronization checks) it covers the ring's wrap-around,
 //! the per-frame budget, retries when full, partial image writes and, on GPUs with a copy
@@ -20,6 +22,7 @@ use ash::vk;
 use crate::Error;
 use crate::device::Gpu;
 use crate::frame::FrameCtx;
+use crate::frame_data::DynamicBuffer;
 use crate::memory::{Buffer, MemoryUse};
 use crate::textures::{Arrival, TextureDesc, TextureId, TextureTable};
 use crate::upload::{ImageRegion, UploadError, UploadRing, UploadTicket};
@@ -29,6 +32,9 @@ const CHUNKS: usize = 16;
 /// The largest chunk; sizes are random multiples of 4 up to this. Sixteen of them are
 /// twice the discrete per-frame budget, so uploads regularly have to wait a frame.
 const CHUNK_BYTES: usize = 512 << 10;
+/// Bytes of the buffer dropped under the frame that reads it; they are read back behind
+/// the chunks.
+const DROPPED_BYTES: usize = 64 << 10;
 /// Mismatches printed in detail; the rest are only counted.
 const PRINTED: u64 = 8;
 /// The checked texture: RGBA8, three mip levels.
@@ -128,6 +134,8 @@ pub struct UploadCheck {
     target: Option<Buffer>,
     readback: Option<Buffer>,
     chunks: [State; CHUNKS],
+    /// The frame that reads a buffer already dropped, and the seed of its bytes.
+    dropped: Option<(u64, u64)>,
     rng: u64,
     scratch: Vec<u8>,
     report: UploadCheckReport,
@@ -165,7 +173,7 @@ impl UploadCheck {
         )?;
         let readback = match Buffer::new(
             &gpu,
-            size,
+            size + DROPPED_BYTES as u64,
             vk::BufferUsageFlags::TRANSFER_DST,
             MemoryUse::Readback,
         ) {
@@ -201,6 +209,7 @@ impl UploadCheck {
             target: Some(target),
             readback: Some(readback),
             chunks: [State::Idle; CHUNKS],
+            dropped: None,
             rng: 0x9E37_79B9_7F4A_7C15,
             scratch: vec![0; CHUNK_BYTES],
             report: UploadCheckReport::default(),
@@ -254,7 +263,10 @@ impl UploadCheck {
     ) -> Result<(), Error> {
         profiling::scope!("upload_check");
         // SAFETY: forwarded from the caller.
-        unsafe { self.step_texture(ring, table, ctx, completed)? };
+        unsafe {
+            self.step_texture(ring, table, ctx, completed)?;
+            self.step_dropped(ctx, completed)?;
+        }
         let target = self.target.as_ref().expect("live").raw;
         let readback = self.readback.as_ref().expect("live").raw;
         let mapped = self.readback.as_ref().expect("live").memory.mapped;
@@ -356,6 +368,66 @@ impl UploadCheck {
                 Err(e) => unreachable!("a chunk always fits a ring: {e}"),
             }
         }
+        Ok(())
+    }
+
+    /// The dropped buffer's part of [`Self::step`].
+    ///
+    /// # Safety
+    /// As [`Self::step`].
+    unsafe fn step_dropped(&mut self, ctx: &FrameCtx, completed: u64) -> Result<(), Error> {
+        let readback = self.readback.as_ref().expect("live");
+        let (to, mapped) = (readback.raw, readback.memory.mapped);
+        let offset = CHUNKS * CHUNK_BYTES;
+        if let Some((frame, seed)) = self.dropped {
+            if frame > completed {
+                return Ok(());
+            }
+            self.pattern(seed, DROPPED_BYTES);
+            // SAFETY: the copy into this range finished with its frame; the memory is
+            // host-coherent and nothing writes it until the next buffer below.
+            let got = unsafe { std::slice::from_raw_parts(mapped.add(offset), DROPPED_BYTES) };
+            if got != &self.scratch[..DROPPED_BYTES] {
+                if self.report.mismatches < PRINTED {
+                    eprintln!(
+                        "[upload-check] a buffer dropped under frame {frame} was not read whole"
+                    );
+                }
+                self.report.mismatches += 1;
+            }
+        }
+        let seed = self.next();
+        self.pattern(seed, DROPPED_BYTES);
+        let mut buffer = DynamicBuffer::new(
+            self.gpu.clone(),
+            DROPPED_BYTES as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?;
+        buffer
+            .as_mut_slice(DROPPED_BYTES)
+            .copy_from_slice(&self.scratch[..DROPPED_BYTES]);
+        let copy = [vk::BufferCopy {
+            src_offset: 0,
+            dst_offset: offset as u64,
+            size: DROPPED_BYTES as u64,
+        }];
+        let after = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        // SAFETY: guaranteed by the caller; the range read back is in no other work's use,
+        // and the dropped buffer is kept until this frame has finished.
+        unsafe {
+            self.gpu
+                .device
+                .cmd_copy_buffer(ctx.cmd, buffer.raw(), to, &copy);
+            self.gpu.cmd_pipeline_barrier2(
+                ctx.cmd,
+                &vk::DependencyInfo::default().memory_barriers(&after),
+            );
+        }
+        self.dropped = Some((ctx.number, seed));
         Ok(())
     }
 

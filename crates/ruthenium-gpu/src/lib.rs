@@ -27,6 +27,7 @@ mod pipeline;
 mod pool;
 mod readback;
 mod reserve;
+mod retired;
 mod screenshot;
 mod staging;
 mod stream;

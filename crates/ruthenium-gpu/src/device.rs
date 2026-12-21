@@ -1,10 +1,12 @@
 use std::ffi::{CStr, c_char};
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ash::vk;
 use ash::vk::TaggedStructure;
 
 use crate::instance::Instance;
+use crate::memory::Buffer;
+use crate::retired::Retired;
 use crate::{Error, VkContext};
 
 /// Provisional in the registry, so ash only has it behind a feature; it is just a name here.
@@ -386,6 +388,10 @@ pub struct Gpu {
     pub(crate) slab_overflow_images: AtomicU64,
     /// Shared 2 MiB device-local slabs for small sampled images.
     pub(crate) image_slabs: std::sync::Mutex<crate::memory::ImageSlabPool>,
+    /// The number of the newest frame begun ([`crate::FrameLoop::begin`]).
+    pub(crate) newest_frame: AtomicU64,
+    /// Buffers dropped while a frame may still read them.
+    retired: std::sync::Mutex<Retired<Buffer>>,
     pub(crate) pretend_srgb: PretendSrgb,
     caps: DeviceCaps,
     pub(crate) instance: Instance,
@@ -861,9 +867,37 @@ impl Gpu {
             allocated: std::array::from_fn(|_| AtomicU64::new(0)),
             slab_overflow_images: AtomicU64::new(0),
             image_slabs: std::sync::Mutex::new(crate::memory::ImageSlabPool::default()),
+            newest_frame: AtomicU64::new(0),
+            retired: std::sync::Mutex::default(),
             pretend_srgb,
             caps: c.caps,
             instance,
+        }
+    }
+
+    /// Takes a buffer its owner is done with: destroyed once the newest frame, which may
+    /// have been told to read it, has finished.
+    pub(crate) fn retire(&self, buffer: Buffer) {
+        let mut retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // (Read under the lock, so that the frames only go up.)
+        retired.push(self.newest_frame.load(Ordering::Relaxed), buffer);
+    }
+
+    /// Destroys the retired buffers that only frames up to `completed` may have read.
+    ///
+    /// # Safety
+    /// The GPU has finished every frame up to `completed`.
+    pub(crate) unsafe fn destroy_retired(&self, completed: u64) {
+        let mut retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(buffer) = retired.pop(completed) {
+            // SAFETY: no frame after those was given the buffer; the rest is the caller's.
+            unsafe { buffer.destroy(self) };
         }
     }
 
@@ -1050,6 +1084,7 @@ impl Drop for Gpu {
         // Arc<Gpu>, so all of them are gone; waiting idle covers work still queued.
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.destroy_retired(u64::MAX);
             self.destroy_image_slabs();
             self.device.destroy_device(None);
             self.instance.surface_fn.destroy_surface(self.surface, None);

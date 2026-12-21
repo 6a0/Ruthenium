@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -1662,6 +1663,7 @@ impl FrameLoop {
         profiling::scope!("begin_frame");
         self.frame += 1;
         let number = self.frame;
+        self.gpu.newest_frame.store(number, Ordering::Relaxed);
         let slot_index = (number % MAX_FRAMES_IN_FLIGHT as u64) as usize;
         let was_prepared = self.slots[slot_index].prepared;
         let (gpu_time, prepared_queries) = if was_prepared {
@@ -1707,6 +1709,8 @@ impl FrameLoop {
             self.timings.reap_ns = reap_started.elapsed().as_nanos() as u64;
             (gpu_time, 0)
         };
+        // SAFETY: the timeline said these frames have finished.
+        unsafe { self.gpu.destroy_retired(self.known_completed.get()) };
 
         let d = &self.gpu.device;
         let host_query_reset = self.gpu.caps().optional.host_query_reset;
