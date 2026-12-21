@@ -500,7 +500,8 @@ pub struct FrameLoop {
     completed_generation: u32,
     acquire_timeout: Duration,
     acquire_deadline: Option<Instant>,
-    free_images_only: bool,
+    present_interval: Option<Duration>,
+    last_present: Option<Instant>,
     /// How long before the GPU is expected to finish [`Self::wait_for_gpu`] polls instead
     /// of sleeping (zero: it sleeps until woken), the GPU execution time of the last frame
     /// measured, and the smoothed wall-clock submit-to-completion time (including any
@@ -640,7 +641,8 @@ impl FrameLoop {
             completed_generation: 0,
             acquire_timeout: ACQUIRE_TIMEOUT,
             acquire_deadline: None,
-            free_images_only: false,
+            present_interval: None,
+            last_present: None,
             gpu_spin: DEFAULT_GPU_SPIN,
             last_gpu: Duration::ZERO,
             wait_wall: std::cell::Cell::new(WallWaitEstimator::default()),
@@ -1014,8 +1016,8 @@ impl FrameLoop {
         self.acquire_deadline = deadline;
     }
 
-    pub fn set_free_images_only(&mut self, on: bool) {
-        self.free_images_only = on;
+    pub fn set_present_interval(&mut self, interval: Option<Duration>) {
+        self.present_interval = interval;
     }
 
     /// Number of the last frame the GPU has finished.
@@ -1889,6 +1891,15 @@ impl FrameLoop {
         }
         // Without present fences, the acquire's fence says when the image's last present
         // was over.
+        let interval = self.present_interval.filter(|_| self.policy == PresentPolicy::NoVSync);
+        if let (Some(iv), Some(last)) = (interval, self.last_present)
+            && last.elapsed() < iv
+        {
+            self.timings.acquire_ns = 0;
+            self.timings.acquired = Acquired::NotReady;
+            self.counters.not_ready += 1;
+            return Ok(None);
+        }
         let fence = match self.gpu.caps().swapchain_maintenance {
             SwapchainMaintenance::None => take_fence(&self.gpu, &mut self.fences)?,
             _ => vk::Fence::null(),
@@ -1897,7 +1908,7 @@ impl FrameLoop {
         let acquire = self.slots[ctx.slot].acquire;
         let started = Instant::now();
         let timeout = match self.acquire_deadline {
-            _ if self.free_images_only && self.policy == PresentPolicy::NoVSync => Duration::ZERO,
+            _ if interval.is_some() => Duration::ZERO,
             Some(d) => d
                 .saturating_duration_since(started)
                 .min(self.acquire_timeout),
@@ -2148,6 +2159,7 @@ impl FrameLoop {
         // in no pending operation, and the device has the extension its structure is from.
         let result = unsafe { gpu.swapchain_fn.queue_present(gpu.queue, &present) };
         self.timings.present_ns = started.elapsed().as_nanos() as u64;
+        self.last_present = Some(started);
         let rejected = match result {
             Ok(_) => {
                 if let Some(m) = switch_mode {
