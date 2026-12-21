@@ -3,6 +3,7 @@
 // background bars (no texture fetch, no discard).
 
 #include "push.glsl"
+#include "fog.glsl"
 
 layout(push_constant) uniform Push {
     uint lightmap;
@@ -16,11 +17,14 @@ layout(push_constant) uniform Push {
 } pc;
 
 layout(location = 0) flat in vec4 v_color;
-layout(location = 1) in vec3 v_uv_fog;
+layout(location = 1) in vec4 v_uv_fog;
 layout(location = 0) out vec4 o_color;
 
 void main() {
-    // `sign_vert` sets `v_uv_fog.z == 0.0` when `pc.fog_color.a <= 0.0`, so unconditional
-    // `mix` is bit-identical and keeps the shader a single branchless basic block.
-    o_color = vec4(mix(v_color.rgb, pc.fog_color.rgb, v_uv_fog.z), v_color.a);
+    // With no fog its colour's alpha is 0 and the `mix` changes nothing: one basic block
+    // without a branch.
+    float amount = max(
+        fog_amount(v_uv_fog.z, pc.fog_environmental),
+        fog_amount(v_uv_fog.w, pc.fog_render_distance));
+    o_color = vec4(mix(v_color.rgb, pc.fog_color.rgb, amount * pc.fog_color.a), v_color.a);
 }

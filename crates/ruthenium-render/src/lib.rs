@@ -1152,6 +1152,11 @@ pub struct Renderer {
     game_mode_switcher: Option<ruthenium_ui::hud::GameModeSwitcherView>,
     /// Whether the player's own hands are drawn, and how its view moves with it.
     show_hand: bool,
+    /// Whether the hotbar's items that stay as they are get drawn once into a picture
+    /// and shown from it ([`hud::Hud::prepare_hotbar_atlas`]). Not on Mesa's driver for
+    /// older Intel GPUs: on an HD 4000 (Mesa 26.3.2) those items were missing, while the
+    /// ones drawn as models in each frame were there.
+    hotbar_picture: bool,
     view_options: ViewOptions,
     /// The HUD, with the world's assets.
     hud: Option<hud::Hud>,
@@ -1301,6 +1306,12 @@ impl Renderer {
                 ""
             }
         );
+        let hotbar_picture = !gpu.caps().old_intel_mesa;
+        if !hotbar_picture {
+            eprintln!(
+                "[render] hotbar items drawn as models in every frame, not from a picture of them (Mesa's driver for older Intel GPUs)"
+            );
+        }
         let frame_data = FrameData::new(gpu.clone(), FRAME_DATA_BYTES)?;
         let occlusion = Occlusion::new(gpu.clone(), &frame_data, CULL_SECTIONS)?;
         let layout = PipelineLayout::new(
@@ -1401,6 +1412,7 @@ impl Renderer {
             overlay_fill_each_box: false,
             game_mode_switcher: None,
             show_hand: true,
+            hotbar_picture,
             view_options: ViewOptions::default(),
             hud: None,
             gui_book_shown: true,
@@ -2016,6 +2028,12 @@ impl Renderer {
 
     pub fn hand(&self) -> bool {
         self.show_hand
+    }
+
+    /// Whether the hotbar's unchanging items are shown from a picture of them (by the
+    /// driver unless said otherwise; development, for A/B comparisons).
+    pub fn set_hotbar_picture(&mut self, on: bool) {
+        self.hotbar_picture = on;
     }
 
     /// Whether the block the crosshair is on is outlined (it is unless said otherwise;
@@ -3529,15 +3547,23 @@ impl Renderer {
             if let (Some(hud), Some(params)) =
                 (&mut self.hud, world.as_ref().and_then(|w| w.hud.as_ref()))
             {
-                hud.prepare_hotbar_atlas(
-                    self.frames.gpu(),
-                    self.pipelines.format(),
-                    [s.extent.width, s.extent.height],
-                    params,
-                    &mut self.textures,
-                    &mut self.retired_depths,
-                    self.last_frame,
-                );
+                if self.hotbar_picture {
+                    hud.prepare_hotbar_atlas(
+                        self.frames.gpu(),
+                        self.pipelines.format(),
+                        [s.extent.width, s.extent.height],
+                        params,
+                        &mut self.textures,
+                        &mut self.retired_depths,
+                        self.last_frame,
+                    );
+                } else {
+                    hud.drop_hotbar_atlas(
+                        &mut self.textures,
+                        &mut self.retired_depths,
+                        self.last_frame,
+                    );
+                }
                 hud.prepare_space_cache(
                     self.pipelines.format(),
                     [s.extent.width, s.extent.height],

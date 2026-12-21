@@ -2555,6 +2555,20 @@ impl Hud {
         });
     }
 
+    /// Takes the hotbar item atlas away, if there is one: every hotbar item is then
+    /// drawn as a model in each frame, as before there was an atlas.
+    pub fn drop_hotbar_atlas(
+        &mut self,
+        textures: &mut TextureTable,
+        retired_depths: &mut Vec<(u64, DepthTarget)>,
+        last_frame: u64,
+    ) {
+        if let Some(old) = self.hotbar_atlas.take() {
+            textures.destroy(old.target);
+            retired_depths.push((last_frame.saturating_sub(1), old.depth));
+        }
+    }
+
     /// Re-bakes cached static hotbar items into the persistent off-screen atlas whenever
     /// any cached slot changed. No-op on steady frames.
     pub fn bake_hotbar_atlas(

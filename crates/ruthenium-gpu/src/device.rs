@@ -314,6 +314,9 @@ pub struct DeviceCaps {
     /// copy's x and width allow it, and such copies came back with wrong texels on an
     /// HD 4000 (Mesa 26.3.2); a copy cut like this is never widened.
     pub split_image_copies: bool,
+    /// Mesa's driver for Intel's GPUs before Broadwell (`hasvk`; Ivy Bridge, Haswell).
+    /// What is known to go wrong on it is worked around where this is read.
+    pub old_intel_mesa: bool,
     /// `minStorageBufferOffsetAlignment`: per-frame data regions are aligned to it.
     pub storage_offset_alignment: u64,
     /// A queue family with transfer but no graphics, compute or video, for background
@@ -1304,7 +1307,8 @@ fn evaluate(
         copy_offset_alignment: props.limits.optimal_buffer_copy_offset_alignment,
         split_image_copies: options
             .split_image_copies
-            .unwrap_or_else(|| widens_image_copies(driver_props.driver_id, props.api_version)),
+            .unwrap_or_else(|| is_old_intel_mesa(driver_props.driver_id, props.api_version)),
+        old_intel_mesa: is_old_intel_mesa(driver_props.driver_id, props.api_version),
         storage_offset_alignment: props.limits.min_storage_buffer_offset_alignment,
         transfer_family,
         transfer_granularity: transfer_family
@@ -1340,17 +1344,17 @@ fn evaluate(
     })
 }
 
+/// Whether this is Mesa's driver for Intel's GPUs before Broadwell (`hasvk`, which stops
+/// at Vulkan 1.2 there and shares its driver id with the one for newer GPUs).
+fn is_old_intel_mesa(driver: vk::DriverId, api_version: u32) -> bool {
+    driver == vk::DriverId::INTEL_OPEN_SOURCE_MESA && api_version < vk::API_VERSION_1_3
+}
+
 /// Whether the GPU shares system memory with the CPU: every memory heap is device-local
 /// (there is no separate non-device-local host heap) and at least one memory type on it
 /// is `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`. Checking heaps rather than requiring
 /// every `DEVICE_LOCAL` type to be `HOST_VISIBLE` handles drivers like Intel Mesa ANV
 /// that expose both non-mappable and host-visible types on their single shared RAM heap.
-/// Whether this is Mesa's driver for Intel's GPUs before Broadwell (`hasvk`, which stops
-/// at Vulkan 1.2 there and shares its driver id with the one for newer GPUs).
-fn widens_image_copies(driver: vk::DriverId, api_version: u32) -> bool {
-    driver == vk::DriverId::INTEL_OPEN_SOURCE_MESA && api_version < vk::API_VERSION_1_3
-}
-
 fn is_unified_memory(memory: &vk::PhysicalDeviceMemoryProperties) -> bool {
     let heaps = memory.memory_heaps_as_slice();
     let direct = vk::MemoryPropertyFlags::DEVICE_LOCAL

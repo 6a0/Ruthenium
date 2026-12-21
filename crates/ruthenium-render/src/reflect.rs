@@ -360,10 +360,13 @@ mod tests {
         for vertex in [&shaders::SIGN_TEXT_VERT, &shaders::SIGN_OUTLINE_VERT] {
             let vert = interface(vertex.words());
             let outputs = Interface::located(&vert.outputs);
-            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(3))]);
-            let frag = interface(shaders::SIGN_TEXT_FRAG.words());
-            assert_eq!(Interface::located(&frag.inputs), outputs);
-            assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
+            // The colour, then where in the glyphs' picture and the fog's two distances.
+            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4))]);
+            for fragment in [&shaders::SIGN_TEXT_FRAG, &shaders::NAMETAG_BG_FRAG] {
+                let frag = interface(fragment.words());
+                assert_eq!(Interface::located(&frag.inputs), outputs);
+                assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
+            }
         }
         for vertex in [
             &shaders::SIGN_TEXT_NOFOG_VERT,

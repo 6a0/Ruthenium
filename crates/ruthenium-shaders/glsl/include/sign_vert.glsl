@@ -5,13 +5,15 @@
 //
 // As vanilla's text shader: the light map is sampled here, per vertex, and nothing is
 // shaded by which way it faces.
+//
+// With fog, this stage passes on the two distances fog is measured by and the fragment
+// stage works out how much there is, as model.vert and model_frag.glsl do. Worked out
+// here, per vertex, it came out as all of it on an HD 4000 (Mesa 26.3.2): text in the
+// fog's colour, whatever the distance.
 
 #include "push.glsl"
 #include "textures.glsl"
 #include "world.glsl"
-#if !defined(SIGN_NOFOG) && !defined(SIGN_BG_NOFOG)
-#include "fog.glsl"
-#endif
 
 layout(push_constant) uniform Push {
     uint lightmap; // lightmap TextureId (avoids WORLD SSBO reads)
@@ -32,7 +34,9 @@ layout(location = 0) flat out vec4 v_color;
 #ifdef SIGN_NOFOG
 layout(location = 1) out vec2 v_uv;
 #elif !defined(SIGN_BG_NOFOG)
-layout(location = 1) out vec3 v_uv_fog;
+// The place in the glyph's picture, then the distances the environment's fog and the
+// render distance's are measured by.
+layout(location = 1) out vec4 v_uv_fog;
 #endif
 
 // How far inside the edge of its texels a glyph's picture is sampled, in texels.
@@ -49,7 +53,7 @@ void main() {
 #ifdef SIGN_NOFOG
         v_uv = vec2(0.0);
 #elif !defined(SIGN_BG_NOFOG)
-        v_uv_fog = vec3(0.0);
+        v_uv_fog = vec4(0.0);
 #endif
         return;
     }
@@ -105,15 +109,7 @@ void main() {
 #ifdef SIGN_NOFOG
     v_uv = uv;
 #elif !defined(SIGN_BG_NOFOG)
-    float fog = 0.0;
-    if (pc.fog_color.a > 0.0) {
-        float xz2 = dot(position.xz, position.xz);
-        float d_env = sqrt(xz2 + position.y * position.y);
-        float d_rd = max(sqrt(xz2), abs(position.y));
-        fog = max(
-            fog_amount(d_env, pc.fog_environmental),
-            fog_amount(d_rd, pc.fog_render_distance)) * pc.fog_color.a;
-    }
-    v_uv_fog = vec3(uv, fog);
+    float xz2 = dot(position.xz, position.xz);
+    v_uv_fog = vec4(uv, sqrt(xz2 + position.y * position.y), max(sqrt(xz2), abs(position.y)));
 #endif
 }

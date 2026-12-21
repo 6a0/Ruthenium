@@ -1056,6 +1056,7 @@ pub fn adapter_report(
             "unified_memory": caps.unified_memory,
             "max_image_dimension_2d": caps.max_image_dimension_2d,
             "split_image_copies": caps.split_image_copies,
+            "old_intel_mesa": caps.old_intel_mesa,
             "max_memory_allocations": caps.max_memory_allocations,
             "timestamp_bits": caps.timestamp_bits,
             "transfer_family": caps.transfer_family,

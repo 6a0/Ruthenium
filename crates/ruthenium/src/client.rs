@@ -208,6 +208,9 @@ pub struct Options {
     /// Record every image upload as copies no driver widens, or as it is (default: by
     /// the driver).
     pub split_image_copies: Option<bool>,
+    /// Whether the hotbar's unchanging items are shown from a picture of them (`None`:
+    /// by the driver).
+    pub hotbar_picture: Option<bool>,
     /// Development: fill, reload and read back the texture table every frame (run it
     /// under validation); a wrong slot fails the run.
     pub exercise_textures: bool,
@@ -427,6 +430,7 @@ impl Options {
             texture_slots: None,
             texture_table: None,
             split_image_copies: None,
+            hotbar_picture: None,
             exercise_textures: false,
             exercise_colour: false,
             exercise_terrain: false,
@@ -788,6 +792,15 @@ impl Options {
                         "split" => Some(true),
                         "whole" => Some(false),
                         _ => return Err(format!("--image-copies: not auto, split or whole: {v}")),
+                    };
+                }
+                "--hotbar-picture" => {
+                    let v = value("auto, on or off")?;
+                    o.hotbar_picture = match v.as_str() {
+                        "auto" => None,
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => return Err(format!("--hotbar-picture: not auto, on or off: {v}")),
                     };
                 }
                 "--exercise-textures" => o.exercise_textures = true,
@@ -1760,6 +1773,9 @@ fn run_inner(
     }
     if let Some(on) = opts.hand {
         renderer.set_hand(on);
+    }
+    if let Some(on) = opts.hotbar_picture {
+        renderer.set_hotbar_picture(on);
     }
     if let Some(on) = opts.block_outline {
         renderer.set_block_outline(on);

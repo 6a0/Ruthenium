@@ -130,6 +130,11 @@ With no command, opens the game window. Options:
                          record each image upload's first column apart from the rest,
                          or as it is (default auto: split on Mesa's driver for Intel
                          GPUs before Broadwell, which copies some wider ones wrongly)
+  --hotbar-picture <auto|on|off>
+                         show the hotbar's unchanging items from a picture of them, or
+                         draw them as models in every frame (default auto: off on
+                         Mesa's driver for Intel GPUs before Broadwell, where the
+                         picture came out empty)
   --exercise-textures    fill and reload the texture table and read every slot back
                          through the GUI pipeline (development; a wrong slot fails the
                          run)

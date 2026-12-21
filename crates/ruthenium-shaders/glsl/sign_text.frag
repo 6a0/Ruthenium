@@ -5,6 +5,7 @@
 
 #include "push.glsl"
 #include "textures.glsl"
+#include "fog.glsl"
 
 layout(push_constant) uniform Push {
     uint lightmap;
@@ -18,7 +19,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 layout(location = 0) flat in vec4 v_color;
-layout(location = 1) in vec3 v_uv_fog;
+layout(location = 1) in vec4 v_uv_fog;
 layout(location = 0) out vec4 o_color;
 
 void main() {
@@ -29,6 +30,10 @@ void main() {
         discard;
     }
     color *= v_color;
-    color.rgb = mix(color.rgb, pc.fog_color.rgb, v_uv_fog.z);
+    // (No fog: its colour's alpha is 0.)
+    float amount = max(
+        fog_amount(v_uv_fog.z, pc.fog_environmental),
+        fog_amount(v_uv_fog.w, pc.fog_render_distance));
+    color.rgb = mix(color.rgb, pc.fog_color.rgb, amount * pc.fog_color.a);
     o_color = color;
 }
