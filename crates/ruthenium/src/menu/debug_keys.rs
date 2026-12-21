@@ -47,6 +47,17 @@ pub(super) struct DebugKeys {
     dump: Option<std::thread::JoinHandle<Result<usize, String>>>,
 }
 
+#[cfg(test)]
+impl DebugKeys {
+    pub(super) fn start_profiling(&mut self) {
+        self.profiling = Some((Instant::now(), 0));
+    }
+
+    pub(super) fn profiles(&self) -> bool {
+        self.profiling.is_some()
+    }
+}
+
 /// `Component.keybind`: the key bound to `mapping`, named as the player's language
 /// names it (`getTranslatedKeyMessage`).
 fn keybind(mapping: &str) -> Tag {
@@ -242,6 +253,11 @@ impl Menu {
             .map_or(ticks, |v| v.ticks);
         let seconds = since.elapsed().as_secs_f64();
         self.debug_say(profiling_stopped(seconds, now.saturating_sub(ticks)));
+    }
+
+    /// The world is left (`debugClientMetricsCancel`): the profiling ends without a word.
+    pub(super) fn debug_profiling_cancel(&mut self) {
+        self.debug.profiling = None;
     }
 
     /// F3 + S: the atlases written on a thread of their own; the chat says where once

@@ -1650,10 +1650,6 @@ impl Menu {
     /// of conduct stay the entry's), under "Transferring to new server...".
     fn start_transfer(&mut self, t: Transfer) {
         eprintln!("[ruthenium] {}", self.transfer_line(&t));
-        // As the end of a session (`Minecraft.disconnect`).
-        self.advancement_session_over();
-        self.bed = false;
-        self.death = None;
         self.pause = None;
         let (name, address) = (self.server_name.clone(), self.server_address.clone());
         self.begin_session(&name, &address, Some(t));
@@ -1662,9 +1658,22 @@ impl Menu {
     /// The server takes the player out of the world to configure the client again (a
     /// proxy moving them to another server): the screens of the world left are over.
     fn reconfiguring(&mut self) {
-        self.death = None;
-        self.bed = false;
+        self.world_left();
         self.connecting_form(NetStage::Joining);
+    }
+
+    /// The world is left, with its session or to be configured again (`Minecraft.disconnect`,
+    /// `clearClientLevel`): the screens it opened, its toasts and a profiling under way are
+    /// over. Kept as vanilla keeps them for the game's run: the bindings toggled on, the
+    /// chat's draft and a chat screen put away by a loading level, and what the debug keys
+    /// show.
+    fn world_left(&mut self) {
+        self.dialog_session_over();
+        self.book_session_over();
+        self.advancement_session_over();
+        self.debug_profiling_cancel();
+        self.bed = false;
+        self.death = None;
     }
 
     /// The log's line for a transfer: the server left (the address the session was
@@ -1692,8 +1701,12 @@ impl Menu {
         // A session still closing is dropped (and so disconnected) here; the resources
         // go back to vanilla's (its own request for that goes with it), unless they are
         // kept.
-        if self.session.take().is_some() && !keep_packs {
-            self.packs_session_over();
+        if self.session.take().is_some() {
+            // (Its Closed is never heard now.)
+            self.world_left();
+            if !keep_packs {
+                self.packs_session_over();
+            }
         }
         self.forget_world = true;
         self.packs.session_number += 1;
@@ -2220,12 +2233,8 @@ impl Menu {
                 SessionEvent::Closed(c) => {
                     self.playtime_save(true);
                     self.session = None;
-                    self.dialog_session_over();
-                    self.book_session_over();
-                    self.advancement_session_over();
+                    self.world_left();
                     self.chat_return = None;
-                    self.bed = false;
-                    self.death = None;
                     self.forget_world = true;
                     // (Before its reason is put in words: in vanilla's language.)
                     self.packs_session_over();
@@ -6279,6 +6288,48 @@ mod tests {
         // A respawn into another dimension, alive: the level loading form.
         m.respawned();
         assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
+    }
+
+    /// Joining while the session before is still closing, and a proxy's switch, end what
+    /// the world left had open and running; a chat screen put away by a loading level
+    /// waits for the next world, as vanilla's.
+    #[test]
+    fn a_world_left_takes_its_screens_toasts_and_profiling_along() {
+        type Way<'a> = (&'a str, &'a dyn Fn(&mut Menu));
+        let ways: [Way; 2] = [
+            ("another join", &|m| {
+                m.start_join("Next", "127.0.0.1:1");
+            }),
+            ("a proxy's switch", &|m| m.reconfiguring()),
+        ];
+        for (what, way) in ways {
+            let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+            m.layout((1600, 900));
+            let (session, _remote) = Session::advancement_test_session();
+            m.session = Some(session);
+            m.enter_game();
+            m.open_chat(chat::ChatMethod::Message);
+            m.text_input("half a word");
+            m.level_loading();
+            m.advancement_open();
+            m.book_open_view(std::sync::Arc::new([]));
+            m.death = Some(dead());
+            m.bed = true;
+            m.debug.start_profiling();
+            m.system_toast(
+                SystemToastId::UnsecureServerWarning,
+                "Chat messages can't be verified",
+                None,
+            );
+            way(&mut m);
+            assert!(m.advancements.screen.is_none(), "{what}");
+            assert!(m.books.screen.is_none(), "{what}");
+            assert!(m.death.is_none() && !m.bed, "{what}");
+            assert!(!m.debug.profiles(), "{what}");
+            assert!(m.toast_titles().is_empty(), "{what}");
+            m.enter_game();
+            assert!(matches!(m.screen, Screen::Chat(_)), "{what}");
+        }
     }
 
     /// A proxy moves a dead player to another server: the death screen stays behind.
