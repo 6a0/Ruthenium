@@ -104,6 +104,11 @@ impl DialogLayers {
     }
 }
 
+/// Whether something of an item at `x`, `y` is inside `clip` (x0, y0, x1, y1).
+pub(in crate::hud) fn item_shows([x, y]: [i32; 2], clip: [i32; 4]) -> bool {
+    x < clip[2] && y < clip[3] && x + 16 > clip[0] && y + 16 > clip[1]
+}
+
 /// Clips a quad to `clip` (x0, y0, x1, y1), its texture coordinates with it; `None` if
 /// nothing of it is left. A slanted quad's slant is kept as it is, and a shape
 /// ([`crate::Quad::shape`]) that is partly inside is kept whole.

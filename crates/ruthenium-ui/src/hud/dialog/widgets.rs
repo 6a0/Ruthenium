@@ -13,9 +13,9 @@ use ruthenium_sim::item::Stack;
 use ruthenium_sim::menu::work::edit_box::{EditBox, EditKey};
 use ruthenium_sim::session::ItemTooltip;
 
-use super::DialogLayers;
 use super::layout::{self, Cell, Grid, Node, Scroll};
 use super::multiline::{self, MultiField};
+use super::{DialogLayers, item_shows};
 use crate::draw::SpriteInfo;
 use crate::hud::text::{HudMemory, TextLine, Wrap, head_by_width};
 use crate::hud::{
@@ -1773,11 +1773,9 @@ impl DialogScreen {
                 else {
                     return;
                 };
-                let fits = p
-                    .layers
-                    .current_clip()
-                    .is_none_or(|c| x >= c[0] && y >= c[1] && x + 16 <= c[2] && y + 16 <= c[3]);
-                if fits && !item.stack.is_empty() {
+                let clip = p.layers.current_clip();
+                let shows = clip.is_none_or(|c| item_shows([x, y], c));
+                if shows && !item.stack.is_empty() {
                     let slot = p.layers.stacks.len();
                     p.layers.stacks.push(item.stack.clone());
                     p.layers.current().items.push(crate::hud::HudItem {

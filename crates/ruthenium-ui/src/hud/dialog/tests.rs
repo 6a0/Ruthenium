@@ -575,6 +575,22 @@ fn an_items_tooltip_shows_container_preview_while_it_is_on() {
 }
 
 #[test]
+fn an_item_shows_until_it_is_wholly_outside_its_scissor() {
+    let clip = [10, 20, 50, 60];
+    for (at, shows) in [
+        ([10, 20], true),
+        ([-5, 5], true),
+        ([49, 59], true),
+        ([-6, 20], false),
+        ([10, 4], false),
+        ([50, 20], false),
+        ([10, 60], false),
+    ] {
+        assert_eq!(super::item_shows(at, clip), shows, "{at:?}");
+    }
+}
+
+#[test]
 fn quads_are_clipped_with_their_texture() {
     let q = crate::Quad {
         rect: [0.0, 0.0, 10.0, 10.0],

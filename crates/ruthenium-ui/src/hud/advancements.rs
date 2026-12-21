@@ -18,7 +18,7 @@ use ruthenium_protocol::text::nick::NickSwap;
 use ruthenium_sim::advancements::{AdvancementsView, Display, ProgressView};
 use ruthenium_sim::item::Stack;
 
-use super::dialog::{DialogLayers, UiEvent, clip_quad};
+use super::dialog::{DialogLayers, UiEvent, clip_quad, item_shows};
 use super::text::{HudMemory, TextLine, Wrap};
 use super::{HudItem, HudLayout, HudSprites, WHITE};
 use crate::{DrawList, SpriteInfo};
@@ -1086,8 +1086,8 @@ fn v_line(list: &mut DrawList, x: i32, y0: i32, y1: i32, colour: u32) {
 }
 
 /// `AdvancementTab.extractContents`: the tiles, the lines (black under white), the
-/// frames and the icons, all from the inside's corner plus the scroll. An icon only
-/// partly inside is left out: items aren't clipped to a layer's scissor yet.
+/// frames and the icons, all from the inside's corner plus the scroll. An icon wholly
+/// outside is left out; the layer's scissor cuts one partly inside.
 fn draw_contents(
     layout: &mut HudLayout,
     stacks: &mut Vec<Stack>,
@@ -1181,7 +1181,7 @@ fn widgets(
             .under
             .blit(frame, texture, xo + w.x + 3, yo + w.y, 26, 26, WHITE);
         let (ix, iy) = (xo + w.x + 8, yo + w.y + 5);
-        if ix >= inside[0] && iy >= inside[1] && ix + 16 <= inside[2] && iy + 16 <= inside[3] {
+        if item_shows([ix, iy], inside) {
             push_item(layout, stacks, &w.display.icon, ix, iy);
         }
     }

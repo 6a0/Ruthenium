@@ -1688,6 +1688,9 @@ struct MapPicture {
 /// items, and the quads over them (clipped to its scissor).
 #[derive(Debug, Default)]
 struct DialogPiece {
+    /// The layer's scissor, in GUI units: the quads are cut to it already, the items are
+    /// as they are drawn.
+    clip: Option<[i32; 4]>,
     under: Vec<Quad>,
     under_packed: PackedQuads,
     items: GuiItems,
@@ -2381,6 +2384,7 @@ impl Hud {
         let unsettled = models.unsettled();
         for (i, layer) in layers.iter().enumerate() {
             let piece = &mut self.dialog_drawn[i];
+            piece.clip = layer.clip;
             piece.under.clear();
             clipped(layer.layout.under.quads(), layer.clip, &mut piece.under);
             piece.has_items = !layer.layout.items.is_empty();
@@ -4296,16 +4300,22 @@ impl Hud {
                 if piece.has_items
                     && let Some((lightmap, indices)) = shared
                 {
-                    if dialog_items_drawn {
-                        pass.clear_depth();
-                    } else {
-                        pass.set_depth_range(0.96875, 1.0);
-                        dialog_items_drawn = true;
+                    let shows = piece
+                        .clip
+                        .is_none_or(|c| pass.set_scissor(c.map(|v| v * self.scale as i32)));
+                    if shows {
+                        if dialog_items_drawn {
+                            pass.clear_depth();
+                        } else {
+                            pass.set_depth_range(0.96875, 1.0);
+                            dialog_items_drawn = true;
+                        }
+                        models.put_gui_items(std::mem::take(&mut piece.items));
+                        // SAFETY: the caller's.
+                        unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
+                        piece.items = models.take_gui_items();
                     }
-                    models.put_gui_items(std::mem::take(&mut piece.items));
-                    // SAFETY: the caller's.
-                    unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
-                    piece.items = models.take_gui_items();
+                    pass.reset_scissor();
                 }
                 packed_drawn += draw_packed(pass, frame_data, &piece.over_packed);
                 screen_glyphs += piece.glyphs;
