@@ -15,10 +15,10 @@ const PORTABILITY_SUBSET: &CStr = c"VK_KHR_portability_subset";
 /// Texture-table slots Ruthenium asks for unless told otherwise
 /// ([`GpuOptions::texture_slots`]); fewer if the device's descriptor limits are lower.
 pub const DEFAULT_TEXTURE_SLOTS: u32 = 1_024;
-/// The smallest table Ruthenium runs with: a GPU that cannot hold it is rejected.
+/// The smallest table that is not of the [`TextureTablePath::Fixed`] kind.
 pub const MIN_TEXTURE_SLOTS: u32 = 256;
-/// The smallest table of the [`TextureTablePath::Fixed`] kind: the devices it is for
-/// hold fewer textures in one set (Intel Gen7: 128).
+/// The smallest table of the [`TextureTablePath::Fixed`] kind, and the smallest Ruthenium
+/// runs with: the devices it is for hold fewer textures in one set (Intel Gen7: 128).
 pub const MIN_FIXED_TEXTURE_SLOTS: u32 = 96;
 /// The largest table that can be asked for.
 pub const MAX_TEXTURE_SLOTS: u32 = 65_536;
@@ -38,7 +38,8 @@ pub enum TextureTablePath {
     /// Update-after-bind sets, for their (often far) higher limits; needs
     /// `descriptorBindingSampledImageUpdateAfterBind`.
     UpdateAfterBind,
-    /// Plain descriptor sets for a device without descriptor indexing (Intel Gen7): no
+    /// Plain descriptor sets for a device without descriptor indexing (Intel Gen7), or
+    /// whose sets hold fewer than [`MIN_TEXTURE_SLOTS`] textures: no
     /// `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing` or
     /// `descriptorBindingPartiallyBound`. The shaders are loaded with the table's size
     /// written into them and nothing marked as a non-uniform index
@@ -141,8 +142,9 @@ impl TextureTableLimits {
     /// The path and size of a table of `wanted` slots. Ordinary sets when they hold it;
     /// update-after-bind only when that gives a larger table than they can; a smaller
     /// ordinary table, down to [`MIN_TEXTURE_SLOTS`], when neither holds `wanted`.
-    /// Without descriptor indexing (`indexed`) the fixed table, if the device can index
-    /// an array of textures at all (`fixed`), down to [`MIN_FIXED_TEXTURE_SLOTS`].
+    /// Without descriptor indexing (`indexed`), or where that floor is not reached, the
+    /// fixed table, if the device can index an array of textures at all (`fixed`), down to
+    /// [`MIN_FIXED_TEXTURE_SLOTS`].
     /// `only` allows one path. `Err` says why the device can't hold a table.
     fn choose(
         self,
@@ -151,7 +153,7 @@ impl TextureTableLimits {
         indexed: bool,
         fixed: bool,
     ) -> Result<(TextureTablePath, u32), String> {
-        if only == Some(TextureTablePath::Fixed) || (only.is_none() && !indexed) {
+        let fixed_table = || {
             if !fixed {
                 return Err("no shaderSampledImageArrayDynamicIndexing".into());
             }
@@ -161,7 +163,10 @@ impl TextureTableLimits {
                     "only {slots} textures in one fixed descriptor set (needs {MIN_FIXED_TEXTURE_SLOTS})"
                 ));
             }
-            return Ok((TextureTablePath::Fixed, slots));
+            Ok((TextureTablePath::Fixed, slots))
+        };
+        if only == Some(TextureTablePath::Fixed) || (only.is_none() && !indexed) {
+            return fixed_table();
         }
         if !indexed {
             return Err("no descriptor indexing for a table that is not fixed".into());
@@ -184,6 +189,10 @@ impl TextureTableLimits {
             (None, Some(_)) => (TextureTablePath::Ordinary, ordinary),
         };
         if slots < MIN_TEXTURE_SLOTS {
+            // Too few for these paths, but the fixed table makes do with less.
+            if only.is_none() {
+                return fixed_table();
+            }
             return Err(format!(
                 "only {slots} textures in one {} descriptor set (needs {MIN_TEXTURE_SLOTS})",
                 path.name()
@@ -213,8 +222,9 @@ pub struct GpuOptions {
     pub texture_slots: Option<u32>,
     /// Make the texture table of this kind only (`None`: ordinary sets, update-after-bind
     /// when that gives a larger table, and the fixed table on a device without
-    /// descriptor indexing). For testing each path: the fixed one can be had on any
-    /// device, which is then created without the features the others need.
+    /// descriptor indexing or whose sets are too small for the others). For testing each
+    /// path: the fixed one can be had on any device, which is then created without the
+    /// features the others need.
     pub texture_table: Option<TextureTablePath>,
     /// Whether image uploads are split ([`DeviceCaps::split_image_copies`]; `None`: by
     /// the driver). For A/B comparisons.
@@ -1696,7 +1706,7 @@ mod tests {
 
     #[test]
     fn the_table_is_ordinary_unless_only_update_after_bind_holds_it() {
-        use TextureTablePath::{Ordinary, UpdateAfterBind};
+        use TextureTablePath::{Fixed, Ordinary, UpdateAfterBind};
         let limits = |ordinary, update_after_bind| TextureTableLimits {
             ordinary,
             update_after_bind,
@@ -1719,9 +1729,14 @@ mod tests {
             choose(limits(512, Some(800)), 1024, None),
             Ok((UpdateAfterBind, 800))
         );
-        // Below the floor on every path allowed: no table.
-        assert!(choose(limits(128, None), 1024, None).is_err());
-        assert!(choose(limits(128, Some(200)), 1024, None).is_err());
+        // Below the floor of both: the fixed table, which makes do with less.
+        assert_eq!(choose(limits(128, None), 1024, None), Ok((Fixed, 128)));
+        assert_eq!(choose(limits(112, None), 1024, None), Ok((Fixed, 112)));
+        assert_eq!(choose(limits(200, None), 128, None), Ok((Fixed, 128)));
+        assert_eq!(choose(limits(128, Some(200)), 1024, None), Ok((Fixed, 128)));
+        // Not where the array cannot be indexed, nor below its own floor.
+        assert!(limits(128, None).choose(1024, None, true, false).is_err());
+        assert!(choose(limits(MIN_FIXED_TEXTURE_SLOTS - 1, None), 1024, None).is_err());
         assert_eq!(
             choose(limits(128, Some(500_000)), 1024, None),
             Ok((UpdateAfterBind, 1024))
@@ -1760,8 +1775,8 @@ mod tests {
             update_after_bind: None,
         };
         assert!(tiny.choose(1024, None, false, true).is_err());
-        // A device that has descriptor indexing takes the fixed table only when told to,
-        // within the same limits as an ordinary one.
+        // A device that has descriptor indexing and room for the other tables takes the
+        // fixed one only when told to, within the same limits as an ordinary one.
         let roomy = TextureTableLimits {
             ordinary: 1 << 20,
             update_after_bind: Some(1 << 20),
