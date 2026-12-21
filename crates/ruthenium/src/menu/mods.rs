@@ -296,10 +296,10 @@ pub(super) struct Mods {
     server_icon: super::server_icon::ServerIcon,
     /// The favicons shown for profiles without an item, while Ruthenium Options is open.
     favicons: profiles::Favicons,
-    /// Effects' names in words by their id and level, in the language they were
-    /// named in.
+    /// Effects' names in words by their id and level.
     effects_names: Vec<(i32, i32, String)>,
-    effects_lang: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
+    /// The language `effects_names` and `biome` are in.
+    names_lang: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
     /// What the readouts show that is read now and then (the memory).
     readouts: super::readouts::Readouts,
     /// The name the server knows the player by (its profile's, from the login), which
@@ -388,7 +388,7 @@ impl Mods {
             sync_cache: ModsSyncCache::default(),
             fov_causes_sent: None,
             playtime_poll_at: None,
-            effects_lang: None,
+            names_lang: None,
             readouts: super::readouts::Readouts::default(),
             nick_own: String::new(),
             nick_renamed: String::new(),
@@ -414,6 +414,29 @@ impl Mods {
     /// as well.
     pub(super) fn nick_renamed(&mut self, name: String) {
         self.nick_renamed = name;
+    }
+
+    /// Biomes and effects are named in `lang` from now on: another one (chosen, or a
+    /// server's packs') has them named again.
+    fn name_in(&mut self, lang: Option<std::sync::Arc<std::collections::HashMap<String, String>>>) {
+        let same = match (&lang, &self.names_lang) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.effects_names.clear();
+            self.biome = None;
+            self.names_lang = lang;
+        }
+    }
+
+    /// Names the biome `id`, unless it is the one named last.
+    fn name_biome(&mut self, id: &str) {
+        if self.biome.as_ref().is_none_or(|(known, _)| known != id) {
+            let lang = self.names_lang.as_deref().map(|l| l as &dyn Lang);
+            self.biome = Some((id.to_owned(), biome_name(id, lang)));
+        }
     }
 
     /// `text` with the player's own name in it shown as Nick Hider has it (for what the
@@ -2611,44 +2634,26 @@ impl Menu {
                 .playtime_book
                 .frame(number, &self.server_address, playtime)
         };
-        // The biome is named again only when the player comes into another.
+        // The biome and each level of an effect are named once, in the language in use.
         let biome = frame.as_ref().and_then(|f| {
             let id = f.hud.biome?;
             Some(f.environment.biomes.get(usize::from(id))?.id.as_str())
         });
-        if let Some(id) = biome
-            && self
-                .mods
-                .biome
-                .as_ref()
-                .is_none_or(|(known, _)| known != id)
-        {
-            let lang = self.joiner.as_mut().map(|j| j.server_lang());
-            let name = biome_name(id, lang.as_deref().map(|l| l as &dyn Lang));
-            self.mods.biome = Some((id.to_owned(), name));
-        }
-        // Effects are named once for each level, in the server's language.
-        if let Some(f) = frame.as_ref()
-            && !f.hud.effects.is_empty()
-        {
+        let effects = frame.as_ref().map_or(&[][..], |f| &f.hud.effects[..]);
+        if biome.is_some() || !effects.is_empty() {
             let lang = self.joiner.as_mut().map(|j| j.server_lang());
             let m = &mut self.mods;
-            let same = match (&lang, &m.effects_lang) {
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
-                m.effects_names.clear();
-                m.effects_lang = lang.clone();
+            m.name_in(lang);
+            if let Some(id) = biome {
+                m.name_biome(id);
             }
-            for e in &f.hud.effects {
+            for e in effects {
                 if !m
                     .effects_names
                     .iter()
                     .any(|(id, amp, _)| (*id, *amp) == (e.id, e.amplifier))
                 {
-                    let lang = lang.as_deref().map(|l| l as &dyn Lang);
+                    let lang = m.names_lang.as_deref().map(|l| l as &dyn Lang);
                     let name = effects_name(e.id, e.amplifier, lang);
                     m.effects_names.push((e.id, e.amplifier, name));
                 }
@@ -3199,6 +3204,28 @@ mod tests {
         assert_eq!(named("minecraft:the_void"), "The Void");
         assert_eq!(named("eden:ash/glowing__fields"), "Glowing Fields");
         assert_eq!(biome_name("plains", None), "Plains");
+    }
+
+    /// Another language, with the player standing where they were: named again in it.
+    #[test]
+    fn the_biome_is_named_again_in_another_language() {
+        let lang = |name: &str| {
+            let words = [("biome.minecraft.plains".to_owned(), name.to_owned())];
+            Some(std::sync::Arc::new(std::collections::HashMap::from(words)))
+        };
+        let shown = |m: &Mods| m.biome.as_ref().map(|(_, name)| name.clone());
+        let mut m = Mods::new();
+        m.name_in(lang("Plains"));
+        m.name_biome("minecraft:plains");
+        m.effects_names.push((0, 0, "Speed".into()));
+        assert_eq!(shown(&m).as_deref(), Some("Plains"));
+        // The same one: nothing is named again.
+        m.name_in(m.names_lang.clone());
+        assert_eq!(m.effects_names.len(), 1);
+        m.name_in(lang("Ebene"));
+        assert!(m.effects_names.is_empty());
+        m.name_biome("minecraft:plains");
+        assert_eq!(shown(&m).as_deref(), Some("Ebene"));
     }
 
     /// A frame of the editor without a renderer: the pointer is followed, then the
