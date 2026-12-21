@@ -126,6 +126,10 @@ With no command, opens the game window. Options:
                          make the texture table of this kind only (default auto:
                          ordinary, update-after-bind for a larger table, fixed on a GPU
                          without descriptor indexing; fixed on any GPU tests that path)
+  --image-copies <auto|split|whole>
+                         record each image upload's first column apart from the rest,
+                         or as it is (default auto: split on Mesa's driver for Intel
+                         GPUs before Broadwell, which copies some wider ones wrongly)
   --exercise-textures    fill and reload the texture table and read every slot back
                          through the GUI pipeline (development; a wrong slot fails the
                          run)

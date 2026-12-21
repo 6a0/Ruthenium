@@ -1288,12 +1288,17 @@ impl Renderer {
             }
         );
         eprintln!(
-            "[render] upload ring {} MiB, {:.1} MiB per frame, buffer copies and background textures on the {}",
+            "[render] upload ring {} MiB, {:.1} MiB per frame, buffer copies and background textures on the {}{}",
             uploads.capacity() >> 20,
             uploads.budget() as f64 / f64::from(1 << 20),
             match gpu.transfer_family() {
                 Some(f) => format!("transfer queue (family {f})"),
                 None => "graphics queue".to_owned(),
+            },
+            if gpu.caps().split_image_copies {
+                ", image copies split"
+            } else {
+                ""
             }
         );
         let frame_data = FrameData::new(gpu.clone(), FRAME_DATA_BYTES)?;

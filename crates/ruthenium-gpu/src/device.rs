@@ -214,6 +214,9 @@ pub struct GpuOptions {
     /// descriptor indexing). For testing each path: the fixed one can be had on any
     /// device, which is then created without the features the others need.
     pub texture_table: Option<TextureTablePath>,
+    /// Whether image uploads are split ([`DeviceCaps::split_image_copies`]; `None`: by
+    /// the driver). For A/B comparisons.
+    pub split_image_copies: Option<bool>,
 }
 
 /// The swapchain maintenance extension a device was created with. With one, every present
@@ -305,6 +308,12 @@ pub struct DeviceCaps {
     pub max_memory_allocations: u32,
     /// `optimalBufferCopyOffsetAlignment`: staging offsets are aligned to it.
     pub copy_offset_alignment: u64,
+    /// Buffer-to-image copies are recorded so that none starts at an even x and is more
+    /// than a texel wide (the first column apart from the rest). Mesa's driver for
+    /// Intel's Ivy Bridge and Haswell GPUs copies several texels as one wider one when a
+    /// copy's x and width allow it, and such copies came back with wrong texels on an
+    /// HD 4000 (Mesa 26.3.2); a copy cut like this is never widened.
+    pub split_image_copies: bool,
     /// `minStorageBufferOffsetAlignment`: per-frame data regions are aligned to it.
     pub storage_offset_alignment: u64,
     /// A queue family with transfer but no graphics, compute or video, for background
@@ -1293,6 +1302,9 @@ fn evaluate(
         max_image_dimension_2d: props.limits.max_image_dimension2_d,
         max_memory_allocations: props.limits.max_memory_allocation_count,
         copy_offset_alignment: props.limits.optimal_buffer_copy_offset_alignment,
+        split_image_copies: options
+            .split_image_copies
+            .unwrap_or_else(|| widens_image_copies(driver_props.driver_id, props.api_version)),
         storage_offset_alignment: props.limits.min_storage_buffer_offset_alignment,
         transfer_family,
         transfer_granularity: transfer_family
@@ -1333,6 +1345,12 @@ fn evaluate(
 /// is `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`. Checking heaps rather than requiring
 /// every `DEVICE_LOCAL` type to be `HOST_VISIBLE` handles drivers like Intel Mesa ANV
 /// that expose both non-mappable and host-visible types on their single shared RAM heap.
+/// Whether this is Mesa's driver for Intel's GPUs before Broadwell (`hasvk`, which stops
+/// at Vulkan 1.2 there and shares its driver id with the one for newer GPUs).
+fn widens_image_copies(driver: vk::DriverId, api_version: u32) -> bool {
+    driver == vk::DriverId::INTEL_OPEN_SOURCE_MESA && api_version < vk::API_VERSION_1_3
+}
+
 fn is_unified_memory(memory: &vk::PhysicalDeviceMemoryProperties) -> bool {
     let heaps = memory.memory_heaps_as_slice();
     let direct = vk::MemoryPropertyFlags::DEVICE_LOCAL

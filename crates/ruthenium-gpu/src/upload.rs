@@ -360,6 +360,43 @@ impl BufferCopies {
     }
 }
 
+/// `region` as copies a driver has no reason to widen ([`DeviceCaps::split_image_copies`]):
+/// itself when it starts at an odd x or is one texel wide, else its first column and the
+/// rest, both read from the same rows of `texel` bytes a texel.
+///
+/// [`DeviceCaps::split_image_copies`]: crate::device::DeviceCaps::split_image_copies
+fn narrow_copies(
+    region: vk::BufferImageCopy,
+    texel: u8,
+) -> (vk::BufferImageCopy, Option<vk::BufferImageCopy>) {
+    let width = region.image_extent.width;
+    if texel == 0 || region.image_offset.x % 2 != 0 || width < 2 {
+        return (region, None);
+    }
+    let first = vk::BufferImageCopy {
+        buffer_row_length: width,
+        image_extent: vk::Extent3D {
+            width: 1,
+            ..region.image_extent
+        },
+        ..region
+    };
+    let rest = vk::BufferImageCopy {
+        buffer_offset: region.buffer_offset + u64::from(texel),
+        buffer_row_length: width,
+        image_offset: vk::Offset3D {
+            x: region.image_offset.x + 1,
+            ..region.image_offset
+        },
+        image_extent: vk::Extent3D {
+            width: width - 1,
+            ..region.image_extent
+        },
+        ..region
+    };
+    (first, Some(rest))
+}
+
 /// Image copies of one kind of batch, waiting for its next submission.
 #[derive(Debug)]
 struct ImageCopies {
@@ -367,6 +404,8 @@ struct ImageCopies {
     images: Vec<ImageDst>,
     dsts: Vec<vk::Image>,
     regions: Vec<vk::BufferImageCopy>,
+    /// Bytes a texel of each region (0: of an empty one).
+    texels: Vec<u8>,
     bytes: u64,
 }
 
@@ -376,6 +415,7 @@ impl ImageCopies {
             images: Vec::with_capacity(MAX_IMAGES),
             dsts: Vec::with_capacity(MAX_IMAGE_COPIES),
             regions: Vec::with_capacity(MAX_IMAGE_COPIES),
+            texels: Vec::with_capacity(MAX_IMAGE_COPIES),
             bytes: 0,
         }
     }
@@ -389,8 +429,10 @@ impl ImageCopies {
     }
 
     fn push(&mut self, image: vk::Image, region: vk::BufferImageCopy, bytes: u64) {
+        let area = u64::from(region.image_extent.width) * u64::from(region.image_extent.height);
         self.dsts.push(image);
         self.regions.push(region);
+        self.texels.push(bytes.checked_div(area).unwrap_or(0) as u8);
         self.bytes += bytes;
     }
 
@@ -401,11 +443,13 @@ impl ImageCopies {
             if self.dsts[i] != image {
                 self.dsts[kept] = self.dsts[i];
                 self.regions[kept] = self.regions[i];
+                self.texels[kept] = self.texels[i];
                 kept += 1;
             }
         }
         self.dsts.truncate(kept);
         self.regions.truncate(kept);
+        self.texels.truncate(kept);
         self.bytes -= bytes;
     }
 
@@ -413,6 +457,7 @@ impl ImageCopies {
         self.images.clear();
         self.dsts.clear();
         self.regions.clear();
+        self.texels.clear();
         self.bytes = 0;
     }
 
@@ -428,13 +473,28 @@ impl ImageCopies {
         self.images.truncate(images);
         self.dsts.truncate(regions);
         self.regions.truncate(regions);
+        self.texels.truncate(regions);
         self.bytes = bytes;
     }
 
+    /// Records the copies, each as [`narrow_copies`] if `split`.
+    ///
     /// # Safety
     /// `cmd` is recording; `src` and every image are alive and in TRANSFER_DST_OPTIMAL.
-    unsafe fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer, src: vk::Buffer) {
+    unsafe fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer, src: vk::Buffer, split: bool) {
+        let mut narrow = Vec::new();
         for_runs(&self.dsts, |dst, range| {
+            let regions = if split {
+                narrow.clear();
+                for i in range {
+                    let (first, rest) = narrow_copies(self.regions[i], self.texels[i]);
+                    narrow.push(first);
+                    narrow.extend(rest);
+                }
+                &narrow[..]
+            } else {
+                &self.regions[range]
+            };
             // SAFETY: guaranteed by the caller.
             unsafe {
                 d.cmd_copy_buffer_to_image(
@@ -442,7 +502,7 @@ impl ImageCopies {
                     src,
                     dst,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &self.regions[range],
+                    regions,
                 )
             };
         });
@@ -1728,6 +1788,7 @@ impl UploadRing {
             }
         }
         let src = *raw;
+        let split = gpu.caps().split_image_copies;
         // SAFETY: the copies read staged bytes that are written and stay reserved until
         // this submission has finished (their slices carry the open batch); whole images
         // are fresh and streamed ones are in the layout their state says; the rest is the
@@ -1743,8 +1804,8 @@ impl UploadRing {
                     );
                 }
                 copy_buffers.record(d, cmd);
-                copy_images.record(d, cmd, src);
-                tiles.record(d, cmd, src);
+                copy_images.record(d, cmd, src, split);
+                tiles.record(d, cmd, src, split);
                 if !copy_post.is_empty() {
                     gpu.cmd_pipeline_barrier2(
                         cmd,
@@ -1979,7 +2040,8 @@ impl UploadRing {
                 );
             }
             self.frame_buffers.record(&gpu.device, cmd);
-            self.frame_images.record(&gpu.device, cmd, self.raw);
+            self.frame_images
+                .record(&gpu.device, cmd, self.raw, gpu.caps().split_image_copies);
             if buffers || !self.post.is_empty() {
                 gpu.cmd_pipeline_barrier2(
                     cmd,
@@ -2070,6 +2132,57 @@ mod tests {
             )
             .takes(1, false)
         );
+    }
+
+    /// A split copy writes what the whole one does: every texel once, from the same
+    /// bytes, and no piece is one a driver widens (even x and more than a texel wide).
+    #[test]
+    fn narrow_copies_write_the_same_texels() {
+        // What `vkCmdCopyBufferToImage` does with one region of 4-byte texels.
+        fn run(image: &mut [u32], image_width: u32, buffer: &[u8], c: &vk::BufferImageCopy) {
+            let row = match c.buffer_row_length {
+                0 => c.image_extent.width,
+                n => n,
+            };
+            for y in 0..c.image_extent.height {
+                for x in 0..c.image_extent.width {
+                    let at = c.buffer_offset as usize + ((y * row + x) * 4) as usize;
+                    let texel = u32::from_le_bytes(buffer[at..at + 4].try_into().unwrap());
+                    let (ix, iy) = (c.image_offset.x as u32 + x, c.image_offset.y as u32 + y);
+                    let slot = &mut image[(iy * image_width + ix) as usize];
+                    assert_eq!(*slot, 0, "written twice");
+                    *slot = texel;
+                }
+            }
+        }
+        let buffer: Vec<u8> = (1..=16 + 12 * 7 * 4)
+            .map(|i| (i * 37 % 251) as u8 + 1)
+            .collect();
+        for x in 0..4 {
+            for width in 1..=12 {
+                let r = ImageRegion {
+                    mip: 1,
+                    x,
+                    y: 3,
+                    width,
+                    height: 7,
+                };
+                let whole = image_copy(16, &r);
+                let (first, rest) = narrow_copies(whole, 4);
+                let mut want = vec![0u32; 16 * 10];
+                run(&mut want, 16, &buffer, &whole);
+                let mut got = vec![0u32; 16 * 10];
+                for c in std::iter::once(first).chain(rest) {
+                    assert!(c.image_offset.x % 2 != 0 || c.image_extent.width == 1);
+                    assert_eq!(c.image_subresource.mip_level, 1);
+                    run(&mut got, 16, &buffer, &c);
+                }
+                assert_eq!(got, want, "x {x}, width {width}");
+            }
+        }
+        // An empty region (no texel size known) stays as it is.
+        let empty = image_copy(0, &ImageRegion::default());
+        assert!(narrow_copies(empty, 0).1.is_none());
     }
 
     #[test]

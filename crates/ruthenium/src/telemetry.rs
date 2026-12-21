@@ -1055,6 +1055,7 @@ pub fn adapter_report(
             "api": ruthenium_gpu::version_string(caps.api_version),
             "unified_memory": caps.unified_memory,
             "max_image_dimension_2d": caps.max_image_dimension_2d,
+            "split_image_copies": caps.split_image_copies,
             "max_memory_allocations": caps.max_memory_allocations,
             "timestamp_bits": caps.timestamp_bits,
             "transfer_family": caps.transfer_family,

@@ -205,6 +205,9 @@ pub struct Options {
     /// Make the texture table of this kind of descriptor set only (default: ordinary
     /// sets, update-after-bind when that gives a larger table).
     pub texture_table: Option<TextureTablePath>,
+    /// Record every image upload as copies no driver widens, or as it is (default: by
+    /// the driver).
+    pub split_image_copies: Option<bool>,
     /// Development: fill, reload and read back the texture table every frame (run it
     /// under validation); a wrong slot fails the run.
     pub exercise_textures: bool,
@@ -423,6 +426,7 @@ impl Options {
             screenshot_resize: None,
             texture_slots: None,
             texture_table: None,
+            split_image_copies: None,
             exercise_textures: false,
             exercise_colour: false,
             exercise_terrain: false,
@@ -775,6 +779,15 @@ impl Options {
                                 "--texture-table: not auto, ordinary, update-after-bind or fixed: {v}"
                             ));
                         }
+                    };
+                }
+                "--image-copies" => {
+                    let v = value("auto, split or whole")?;
+                    o.split_image_copies = match v.as_str() {
+                        "auto" => None,
+                        "split" => Some(true),
+                        "whole" => Some(false),
+                        _ => return Err(format!("--image-copies: not auto, split or whole: {v}")),
                     };
                 }
                 "--exercise-textures" => o.exercise_textures = true,
@@ -1535,6 +1548,7 @@ fn run_inner(
             pretend_srgb: opts.pretend_srgb,
             texture_slots: opts.texture_slots,
             texture_table: opts.texture_table,
+            split_image_copies: opts.split_image_copies,
         },
     )
     .map_err(crate::cannot_draw::CannotDraw::gpu)?;
@@ -3056,6 +3070,22 @@ fn run_inner(
             deferred,
             transferred
         );
+        if c.texture_mismatches > 0 {
+            let kind = |x: usize, w: usize| {
+                format!(
+                    "{} ({} wrong)",
+                    c.rect_kinds[x][w], c.wrong_rect_kinds[x][w]
+                )
+            };
+            eprintln!(
+                "[ruthenium] upload check, rectangles by x and width: even and even {}, even and odd {}, odd and even {}, odd and odd {}; {} wrong texels outside their round's rectangles",
+                kind(1, 1),
+                kind(1, 0),
+                kind(0, 1),
+                kind(0, 0),
+                c.wrong_texels_elsewhere
+            );
+        }
         failed |= c.mismatches > 0
             || c.chunks == 0
             || c.texture_mismatches > 0

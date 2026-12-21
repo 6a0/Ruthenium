@@ -104,6 +104,12 @@ pub struct UploadCheckReport {
     pub orphans: u64,
     /// `Arrival::NextFrame` textures that were not ready in the next frame.
     pub late_textures: u64,
+    /// The rectangles written, by whether their x and their width are even
+    /// (`[x even][width even]`), and those of them a read-back found wrong texels in.
+    pub rect_kinds: [[u64; 2]; 2],
+    pub wrong_rect_kinds: [[u64; 2]; 2],
+    /// Wrong texels no rectangle of their round covers.
+    pub wrong_texels_elsewhere: u64,
 }
 
 impl UploadCheckReport {
@@ -130,6 +136,10 @@ pub struct UploadCheck {
     tex_mirror: Vec<u8>,
     /// Update data, rectangles one after another.
     tex_scratch: Vec<u8>,
+    /// What the texture held before the rectangles of this round, and those rectangles
+    /// in the order they were written (none: its first upload).
+    tex_before: Vec<u8>,
+    tex_round: Vec<ImageRegion>,
     tex_readback: Option<Buffer>,
 }
 
@@ -197,6 +207,8 @@ impl UploadCheck {
             tex: TexState::None,
             tex_mirror: vec![0; TEX_BYTES],
             tex_scratch: vec![0; TEX_BYTES],
+            tex_before: vec![0; TEX_BYTES],
+            tex_round: Vec::with_capacity(2 * MAX_RECTS),
             tex_readback: Some(tex_readback),
         })
     }
@@ -365,6 +377,7 @@ impl UploadCheck {
                     self.tex_mirror[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
                 }
                 // Now and then, a texture destroyed before its upload arrives.
+                self.tex_round.clear();
                 let orphan = self.next().is_multiple_of(4);
                 // Half of them must show in the next frame.
                 let next_frame = self.next().is_multiple_of(2);
@@ -420,13 +433,10 @@ impl UploadCheck {
                 // nothing else writes.
                 let got = unsafe { std::slice::from_raw_parts(mapped, TEX_BYTES) };
                 if got != &self.tex_mirror[..] {
-                    if self.report.texture_mismatches < PRINTED {
-                        let at = got.iter().zip(&self.tex_mirror).position(|(a, b)| a != b);
-                        eprintln!(
-                            "[upload-check] texture {id:?} read back in frame {frame} differs (first at byte {at:?})"
-                        );
-                    }
+                    self.texture_differs(id, frame, got);
                     self.report.texture_mismatches += 1;
+                    // Judge the next rounds by what they write, not by this one again.
+                    self.tex_mirror.copy_from_slice(got);
                 }
                 self.report.textures += 1;
                 if self.next().is_multiple_of(16) {
@@ -437,6 +447,8 @@ impl UploadCheck {
                 }
             }
             TexState::Updating(id) => {
+                self.tex_before.copy_from_slice(&self.tex_mirror);
+                self.tex_round.clear();
                 // One or two update calls in the same frame, 1-4 rectangles each.
                 let calls = 1 + (self.next() % 2) as usize;
                 let mut staged = false;
@@ -510,9 +522,91 @@ impl UploadCheck {
                 let dst = base + (r.y as usize + y) * row + r.x as usize * 4;
                 self.tex_mirror[dst..dst + w].copy_from_slice(&data[y * w..y * w + w]);
             }
+            self.report.rect_kinds[usize::from(r.x % 2 == 0)][usize::from(r.width % 2 == 0)] += 1;
+            self.tex_round.push(*r);
         }
         self.report.texture_rects += count as u64;
         Ok(())
+    }
+
+    /// Says where a read-back differs from what the texture should hold, and which of
+    /// the round's rectangles wrote those texels.
+    fn texture_differs(&mut self, id: TextureId, frame: u64, got: &[u8]) {
+        let printed = self.report.texture_mismatches < PRINTED;
+        let texel = |bytes: &[u8], at: usize| -> [u8; 4] {
+            [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]
+        };
+        // Per rectangle of the round: its wrong texels, how many of them still hold what
+        // was there before, and the first one (its index in the rectangle's data, what it
+        // should be, what it is).
+        let mut wrong = vec![(0u32, 0u32, None::<(u32, [u8; 4], [u8; 4])>); self.tex_round.len()];
+        let mut elsewhere = 0u32;
+        let mut first_elsewhere = None;
+        for mip in 0..TEX_MIPS {
+            let (w, h) = (TEX_WIDTH >> mip, TEX_HEIGHT >> mip);
+            for y in 0..h {
+                for x in 0..w {
+                    let at = TEX_OFFSETS[mip as usize] + ((y * w + x) * 4) as usize;
+                    let (is, should) = (texel(got, at), texel(&self.tex_mirror, at));
+                    if is == should {
+                        continue;
+                    }
+                    let writer = self.tex_round.iter().rposition(|r| {
+                        r.mip == mip
+                            && (r.x..r.x + r.width).contains(&x)
+                            && (r.y..r.y + r.height).contains(&y)
+                    });
+                    match writer {
+                        Some(i) => {
+                            let r = &self.tex_round[i];
+                            wrong[i].0 += 1;
+                            wrong[i].1 += u32::from(is == texel(&self.tex_before, at));
+                            wrong[i]
+                                .2
+                                .get_or_insert(((y - r.y) * r.width + x - r.x, should, is));
+                        }
+                        None => {
+                            elsewhere += 1;
+                            first_elsewhere.get_or_insert((mip, x, y, should, is));
+                        }
+                    }
+                }
+            }
+        }
+        self.report.wrong_texels_elsewhere += u64::from(elsewhere);
+        if printed {
+            eprintln!(
+                "[upload-check] texture {id:?} read back in frame {frame} differs, after {}",
+                match self.tex_round.len() {
+                    0 => "its first upload".to_owned(),
+                    n => format!("{n} rectangle(s)"),
+                }
+            );
+        }
+        for (i, (r, (texels, unwritten, first))) in self.tex_round.iter().zip(&wrong).enumerate() {
+            let Some((index, should, is)) = first else {
+                continue;
+            };
+            self.report.wrong_rect_kinds[usize::from(r.x % 2 == 0)]
+                [usize::from(r.width % 2 == 0)] += 1;
+            if printed {
+                eprintln!(
+                    "[upload-check]   rectangle {i}: level {} x {} y {} {}x{}: {texels} of its texels wrong ({unwritten} still as before it), first its texel {index} (column {}, row {}): {is:?} for {should:?}",
+                    r.mip,
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    index % r.width,
+                    index / r.width,
+                );
+            }
+        }
+        if printed && let Some((mip, x, y, should, is)) = first_elsewhere {
+            eprintln!(
+                "[upload-check]   {elsewhere} wrong texel(s) no rectangle of this round wrote, first level {mip} x {x} y {y}: {is:?} for {should:?}"
+            );
+        }
     }
 
     /// Records a copy of every mip level of the texture into the readback buffer.
