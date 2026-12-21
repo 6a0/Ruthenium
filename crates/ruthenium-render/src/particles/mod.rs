@@ -258,6 +258,12 @@ impl ParticleRenderer {
         self.active_block_animated
     }
 
+    /// The session is over: what was written goes, and the buffers it was drawn from.
+    pub fn forget_level(&mut self) {
+        self.forget();
+        self.gpu_buf = CachedParticleBuf::default();
+    }
+
     /// What was written is of other pictures or another level: written again.
     fn forget(&mut self) {
         self.built = None;

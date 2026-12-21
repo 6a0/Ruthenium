@@ -2618,12 +2618,6 @@ struct CachedGlyphBuf {
 }
 
 impl CachedGlyphBuf {
-    fn invalidate(&mut self) {
-        for slot in self.slots.iter_mut().flatten() {
-            slot.key = (0, 0, 0);
-        }
-    }
-
     fn ensure(
         &mut self,
         gpu: &Arc<Gpu>,
@@ -2681,12 +2675,6 @@ struct CachedPlanBuf {
 }
 
 impl CachedPlanBuf {
-    fn invalidate(&mut self) {
-        for slot in self.slots.iter_mut().flatten() {
-            slot.key = (0, 0);
-        }
-    }
-
     fn ensure(
         &mut self,
         gpu: &Arc<Gpu>,
@@ -4985,17 +4973,6 @@ impl BlockEntityRenderer {
         self.villager_hats = assets.villager_hats.into_iter().collect();
         self.villager_clothes_cache.clear();
         self.mob_cache.clear_textures();
-        self.entity_tick.invalidate();
-        self.cached_item_frames.clear();
-        self.cached_dropped_items.clear();
-        self.cached_stands.clear();
-        self.entity_shadows.clear();
-        self.name_rank_count = 0;
-        self.name_rank_gen = 0;
-        self.name_stable_ids.clear();
-        self.display_bg_rank.clear();
-        self.display_bg_in_ids.clear();
-        self.display_bg_perm.clear();
         self.chests = p.chests;
         self.shulkers = p.shulkers;
         self.skulls = p.skulls;
@@ -5038,8 +5015,15 @@ impl BlockEntityRenderer {
         self.trim_keys.clear();
         self.trim_keys_rev = self.trims.revision();
         self.worn.clear();
+        self.forget_level();
+    }
+
+    /// Forgets what is kept of a level's entities and block entities, and the buffers
+    /// they were drawn from: the session is over, or their pictures are others now.
+    pub fn forget_level(&mut self) {
         self.section_cache.clear();
         self.patterns.clear();
+        self.heads.clear();
         self.signs.clear();
         self.sign_arena.clear();
         self.sign_rev = self.sign_rev.wrapping_add(1);
@@ -5050,15 +5034,27 @@ impl BlockEntityRenderer {
         self.player_cache_by_id.clear();
         self.player_cache_rev = self.player_cache_rev.wrapping_add(1);
         self.player_tick.invalidate();
+        self.entity_tick.invalidate();
         self.player_plan.invalidate();
-        self.player_plan_buf.invalidate();
+        self.player_plan_buf = CachedPlanBuf::default();
         self.block_plan.invalidate();
+        self.name_rank_count = 0;
+        self.name_rank_gen = 0;
+        self.name_stable_ids.clear();
+        self.display_bg_rank.clear();
+        self.display_bg_in_ids.clear();
+        self.display_bg_perm.clear();
+        self.cached_item_frames.clear();
+        self.cached_dropped_items.clear();
+        self.cached_stands.clear();
+        self.entity_shadows.clear();
+        self.tumbles.clear();
         self.display_laid.clear();
         self.display_laid_arena.clear();
         self.display_rev = self.display_rev.wrapping_add(1);
-        self.sign_glyph_buf.invalidate();
-        self.name_glyph_buf.invalidate();
-        self.display_glyph_buf.invalidate();
+        self.sign_glyph_buf = CachedGlyphBuf::default();
+        self.name_glyph_buf = CachedGlyphBuf::default();
+        self.display_glyph_buf = CachedGlyphBuf::default();
         self.name_runs.clear();
         self.display_texts.clear();
         self.maps.forget_marks();

@@ -2569,6 +2569,22 @@ impl Hud {
         }
     }
 
+    /// Lets go of the images drawn ahead of the window's (the hotbar's items, the space
+    /// look's modules, as large as the window): the menus have no HUD. The next world's
+    /// frames make them again.
+    pub fn drop_targets(
+        &mut self,
+        textures: &mut TextureTable,
+        retired_depths: &mut Vec<(u64, DepthTarget)>,
+        last_frame: u64,
+    ) {
+        self.drop_hotbar_atlas(textures, retired_depths, last_frame);
+        if let Some(old) = self.space_cache.take() {
+            textures.destroy(old.target);
+        }
+        self.hud_cache_key = None;
+    }
+
     /// Re-bakes cached static hotbar items into the persistent off-screen atlas whenever
     /// any cached slot changed. No-op on steady frames.
     pub fn bake_hotbar_atlas(

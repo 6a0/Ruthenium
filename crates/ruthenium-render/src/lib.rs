@@ -2635,12 +2635,31 @@ impl Renderer {
         self.worlds_cleared
     }
 
-    /// Forgets every section's mesh: the session they were of has ended. The assets
+    /// Forgets every section's mesh, what was kept of the entities and block entities,
+    /// and the images only a world needs: the session they were of has ended. The assets
     /// stay for the next one.
     pub fn clear_world(&mut self) {
         self.worlds_cleared += 1;
         if let Some(w) = &mut self.world {
             w.clear(&mut self.uploads, self.last_frame);
+        }
+        if let Some(b) = &mut self.block_entities {
+            b.forget_level();
+        }
+        if let Some(p) = &mut self.particles {
+            p.forget_level();
+        }
+        if let Some(h) = &mut self.hud {
+            // (No frame is being made: the last one may still read them.)
+            h.drop_targets(
+                &mut self.textures,
+                &mut self.retired_depths,
+                self.last_frame + 1,
+            );
+        }
+        // As large as the window, and the menus draw without one.
+        if let Some(old) = self.depth.take() {
+            self.retired_depths.push((self.last_frame, old));
         }
     }
 
