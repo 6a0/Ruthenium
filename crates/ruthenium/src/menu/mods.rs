@@ -2597,6 +2597,7 @@ impl Menu {
         // skip `HudCtx` construction, `lay_out`, `space_layer`, `LineCache`, and per-frame
         // `PlaytimeBook` map lookups (ticking periodic playtime saves at 1 Hz instead).
         if !view.editing && !self.mods.sync_cache.any_custom_hud {
+            self.mods.server_icon.rest(renderer);
             if !self.leaving
                 && self.mods.playtime_poll_at.is_none_or(|t| {
                     now.saturating_duration_since(t) >= std::time::Duration::from_secs(1)
@@ -2678,11 +2679,7 @@ impl Menu {
             &self.connected_to,
             self.transferred,
         );
-        let pixels = if want_icon {
-            ruthenium_mods::server_icon_pixels(&self.mods.profile, view.px)
-        } else {
-            0
-        };
+        let pixels = ruthenium_mods::server_icon_pixels(&self.mods.profile, view.px);
         let server_icon = self
             .mods
             .server_icon
