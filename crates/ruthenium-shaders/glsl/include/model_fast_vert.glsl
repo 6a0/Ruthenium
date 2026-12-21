@@ -9,8 +9,9 @@
 //   MIXED_TEX   - emit per-instance texture index instead of using uniform pc.texture
 //   HAS_GLINT   - compute and emit glint UV + strength (with uniform pc.glint_texture)
 //   MODEL_NOFOG - omit per-vertex fog math and emit vec2 v_uv instead of vec3 v_uv_fog
-//   PLAN_SSBO   - read 16-byte PlayerPlanPart from binding 1 (`a_plan`) and fetch 48-byte
-//                 limb Affine + 4-byte packed_light from `frame_words` (full fog supported)
+//   PLAN_SSBO   - read 16-byte PlayerPlanPart from binding 1 (`a_plan`, `a_plan_colour`)
+//                 and fetch 48-byte limb Affine + 4-byte packed_light from `frame_words`
+//                 (full fog supported)
 
 #include "push.glsl"
 #include "textures.glsl"
@@ -45,6 +46,8 @@ layout(location = 2) in vec4 a_normal;
 //   z: colour (packed RGBA8)
 //   w: texture (TextureId)
 layout(location = 3) in uvec4 a_plan;
+// The colour word's four bytes (red, green, blue, alpha), as the vertex fetch reads them.
+layout(location = 4) in vec4 a_plan_colour;
 #else
 // Per-instance 64-byte MODEL_PART attributes fetched once per instance via binding 1
 // (replaces 15 scalar SSBO loads per vertex).
@@ -52,6 +55,8 @@ layout(location = 3) in vec4 a_row0;
 layout(location = 4) in vec4 a_row1;
 layout(location = 5) in vec4 a_row2;
 layout(location = 6) in uvec4 a_meta; // x: packed_light, y: colour, z: texture, w: overlay
+// The colour word's four bytes (red, green, blue, alpha), as the vertex fetch reads them.
+layout(location = 7) in vec4 a_colour;
 #endif
 
 layout(location = 0) flat out vec4 v_color;
@@ -152,14 +157,14 @@ void main() {
     uint player_idx = a_plan.y & 0xFFFFu;
     uint plan_flags = a_plan.y >> 16u;
     uint packed_light = frame_words[pc.lights_base + player_idx] | ((plan_flags & 2u) << 27u);
-    uint part_colour = a_plan.z;
+    vec4 part_colour = a_plan_colour;
     uint part_texture = a_plan.w;
 #else
     vec4 row0 = a_row0;
     vec4 row1 = a_row1;
     vec4 row2 = a_row2;
     uint packed_light = a_meta.x;
-    uint part_colour = a_meta.y;
+    vec4 part_colour = a_colour;
     uint part_texture = a_meta.z;
 #endif
     // The picture's word: its slot goes on to the fragment stage, and where it lies in
@@ -211,7 +216,10 @@ void main() {
 
     // Low 24 bits hold the CPU-prefetched 16x16 lightmap RGB8 texel; high 8 bits hold flags.
     vec4 lit = vec4(unpackUnorm4x8(packed_light).rgb, 1.0);
-    vec4 color = unpackUnorm4x8(part_colour) * lit;
+    // The colour is an attribute of its own, not unpacked from the record's second word:
+    // Mesa's vertex compiler for Intel Gen7 (HD 4000) unpacks an attribute's first word
+    // whichever is asked for, here the light, whose flags became the alpha.
+    vec4 color = part_colour * lit;
 
     uint light_flags = packed_light & (LIGHT_AS_BLOCK | LIGHT_UNSHADED);
 #ifdef PER_FACE

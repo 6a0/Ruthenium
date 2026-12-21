@@ -22,8 +22,8 @@ pub const PARTICLE_VERTEX: VertexInput = VertexInput {
             format: vk::Format::R32G32B32A32_SFLOAT,
         },
         VertexAttribute {
-            offset: 48,
-            format: vk::Format::R32G32B32A32_UINT,
+            offset: 56,
+            format: vk::Format::R32G32_UINT,
         },
         VertexAttribute {
             offset: 64,
@@ -37,6 +37,14 @@ pub const PARTICLE_VERTEX: VertexInput = VertexInput {
             offset: 96,
             format: vk::Format::R32G32_SFLOAT,
         },
+        VertexAttribute {
+            offset: 48,
+            format: vk::Format::R8G8B8A8_UNORM,
+        },
+        VertexAttribute {
+            offset: 52,
+            format: vk::Format::R8G8B8A8_UNORM,
+        },
     ],
     per_instance: true,
     instance_stride: 0,
@@ -45,16 +53,26 @@ pub const PARTICLE_VERTEX: VertexInput = VertexInput {
 
 /// Dual-binding vertex layout for `ModelPlan*` (`PLAN_SSBO`) pipelines: binding 0 carries
 /// the 24-byte mesh vertex (`a_position`, `a_uv`, `a_normal`), and binding 1 carries the
-/// 16-byte per-instance `PlayerPlanPart` (`uvec4 a_plan` at location 3).
+/// 16-byte per-instance `PlayerPlanPart` (`uvec4 a_plan` at location 3, and its colour
+/// word's bytes read as a colour, `a_plan_colour` at location 4).
 pub const MODEL_PLAN_VERTEX: VertexInput = VertexInput {
     stride: crate::block_entity::renderer::MODEL_VERTEX.stride,
     attributes: crate::block_entity::renderer::MODEL_VERTEX.attributes,
     per_instance: false,
     instance_stride: 16,
-    instance_attributes: &[VertexAttribute {
-        offset: 0,
-        format: vk::Format::R32G32B32A32_UINT,
-    }],
+    instance_attributes: &[
+        PLAN_PART,
+        VertexAttribute {
+            offset: 8,
+            format: vk::Format::R8G8B8A8_UNORM,
+        },
+    ],
+};
+
+/// A `PlayerPlanPart`'s four words.
+const PLAN_PART: VertexAttribute = VertexAttribute {
+    offset: 0,
+    format: vk::Format::R32G32B32A32_UINT,
 };
 
 /// [`MODEL_PLAN_VERTEX`] without the normal, which `model_plan_outline.vert` does not
@@ -64,7 +82,7 @@ pub const MODEL_PLAN_OUTLINE_VERTEX: VertexInput = VertexInput {
     attributes: crate::block_entity::renderer::MODEL_OUTLINE_VERTEX.attributes,
     per_instance: false,
     instance_stride: 16,
-    instance_attributes: MODEL_PLAN_VERTEX.instance_attributes,
+    instance_attributes: &[PLAN_PART],
 };
 
 /// Position-only vertex layout for `sky_flat.vert` reading from `SKY_VERTEX`'s 24-byte stride.
@@ -1919,6 +1937,82 @@ mod tests {
         }
         // Most of them declare the table.
         assert!(rewritten > shaders::ALL.len() / 2, "{rewritten} rewritten");
+    }
+
+    /// Mesa's vertex compiler for Intel Gen7 (HD 4000) gives `unpackUnorm4x8` and
+    /// `unpackSnorm4x8` the first word of a vertex attribute whichever word they are asked
+    /// for, so no vertex shader may unpack a later one: its bytes are an attribute instead.
+    #[test]
+    fn no_vertex_shader_unpacks_a_later_word_of_an_attribute() {
+        let mut unpacks = 0;
+        for s in shaders::ALL {
+            let words = s.words();
+            let (mut code, mut at) = (Vec::new(), 5);
+            while at < words.len() {
+                let len = (words[at] >> 16) as usize;
+                code.push((words[at] & 0xFFFF, &words[at + 1..at + len]));
+                at += len;
+            }
+            // OpEntryPoint, Vertex.
+            if !code.iter().any(|(op, i)| *op == 15 && i[0] == 0) {
+                continue;
+            }
+            let made = |id: u32| {
+                code.iter()
+                    .find(|(op, i)| matches!(op, 43 | 59 | 61 | 65 | 81 | 83 | 124) && i[1] == id)
+            };
+            // OpVariable, Input.
+            let is_input = |id| made(id).is_some_and(|(op, i)| *op == 59 && i[2] == 1);
+            for (op, i) in &code {
+                // OpExtInst: UnpackSnorm4x8, UnpackUnorm4x8.
+                if *op != 12 || !matches!(i[3], 63 | 64) {
+                    continue;
+                }
+                unpacks += 1;
+                let mut from = vec![i[4]];
+                let mut seen = Vec::new();
+                while let Some(id) = from.pop() {
+                    if seen.contains(&id) {
+                        continue;
+                    }
+                    seen.push(id);
+                    let Some((op, i)) = made(id) else {
+                        continue;
+                    };
+                    let word = match op {
+                        // OpLoad: of a component, or of a variable and what is stored there.
+                        61 => match made(i[2]) {
+                            Some((65, chain)) if is_input(chain[2]) => {
+                                // OpAccessChain by an OpConstant.
+                                made(chain[3]).map(|(_, c)| c[2])
+                            }
+                            _ => {
+                                let stored =
+                                    code.iter().filter(|(op, s)| *op == 62 && s[0] == i[2]);
+                                from.extend(stored.map(|(_, s)| s[1]));
+                                None
+                            }
+                        },
+                        // OpCompositeExtract, of an attribute loaded whole.
+                        81 => made(i[2])
+                            .filter(|(op, l)| *op == 61 && is_input(l[2]))
+                            .map(|_| i[3]),
+                        // OpCopyObject, OpBitcast.
+                        83 | 124 => {
+                            from.push(i[2]);
+                            None
+                        }
+                        _ => None,
+                    };
+                    assert!(
+                        word.is_none_or(|w| w == 0),
+                        "{} unpacks word {word:?} of an attribute",
+                        s.name
+                    );
+                }
+            }
+        }
+        assert!(unpacks > 10, "{unpacks} found");
     }
 
     #[test]

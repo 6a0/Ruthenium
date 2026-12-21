@@ -144,6 +144,11 @@ pub const MODEL_INSTANCED_VERTEX: VertexInput = VertexInput {
             offset: 48,
             format: vk::Format::R32G32B32A32_UINT,
         },
+        // `a_meta`'s second word again, its bytes read as a colour (`a_colour`).
+        VertexAttribute {
+            offset: 52,
+            format: vk::Format::R8G8B8A8_UNORM,
+        },
     ],
 };
 
