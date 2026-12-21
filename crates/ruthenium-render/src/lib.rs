@@ -946,6 +946,7 @@ impl Made {
     /// frame. `Ok(None)`: no picture, or one the GPU can't take, which is left out.
     /// `Err`: the upload ring or the texture table is full for now
     /// ([`ruthenium_gpu::Error::try_again`]).
+    #[track_caller]
     pub(crate) fn picture(
         &mut self,
         textures: &mut TextureTable,
@@ -1551,6 +1552,20 @@ impl Renderer {
                         error,
                         assets: None,
                     });
+                }
+                // A table full with nothing on its way out stays full: the new textures
+                // are made before the old ones go, so on a table of few slots (the fixed
+                // one) a world and its crowd leave no room for a second world's. What is
+                // made again when wanted makes room, and the next frames try again.
+                if let ruthenium_gpu::Error::TextureTableFull { retiring: 0, .. } = error
+                    && let Some(b) = &mut self.block_entities
+                {
+                    let gone = b.make_room(&mut self.textures);
+                    if gone > 0 {
+                        eprintln!(
+                            "[render] the texture table is full: {gone} skin textures let go of to make room for the world's new ones"
+                        );
+                    }
                 }
                 let assets = error.try_again().then(|| Box::new(assets));
                 return Err(WorldRefused { error, assets });
@@ -2918,6 +2933,12 @@ impl Renderer {
         self.textures.stats()
     }
 
+    /// The textures there are, counted by the code that made them
+    /// ([`TextureTable::census`]): what a full table is full of.
+    pub fn texture_census(&self) -> String {
+        self.textures.census()
+    }
+
     /// Whether there are clouds to draw: the last picture of them could be read.
     pub fn has_clouds(&self) -> bool {
         self.clouds.is_some()
@@ -2981,6 +3002,7 @@ impl Renderer {
     /// Creates a texture and stages its levels (see [`TextureTable::create_with`]). A
     /// full upload ring or texture table ([`ruthenium_gpu::Error::try_again`]) is an error
     /// the caller retries in a later frame.
+    #[track_caller]
     pub fn create_texture(
         &mut self,
         desc: TextureDesc,

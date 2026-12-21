@@ -246,6 +246,8 @@ struct Texture {
     /// that was published.
     generation: u32,
     replacement: Option<Replacement>,
+    /// The code that made it ([`TextureTable::census`]).
+    made_at: &'static std::panic::Location<'static>,
 }
 
 /// On the fixed table, a second copy of a frame's set for the passes into one render
@@ -437,7 +439,10 @@ impl TextureTable {
         };
         // Drop destroys whatever was created if a step fails.
         t.create_descriptors(capacity)?;
-        let missing = t.create_texture(TextureDesc::rgba8(MISSING_SIZE, MISSING_SIZE))?;
+        let missing = t.create_texture(
+            TextureDesc::rgba8(MISSING_SIZE, MISSING_SIZE),
+            std::panic::Location::caller(),
+        )?;
         t.textures.push(Some(missing));
         t.stats.count(1, 0);
         let pixels = missing_pixels();
@@ -617,6 +622,24 @@ impl TextureTable {
             .unwrap_or(false)
     }
 
+    /// The live textures counted by the code that made them and their size, most first:
+    /// what a full table is full of.
+    pub fn census(&self) -> String {
+        let mut by: std::collections::BTreeMap<(&str, u32, u32, u32), u32> = Default::default();
+        for t in self.textures.iter().flatten() {
+            let file = t.made_at.file();
+            let file = file.rsplit_once("/src/").map_or(file, |(_, f)| f);
+            *by.entry((file, t.made_at.line(), t.desc.width, t.desc.height))
+                .or_default() += 1;
+        }
+        let mut by: Vec<_> = by.into_iter().collect();
+        by.sort_by_key(|&(key, count)| (std::cmp::Reverse(count), key));
+        by.iter()
+            .map(|((file, line, w, h), count)| format!("{count} of {w}x{h} from {file}:{line}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// A free slot, or why there is none.
     fn take_slot(&mut self) -> Result<u32, Error> {
         match self.slots.take() {
@@ -633,6 +656,7 @@ impl TextureTable {
                         "[gpu] the texture table is full ({} slots, {} of them being freed): new textures wait for a slot",
                         self.slots.capacity, self.stats.retiring
                     );
+                    eprintln!("[gpu] its textures by what made them: {}", self.census());
                 }
                 self.stats.refused += 1;
                 Err(Error::TextureTableFull {
@@ -643,7 +667,11 @@ impl TextureTable {
         }
     }
 
-    fn create_texture(&self, desc: TextureDesc) -> Result<Texture, Error> {
+    fn create_texture(
+        &self,
+        desc: TextureDesc,
+        made_at: &'static std::panic::Location<'static>,
+    ) -> Result<Texture, Error> {
         desc.check(self.gpu.caps().max_image_dimension_2d)
             .map_err(Error::Unsupported)?;
         let image = Image::new_sampled(&self.gpu, desc.format, desc.extent(), desc.mip_levels)?;
@@ -654,6 +682,7 @@ impl TextureTable {
             target: false,
             generation: 0,
             replacement: None,
+            made_at,
         })
     }
 
@@ -661,12 +690,14 @@ impl TextureTable {
     /// missing texture.
     ///
     /// With every slot taken this is [`Error::TextureTableFull`], and nothing was created.
+    #[track_caller]
     pub fn create(&mut self, desc: TextureDesc) -> Result<TextureId, Error> {
+        let made_at = std::panic::Location::caller();
         desc.check(self.gpu.caps().max_image_dimension_2d)
             .map_err(Error::Unsupported)?;
         // The slot first: a full table costs no image.
         let i = self.take_slot()?;
-        match self.create_texture(desc) {
+        match self.create_texture(desc, made_at) {
             Ok(texture) => {
                 self.textures[i as usize] = Some(texture);
                 Ok(TextureId(i))
@@ -683,11 +714,13 @@ impl TextureTable {
     /// to: one mip level, undefined until its first pass
     /// ([`crate::Encoder::texture_pass`], which leaves it ready for sampling). Its slot
     /// shows it from the next frame begun, so draw into it before sampling it.
+    #[track_caller]
     pub fn create_target(
         &mut self,
         format: vk::Format,
         extent: vk::Extent2D,
     ) -> Result<TextureId, Error> {
+        let made_at = std::panic::Location::caller();
         let desc = TextureDesc {
             width: extent.width,
             height: extent.height,
@@ -719,6 +752,7 @@ impl TextureTable {
             target: true,
             generation: 0,
             replacement: None,
+            made_at,
         });
         for p in &mut self.pending {
             p.push((i, view));
@@ -920,7 +954,8 @@ impl TextureTable {
         if !matches!(t.state, State::Ready) || t.replacement.is_some() {
             return Err(Error::Upload(UploadError::NotReady));
         }
-        let next = self.create_texture(desc)?;
+        let made_at = t.made_at;
+        let next = self.create_texture(desc, made_at)?;
         let dst = ImageDst {
             image: next.image.raw,
             format: desc.format,
@@ -1034,6 +1069,7 @@ impl TextureTable {
     }
 
     /// Creates a texture and stages its contents.
+    #[track_caller]
     pub fn create_with(
         &mut self,
         upload: &mut UploadRing,

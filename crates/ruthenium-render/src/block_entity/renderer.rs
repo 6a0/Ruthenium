@@ -4526,7 +4526,15 @@ impl BlockEntityRenderer {
             sign_rev: 1,
             sign_glyph_buf: CachedGlyphBuf::default(),
             heads: FastMap::default(),
-            skins: Skins::new(p.default_skins),
+            skins: {
+                let mut skins = Skins::new(p.default_skins);
+                if fixed_table {
+                    // A third of the table at most: a crowd's skins leave room for the
+                    // rest (a lobby's world, HUD and menus took 44 of 128 slots).
+                    skins.set_budget(gpu.caps().texture_slots as usize / 3);
+                }
+                skins
+            },
             names: FastMap::default(),
             named_arena: Vec::new(),
             named_rev: 1,
@@ -5000,6 +5008,12 @@ impl BlockEntityRenderer {
         self.maps.forget_marks();
         self.maps.clear_runs();
         self.runs.clear();
+    }
+
+    /// Lets go of textures that are made again when next wanted (the skins and capes), to
+    /// make room in a full texture table, and says how many.
+    pub(crate) fn make_room(&mut self, textures: &mut TextureTable) -> usize {
+        self.skins.let_go(textures)
     }
 
     /// Gives the items' vertex pool its first page if `assets` have items and it has none

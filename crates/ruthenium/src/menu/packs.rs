@@ -650,6 +650,10 @@ impl Menu {
                     let now = Instant::now();
                     let mut retry = retry.unwrap_or_else(|| {
                         eprintln!("[ruthenium] the world's new assets wait for room: {e}");
+                        eprintln!(
+                            "[ruthenium] the table's textures by what made them: {}",
+                            renderer.texture_census()
+                        );
                         InstallRetry::new(now)
                     });
                     if retry.again(now) {

@@ -3134,6 +3134,12 @@ fn run_inner(
             n => format!("; {n} creations refused when full"),
         }
     );
+    if table.peak_taken * 2 >= table.capacity {
+        eprintln!(
+            "[ruthenium] its textures at the end, by what made them: {}",
+            renderer.texture_census()
+        );
+    }
     if let Some(c) = renderer.table_check() {
         eprintln!(
             "[ruthenium] texture table check ({} slots, {} sets): {} grids, {} slots compared, {} wrong; {} textures created, table full {} times{}, {} reloads, {} creations deferred while slots were freed, {} stuck",

@@ -13,6 +13,12 @@ use crate::sky::SkyImage;
 
 /// Skins kept on the GPU, with their capes: 48 KiB each at most.
 const KEPT: usize = 512;
+/// With a budget of textures ([`Skins::set_budget`]): a skin not wanted for this many
+/// frames gives its textures to one that waits for them.
+const UNWANTED: u64 = 120;
+/// Frames after [`Skins::let_go`] in which nothing is put on the GPU: what made room
+/// for a reload is not taken back before the reload has it.
+const HELD_BACK: u64 = 30;
 
 /// The default skins' pictures, in their order, below `textures/entity/player`.
 /// (A bit each in [`Skins::take_wanted_defaults`].)
@@ -265,6 +271,16 @@ pub(super) struct Skins {
     /// Monotonic revision bumped whenever `ptr_cache` is invalidated (defaults, reload,
     /// new skin staged, or LRU eviction).
     rev: u64,
+    /// Skin and cape textures there may be at once ([`Self::set_budget`]).
+    budget: usize,
+    /// The frame from which what is found is put on the GPU again ([`Self::let_go`]).
+    held_until: u64,
+}
+
+/// A picture that can be a texture: one whose bytes are its size's.
+fn whole(i: &Option<SkyImage>) -> Option<&SkyImage> {
+    i.as_ref()
+        .filter(|i| !i.rgba.is_empty() && i.rgba.len() == i.width as usize * i.height as usize * 4)
 }
 
 /// Whether any texel is neither clear (less than a tenth) nor whole.
@@ -288,7 +304,71 @@ impl Skins {
             frame: 0,
             ptr_cache: FastMap::default(),
             rev: 1,
+            budget: usize::MAX,
+            held_until: 0,
         }
+    }
+
+    /// Lets there be `textures` skin and cape textures at most, for a texture table of
+    /// few slots (the fixed one, where a crowd's skins would leave none for anything
+    /// else). Past that a skin that was found waits, its player in a default skin, until
+    /// one not wanted for [`UNWANTED`] frames is let go of.
+    pub fn set_budget(&mut self, textures: usize) {
+        self.budget = textures;
+        self.invalidate_ptr_cache();
+    }
+
+    /// With a budget every look is counted, so that it is known which skin has not been
+    /// wanted for longest: none is answered from the pointer cache or cached by a caller.
+    fn budgeted(&self) -> bool {
+        self.budget != usize::MAX
+    }
+
+    /// The skin and cape textures there are.
+    fn textures_kept(&self) -> usize {
+        self.entries
+            .values()
+            .map(|e| match e.state {
+                State::Kept { body, cape, .. } => {
+                    usize::from(body.is_some()) + usize::from(cape.is_some())
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// The skin with textures that has not been wanted for longest, if that is
+    /// [`UNWANTED`] frames or more.
+    fn unwanted(&self) -> Option<Wanted> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| {
+                e.used + UNWANTED <= self.frame
+                    && matches!(e.state, State::Kept { body, cape, .. } if body.is_some() || cape.is_some())
+            })
+            .min_by_key(|(s, e)| (e.used, s.0.id()))
+            .map(|(s, _)| Wanted(s.0.clone()))
+    }
+
+    /// Lets go of every skin's and cape's texture, to make room in a full texture table
+    /// (a resource reload makes the world's textures anew before the old ones go), and
+    /// says how many there were. The skins are asked for again by the next frame that
+    /// draws them, and put on the GPU once [`HELD_BACK`] frames have passed.
+    pub fn let_go(&mut self, textures: &mut TextureTable) -> usize {
+        let mut gone = 0;
+        self.entries.retain(|_, e| {
+            let State::Kept { body, cape, .. } = &e.state else {
+                return true;
+            };
+            for id in body.iter().map(|b| b.0).chain(*cape) {
+                textures.destroy(id);
+                gone += 1;
+            }
+            false
+        });
+        self.held_until = self.frame + HELD_BACK;
+        self.invalidate_ptr_cache();
+        gone
     }
 
     #[inline]
@@ -373,9 +453,17 @@ impl Skins {
     /// bursts), and lets go of what has not been wanted for longest if there are too many.
     pub fn stage(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {
         const MAX_SKINS_PER_FRAME: usize = 8;
-        if self.found {
+        // A skin wanted now that waits for the budget's room.
+        let mut waits = false;
+        if self.found && self.frame >= self.held_until {
             let mut later = false;
             let mut staged = 0usize;
+            let mut kept = if self.budgeted() {
+                self.textures_kept()
+            } else {
+                0
+            };
+            let (budget, frame) = (self.budget, self.frame);
             for (source, e) in &mut self.entries {
                 let State::Found(skin) = &e.state else {
                     continue;
@@ -384,11 +472,15 @@ impl Skins {
                     later = true;
                     break;
                 }
+                let needs = usize::from(whole(&skin.body).is_some())
+                    + usize::from(whole(&skin.cape).is_some());
+                if kept + needs > budget {
+                    waits |= e.used + 1 >= frame;
+                    later = true;
+                    continue;
+                }
                 let mut put = |i: &Option<SkyImage>| -> Result<Option<TextureId>, ()> {
-                    let Some(i) = i.as_ref().filter(|i| {
-                        !i.rgba.is_empty()
-                            && i.rgba.len() == i.width as usize * i.height as usize * 4
-                    }) else {
+                    let Some(i) = whole(i) else {
                         return Ok(None);
                     };
                     let desc = TextureDesc::rgba8(i.width, i.height);
@@ -417,8 +509,22 @@ impl Skins {
                     default: default_skin(skin.id.unwrap_or_else(|| source.0.id())),
                 };
                 staged += 1;
+                kept += needs;
             }
             self.found = later;
+            self.invalidate_ptr_cache();
+        }
+        // One that waits takes the room of the one nobody has wanted for a while.
+        if waits
+            && let Some(unwanted) = self.unwanted()
+            && let Some(Entry {
+                state: State::Kept { body, cape, .. },
+                ..
+            }) = self.entries.remove(&unwanted)
+        {
+            for id in body.map(|b| b.0).into_iter().chain(cape) {
+                textures.destroy(id);
+            }
             self.invalidate_ptr_cache();
         }
         for id in self.old.drain(..) {
@@ -472,6 +578,7 @@ impl Skins {
         // Fast path when well within the LRU cap: pointer hit avoids hashing/comparing
         // SkinSource URLs and properties for every visible player each frame.
         if self.entries.len() <= KEPT
+            && !self.budgeted()
             && let Some((_, look)) = self.ptr_cache.get(&ptr)
         {
             return Some((*look, true));
@@ -503,7 +610,7 @@ impl Skins {
                         opaque_inners: alpha.opaque_inners[v],
                     };
                     // Cache once every texture of this skin (body and optional cape) has arrived.
-                    let settled = cape.is_none() || cape_ready.is_some();
+                    let settled = (cape.is_none() || cape_ready.is_some()) && !self.budgeted();
                     if settled {
                         if self.ptr_cache.len() >= KEPT {
                             self.ptr_cache.clear();
@@ -677,6 +784,42 @@ mod tests {
         // An answer nobody waits for is dropped.
         s.found(&source(77), LoadedSkin::default());
         assert!(!s.found && !s.entries.contains_key(&Wanted(source(77))));
+    }
+
+    /// With a budget of textures every look counts, and the skin not wanted for longest
+    /// is the one that makes room, once that is a while.
+    #[test]
+    fn with_a_budget_the_skin_unwanted_for_longest_makes_room() {
+        let mut s = skins();
+        let ready = |_| true;
+        let kept = |cape: bool| State::Kept {
+            body: Some((TextureId::MISSING, SkinAlpha::CONSERVATIVE)),
+            cape: cape.then_some(TextureId::MISSING),
+            slim: None,
+            default: 0,
+        };
+        for (id, cape) in [(1, true), (2, false), (3, false)] {
+            s.look_by(&source(id), &ready);
+            s.entries.get_mut(&Wanted(source(id))).unwrap().state = kept(cape);
+        }
+        assert_eq!(s.textures_kept(), 4);
+        // Without a budget a settled look may be cached, and is answered by pointer.
+        let one = source(1);
+        assert!(s.look_by(&one, &ready).unwrap().1);
+        s.set_budget(4);
+        for _ in 0..UNWANTED {
+            s.begin();
+            // Looked at through the same pointer: counted all the same.
+            assert!(!s.look_by(&one, &ready).unwrap().1);
+            s.look_by(&source(3), &ready);
+            assert!(s.unwanted().is_none() || s.frame == UNWANTED);
+        }
+        assert_eq!(s.unwanted(), Some(Wanted(source(2))));
+        // One still asked for has no textures to give.
+        s.look_by(&source(4), &ready);
+        s.frame += 2 * UNWANTED;
+        s.entries.get_mut(&Wanted(source(2))).unwrap().used = s.frame;
+        assert_eq!(s.unwanted(), Some(Wanted(source(1))));
     }
 
     /// After a reload, profiles with pictures of their own in the packs are asked for
