@@ -53,6 +53,23 @@ pub use hud::{HudParams, HudStats, MenuItem};
 /// Frames a picture that can be made again goes undrawn before it may be let go of.
 pub(crate) const UNUSED_FRAMES: u64 = 600;
 
+/// Which screen [`Renderer::dialog_frame`] lays out: what it shows is made for it alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    Dialog,
+    Book,
+    Advancements,
+    /// The toasts, drawn from the GUI's sprites alone.
+    Toasts,
+}
+
+impl DialogKind {
+    /// Whether the in-world menu background lies behind it.
+    fn has_background(self) -> bool {
+        matches!(self, DialogKind::Dialog | DialogKind::Advancements)
+    }
+}
+
 /// What a dialog's or book's screen is laid out and drawn with ([`Renderer::dialog_frame`]).
 #[allow(missing_debug_implementations)]
 pub struct DialogFrame<'a> {
@@ -2691,13 +2708,22 @@ impl Renderer {
 
     /// Lets `f` lay out and fill a dialog's screen for this frame with the GUI's sprites
     /// and the game's font and language, once they are there (`None` before); it is
-    /// drawn over the HUD. Layers left empty draw nothing.
-    pub fn dialog_frame<R>(&mut self, f: impl FnOnce(Option<DialogFrame<'_>>) -> R) -> R {
+    /// drawn over the HUD. Layers left empty draw nothing. `screen` says what it is: the
+    /// textures other screens show stay `None`.
+    pub fn dialog_frame<R>(
+        &mut self,
+        screen: DialogKind,
+        f: impl FnOnce(Option<DialogFrame<'_>>) -> R,
+    ) -> R {
         let keys = self.key_bindings.clone();
         match (self.hud.as_mut(), self.block_entities.as_ref()) {
             (Some(hud), Some(models)) => {
-                let advancement_textures = hud.advancement_textures(&self.textures);
-                match hud.dialog_parts(&self.textures) {
+                let advancement_textures = if screen == DialogKind::Advancements {
+                    hud.advancement_textures(&self.textures)
+                } else {
+                    Default::default()
+                };
+                match hud.dialog_parts(screen, &self.textures) {
                     Some((sprites, layers, background, book_texture, nick)) => {
                         let lang = ruthenium_protocol::text::WithKeys {
                             lang: models.lang(),

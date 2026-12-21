@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use ruthenium_protocol::dialog::{self as d, AfterAction, ClickEvent, Dialog, Kind, Text};
 use ruthenium_protocol::text::{Active, HoverEvent};
+use ruthenium_render::DialogKind;
 use ruthenium_sim::command::CommandCheck;
 use ruthenium_sim::session::Session;
 use ruthenium_ui::hud::ChatTooltip;
@@ -900,7 +901,7 @@ impl Menu {
                 self.settings.settings.force_unicode_font,
             );
             let size = [gui.width as i32, gui.height as i32];
-            let outcomes = renderer.dialog_frame(|frame| {
+            let outcomes = renderer.dialog_frame(DialogKind::Book, |frame| {
                 let Some(mut f) = frame else {
                     return Vec::new();
                 };
@@ -911,7 +912,7 @@ impl Menu {
             }
             return;
         }
-        let outcomes = renderer.dialog_frame(|frame| match frame {
+        let outcomes = renderer.dialog_frame(DialogKind::Dialog, |frame| match frame {
             Some(mut f) => self.dialog_draw_frame(pixel_size, &mut f),
             None => {
                 self.dialogs.queued.clear();

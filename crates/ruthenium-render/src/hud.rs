@@ -23,6 +23,7 @@ use ruthenium_ui::hud::{
 };
 use ruthenium_ui::{GuiScale, NO_TEXTURE, Quad, Sprites};
 
+use crate::DialogKind;
 use crate::block_entity::avatar::InventoryPreview;
 use crate::block_entity::renderer::{
     AtlasItemResult, BlockEntityRenderer, GuiBanner, GuiItems, GuiPlayer,
@@ -2192,10 +2193,12 @@ impl Hud {
 
     /// What a dialog's or book's screen is drawn with, once the GUI atlas is there: its
     /// sprites, its layers to fill, the in-world menu background's texture, the book's
-    /// texture (`textures/gui/book.png`), and the active Nick Hider swap.
+    /// texture (`textures/gui/book.png`), and the active Nick Hider swap. Of the textures
+    /// only those `screen` shows: each is made when it is first asked for.
     #[allow(clippy::type_complexity)]
     pub fn dialog_parts(
         &mut self,
+        screen: DialogKind,
         textures: &TextureTable,
     ) -> Option<(
         &HudSprites,
@@ -2204,8 +2207,15 @@ impl Hud {
         Option<u32>,
         Option<&ruthenium_protocol::text::nick::NickSwap>,
     )> {
-        let background = self.container_texture(ruthenium_ui::hud::MENU_BACKGROUND, textures);
-        let book_texture = self.container_texture("book", textures);
+        let [background, book_texture] = [
+            (screen.has_background(), ruthenium_ui::hud::MENU_BACKGROUND),
+            (screen == DialogKind::Book, "book"),
+        ]
+        .map(|(shown, name)| {
+            shown
+                .then(|| self.container_texture(name, textures))
+                .flatten()
+        });
         let (_, sprites) = self.atlas.as_ref().filter(|a| textures.is_ready(a.0))?;
         Some((
             sprites,
