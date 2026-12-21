@@ -221,6 +221,7 @@ fn options(to: ServerAddress, transfer: Option<TransferState>) -> SessionOptions
         profile_keys: None,
         services_keys: None,
         server_packs: ServerPackSetup::default(),
+        drawn: false,
     }
 }
 

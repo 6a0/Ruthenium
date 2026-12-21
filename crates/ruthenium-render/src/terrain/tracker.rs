@@ -476,6 +476,12 @@ impl<M> Tracker<M> {
         self.sections.get(&key).and_then(|e| e.first_at)
     }
 
+    /// The level the sections are of ([`ruthenium_sim::scene::Terrain::epoch`]), as of
+    /// the last [`Self::sync`].
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Whether the section is of a loaded chunk.
     pub fn tracks(&self, key: SectionKey) -> bool {
         self.sections.contains_key(&key)

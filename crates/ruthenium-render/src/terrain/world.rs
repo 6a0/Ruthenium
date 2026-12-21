@@ -3955,6 +3955,18 @@ impl WorldRenderer {
             && self.lightmap.is_some_and(|l| textures.is_ready(l))
     }
 
+    /// Whether the section a block of level `epoch` is in has a result to draw (a mesh,
+    /// or the finding that it is air) and has faded in far enough to count as seen
+    /// (`LevelRenderer.isSectionCompiledAndVisible`). Not of a level the sections are
+    /// not of (yet, or any more).
+    pub fn section_shows(&self, epoch: u64, block: [i32; 3], now: Instant) -> bool {
+        self.tracker.epoch() == epoch
+            && self
+                .tracker
+                .meshed_since(block.map(|b| b >> 4))
+                .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY)
+    }
+
     /// Whether the initial world mesh queue has drained at least once since join/reload.
     pub fn initial_load_done(&self) -> bool {
         self.initial_load_done

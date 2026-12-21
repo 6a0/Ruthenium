@@ -970,6 +970,10 @@ pub struct Frame {
     pub has_outlines: bool,
     /// The level's stamp when the frame was made.
     pub terrain_stamp: u64,
+    /// The player does not count as loaded until the camera's section is seen drawn
+    /// ([`crate::level_load`]): which wait this is, for whoever draws the frame to
+    /// answer with ([`crate::session::Session::camera_section_shown`]). 0: none.
+    pub awaiting_section: u64,
 }
 
 /// The most entities a frame carries.
@@ -1055,6 +1059,7 @@ impl Frame {
             entities_dropped: 0,
             has_outlines: false,
             terrain_stamp: 0,
+            awaiting_section: 0,
         }
     }
 

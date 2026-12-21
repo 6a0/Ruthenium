@@ -1533,6 +1533,7 @@ fn run_inner(
     );
     joiner.set_sound(audio.handle());
     joiner.start_services_keys();
+    joiner.drawn = true;
     if let Some(code) = &opts.language {
         menu.set_language_for_run(code);
     }
@@ -2277,6 +2278,7 @@ fn run_inner(
                 crate::join::Joiner::new(game, ruthenium_prepare::default_cache_dir(&env));
             joiner.set_sound(audio.handle());
             joiner.start_services_keys();
+            joiner.drawn = true;
             menu.set_joiner(joiner);
             if let Some(mut engine) = audio.handle().lock() {
                 engine.music_start_with(menu.settings().sound.music_frequency);
@@ -2700,6 +2702,11 @@ fn run_inner(
                 .frames_mut()
                 .set_acquire_limit(ACQUIRE_TIMEOUT, Some(deadline));
         }
+        // A level that has just started waits to see the camera's section drawn.
+        let awaiting = world
+            .as_ref()
+            .filter(|w| w.frame.awaiting_section != 0)
+            .map(|w| (w.frame.awaiting_section, w.frame.epoch, w.camera.position));
         let world = world.as_ref().map(|w| WorldFrame {
             scene: &w.scene,
             camera: w.camera,
@@ -2712,6 +2719,12 @@ fn run_inner(
             covered: w.covered,
         });
         let report = renderer.render(&BACKGROUND, world, gui)?;
+        // (After the frame, which took the level in: `LevelRenderer.java:315-320`.)
+        if let Some((wait, epoch, position)) = awaiting
+            && renderer.camera_section_shows(epoch, position)
+        {
+            menu.camera_section_shown(wait);
+        }
         if let Some(dir) = &opts.screenshot_burst
             && opts.screenshot.is_none()
         {

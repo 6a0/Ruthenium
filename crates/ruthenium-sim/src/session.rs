@@ -146,6 +146,10 @@ pub struct SessionOptions {
     pub services_keys: Option<Arc<dyn crate::secure_chat::ServicesKeys>>,
     /// The server list's setting for the server's resource packs, and where they go.
     pub server_packs: ServerPackSetup,
+    /// The session's level is drawn: the player counts as loaded once the camera's
+    /// section is seen drawn ([`Session::camera_section_shown`]), as in vanilla. Without
+    /// it (nothing draws the level) the player's chunk having arrived is enough.
+    pub drawn: bool,
 }
 
 /// The prepared game's data movement uses.
@@ -753,6 +757,9 @@ pub struct Session {
     blocks: Option<Arc<Blocks>>,
     /// Client simulation ticks executed so far (lock-free, updated on the game thread).
     ticks: Arc<std::sync::atomic::AtomicU64>,
+    /// The last wait for the camera's section that was answered
+    /// ([`Session::camera_section_shown`]).
+    section_shown: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Turns kept for [`Session::camera`] at most (the oldest go first).
@@ -794,6 +801,7 @@ impl Session {
             options.services_keys,
             options.server_packs,
             cookies,
+            options.drawn,
         )
     }
 
@@ -814,6 +822,7 @@ impl Session {
             None,
             ServerPackSetup::default(),
             HashMap::new(),
+            false,
         )
         .expect("a detached session");
         (session, remote)
@@ -832,6 +841,7 @@ impl Session {
         services_keys: Option<Arc<dyn crate::secure_chat::ServicesKeys>>,
         server_packs: ServerPackSetup,
         cookies: HashMap<String, Vec<u8>>,
+        drawn: bool,
     ) -> std::io::Result<Session> {
         let handoff = Arc::new(Handoff::new(Limits::default()));
         let (publisher, scene) = Scene::new(DEFAULT_DIRTY_CAPACITY);
@@ -858,6 +868,8 @@ impl Session {
         let game_ticks = ticks.clone();
         let processed_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let game_frames = processed_frames.clone();
+        let section_shown = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let game_section_shown = section_shown.clone();
         let blocks = physics.as_ref().map(|p| p.blocks.clone());
         let thread = std::thread::Builder::new()
             .name("game".into())
@@ -880,6 +892,8 @@ impl Session {
                 game.advancements_shared = game_advancements;
                 game.ticks_counter = game_ticks;
                 game.frames_counter = game_frames;
+                game.drawn = drawn;
+                game.section_shown = game_section_shown;
                 game.run(&game_handoff);
             })?;
         Ok(Session {
@@ -903,7 +917,16 @@ impl Session {
             blocks,
             advancements,
             ticks,
+            section_shown,
         })
+    }
+
+    /// The camera's section was seen drawn in a frame that waited for it
+    /// ([`Frame::awaiting_section`], which is `wait`): the player counts as loaded from
+    /// the game thread's next tick (`LevelLoadTracker.getPlayerCompiledSectionCallback`).
+    pub fn camera_section_shown(&self, wait: u64) {
+        self.section_shown
+            .store(wait, std::sync::atomic::Ordering::Release);
     }
 
     /// What the chat screen's command suggestions read (`ClientSuggestionProvider`), once
@@ -1668,6 +1691,12 @@ struct Game {
     frames_counter: Arc<std::sync::atomic::AtomicU64>,
     ticks: u64,
     ticks_counter: Arc<std::sync::atomic::AtomicU64>,
+    /// The level is drawn ([`SessionOptions::drawn`]); the waits for the camera's
+    /// section so far, the last being the one under way if there is one (what its
+    /// frames carry, [`Frame::awaiting_section`]); and the last wait answered.
+    drawn: bool,
+    section_wait: u64,
+    section_shown: Arc<std::sync::atomic::AtomicU64>,
     started: Instant,
     /// Tests set the millisecond clock by hand.
     manual_ms: Option<i64>,
@@ -2070,6 +2099,9 @@ impl Game {
             frames_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ticks: 0,
             ticks_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            drawn: false,
+            section_wait: 0,
+            section_shown: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             started: Instant::now(),
             manual_ms: None,
             busy_until: None,
@@ -2767,6 +2799,12 @@ impl Game {
         let camera_entity = camera_state
             .entity
             .filter(|id| w.entities.get(*id).is_some_and(|e| !e.removed));
+        // Whoever draws this frame says when the camera's section shows.
+        let awaiting_section = if self.drawn && w.load.is_some_and(|l| l.waits_for_section()) {
+            self.section_wait
+        } else {
+            0
+        };
         let camera_distance = perspective::distance(w, camera_entity);
         let own_drawn = !camera_type.is_first_person() && camera_entity.is_none();
         let own = own_drawn.then(|| {
@@ -2840,6 +2878,7 @@ impl Game {
                     f.environment = w.environment.clone();
                 }
                 f.terrain_stamp = w.level.stamp();
+                f.awaiting_section = awaiting_section;
                 f.post_effects.clear();
                 f.post_effects
                     .extend(camera_state.requested().map(str::to_owned));
@@ -3841,12 +3880,28 @@ impl Game {
             self.creative.state.tick();
         }
         if let Some(load) = &mut w.load {
-            let (cx, cz) = w.player.chunk();
-            let chunk = w.level.has_chunk(cx, cz);
             // (`LivingEntity.isAlive`: in the level and with health left. A player who
             // logs in dead is sent no chunk before it respawns.)
             let alive = w.player.is_alive() && !w.player.is_dead_or_dying();
-            load.tick(now, chunk, w.player.spectator || !alive);
+            let (section_ready, outside) = if self.drawn {
+                // The camera's section is drawn, a frame of this wait showed
+                // (`playerSectionReady`); none is where the level has no blocks
+                // (`isOutsideBuildHeight` of the camera's block).
+                let shown = self
+                    .section_shown
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let y = w.player.eye_position()[1].floor() as i32;
+                let (min, height) = (w.level.min_y(), w.level.height());
+                (
+                    self.section_wait != 0 && shown == self.section_wait,
+                    y < min || y >= min + height,
+                )
+            } else {
+                // Nothing draws the level: the chunk having arrived stands in.
+                let (cx, cz) = w.player.chunk();
+                (w.level.has_chunk(cx, cz), false)
+            };
+            load.tick(now, section_ready, w.player.spectator || !alive || outside);
             if load.is_ready(now) {
                 w.load = None;
                 if !w.loaded {
@@ -4679,8 +4734,10 @@ impl Game {
                             self.hud_dirty = true;
                         }
                         GAME_EVENT_LEVEL_CHUNKS_LOAD_START => {
-                            if let Some(l) = &mut w.load {
-                                l.loading_packets_received();
+                            if let Some(l) = &mut w.load
+                                && l.loading_packets_received()
+                            {
+                                self.section_wait += 1;
                             }
                         }
                         _ => {
@@ -6710,6 +6767,82 @@ mod tests {
         assert_eq!(join(20.0), (false, false));
     }
 
+    /// A level that is drawn lets the player in once a frame of the wait has shown the
+    /// camera's section (`WaitingForPlayerChunk.isReady`, `playerSectionReady`): not for
+    /// its chunk alone, and not for the answer to another wait; at once where the camera
+    /// is outside the build height, where there is no section. Its frames say which wait
+    /// is on. A level nothing draws lets the player in with its chunk.
+    #[test]
+    fn a_drawn_level_waits_to_see_the_cameras_section() {
+        use std::sync::atomic::Ordering::Release;
+        let join = |drawn: bool, y: f64| {
+            let mut r = rig(None);
+            r.game.drawn = drawn;
+            r.packet(login());
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    r.packet(chunk(x, z));
+                }
+            }
+            r.packet(play::Clientbound::PlayerPosition(play::PlayerPosition {
+                id: 1,
+                position: [8.5, y, 8.5],
+                delta: [0.0; 3],
+                y_rot: 0.0,
+                x_rot: 0.0,
+                relatives: 0,
+            }));
+            r
+        };
+        let chunks_start = || play::Clientbound::GameEvent {
+            event: GAME_EVENT_LEVEL_CHUNKS_LOAD_START,
+            param: 0.0,
+        };
+        let loaded = |r: &Rig| {
+            let events: Vec<SessionEvent> = r.events.try_iter().collect();
+            events.iter().any(|e| matches!(e, SessionEvent::Loaded))
+        };
+        let mut r = join(true, 0.0);
+        // Before the server's word there is no wait to answer.
+        assert_eq!(r.frame(50).awaiting_section, 0);
+        r.packet(chunks_start());
+        assert_eq!(r.frame(50).awaiting_section, 1);
+        // The chunk is there, and nothing of it has been seen.
+        r.frame(50);
+        assert!(!loaded(&r));
+        r.game.section_shown.store(7, Release);
+        r.frame(50);
+        assert!(!loaded(&r));
+        r.game.section_shown.store(1, Release);
+        let f = r.frame(50);
+        assert!(loaded(&r));
+        assert_eq!(f.awaiting_section, 0);
+        // Another level is another wait, which the last answer does not end.
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(spawn(1, "minecraft:the_nether")),
+            data_to_keep: 0,
+        });
+        r.packet(chunks_start());
+        assert_eq!(r.frame(50).awaiting_section, 2);
+        r.frame(50);
+        assert!(!loaded(&r));
+        r.game.section_shown.store(2, Release);
+        r.frame(50);
+        assert!(loaded(&r));
+        // Above the level (the rig's overworld ends at 48) there is nothing to see.
+        let mut r = join(true, 100.0);
+        r.packet(chunks_start());
+        r.frame(50);
+        r.frame(50);
+        assert!(loaded(&r));
+        // Not drawn: the chunk stands in, and no frame asks.
+        let mut r = join(false, 0.0);
+        r.packet(chunks_start());
+        assert_eq!(r.frame(50).awaiting_section, 0);
+        r.frame(50);
+        assert!(loaded(&r));
+    }
+
     /// The tick that wakes the player closes the bed screen and reads the keys physically
     /// held (`Gui.tick`, `InBedChatScreen.onPlayerWokeUp`, `setScreen(null)`, then
     /// `grabMouse`'s `KeyMapping.setAll`, all before that tick's player:
@@ -7115,6 +7248,7 @@ mod tests {
             None,
             ServerPackSetup::default(),
             HashMap::new(),
+            false,
         )
         .unwrap();
         let sounds = crate::hits::HitSounds {
@@ -9652,6 +9786,7 @@ mod tests {
             None,
             ServerPackSetup::default(),
             HashMap::new(),
+            false,
         )
         .unwrap();
         assert!(session.camera().is_none());

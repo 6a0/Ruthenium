@@ -878,6 +878,9 @@ pub struct Joiner {
     sound: ruthenium_audio::SoundHandle,
     /// The options the server is told of at login (`Options.buildPlayerInformation`).
     pub information: ClientInformation,
+    /// The sessions' levels are drawn ([`SessionOptions::drawn`]): whoever draws them
+    /// answers their frames' waits for the camera's section.
+    pub drawn: bool,
     /// The signed-in profile's chat key pair, with the access token it is fetched with
     /// (kept across sessions, as vanilla keeps it for the game's run).
     #[cfg(not(feature = "dev-offline"))]
@@ -916,6 +919,7 @@ impl Joiner {
             cache_dir,
             sound: ruthenium_audio::SoundHandle::off(),
             information: ClientInformation::default(),
+            drawn: false,
             #[cfg(not(feature = "dev-offline"))]
             profile_keys: None,
             services_keys: None,
@@ -1217,6 +1221,7 @@ impl Joiner {
                 check: Arc::new(crate::resource_reload::is_loadable),
                 kept,
             },
+            drawn: self.drawn,
         })
         .map_err(|e| format!("couldn't start the connection: {e}"))
     }

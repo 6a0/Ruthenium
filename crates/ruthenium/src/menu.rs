@@ -1381,6 +1381,14 @@ impl Menu {
         Some(view)
     }
 
+    /// The camera's section was seen drawn in a frame of the session that waited for it
+    /// ([`Session::camera_section_shown`]).
+    pub fn camera_section_shown(&self, wait: u64) {
+        if let Some(s) = &self.session {
+            s.camera_section_shown(wait);
+        }
+    }
+
     /// Hands the world's drawing assets to the renderer once they are built (they
     /// start building when the first session starts) and the skins it asks for, and has
     /// it forget the meshes of a session that is over.

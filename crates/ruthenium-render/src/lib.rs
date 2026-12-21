@@ -2585,6 +2585,23 @@ impl Renderer {
         self.world.as_ref().is_some_and(|w| w.ready(&self.textures))
     }
 
+    /// Whether a camera at `position` in the level `epoch` is in a section that is
+    /// drawn: the world's draws have what they read, and that section has its mesh (or
+    /// is known to be air) and is a third faded in. What vanilla waits for before the
+    /// player counts as loaded into a level (`isSectionCompiledAndVisible` of the
+    /// camera's block, LevelRenderer.java:315-320).
+    pub fn camera_section_shows(&self, epoch: u64, position: [f64; 3]) -> bool {
+        self.depth.is_some()
+            && self.world.as_ref().is_some_and(|w| {
+                w.ready(&self.textures)
+                    && w.section_shows(
+                        epoch,
+                        position.map(|c| c.floor() as i32),
+                        std::time::Instant::now(),
+                    )
+            })
+    }
+
     /// Whether the initial world mesh queue has drained at least once since join/reload.
     pub fn world_initial_load_done(&self) -> bool {
         self.world
