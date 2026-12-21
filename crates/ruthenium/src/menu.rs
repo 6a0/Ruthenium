@@ -189,14 +189,30 @@ fn chip(status: &AccountStatus) -> String {
     }
 }
 
-/// The face of the account in use, on its way to the GPU.
+/// An account's face, on its way to the GPU.
 #[derive(Debug, Default)]
 enum FaceTexture {
     #[default]
     None,
-    /// Waiting for room in the upload ring.
+    /// Waiting for room in the upload ring, or for the menus that show it.
     Pending(Face),
-    Ready(TextureId),
+    Ready(TextureId, Face),
+}
+
+impl FaceTexture {
+    /// Nothing shows it for now: the texture to let go.
+    fn rest(&mut self) -> Option<TextureId> {
+        match std::mem::take(self) {
+            FaceTexture::Ready(t, face) => {
+                *self = FaceTexture::Pending(face);
+                Some(t)
+            }
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
 }
 
 /// The Accounts screen's line under the account in use.
@@ -507,6 +523,8 @@ pub struct Menu {
     screen: Screen,
     /// The server list, while it or one of its forms shows.
     servers: Option<Servers>,
+    /// The row of the list that was selected when a world took its place.
+    servers_selected: Option<usize>,
     servers_path: Option<PathBuf>,
     /// The settings, and the file they're kept in.
     settings: SettingsFile,
@@ -866,6 +884,7 @@ impl Menu {
             update: None,
             screen: Screen::Title,
             servers: None,
+            servers_selected: None,
             servers_path,
             settings,
             detected_quality_tier: None,
@@ -2957,7 +2976,7 @@ impl Menu {
         let scale = self.scale?;
         match (&mut self.screen, action) {
             (Screen::Title, Action::Multiplayer) => {
-                self.servers = Some(Servers::open(self.servers_path.clone(), scale, &self.fonts));
+                self.open_server_list(scale);
                 self.screen = Screen::Servers;
             }
             (Screen::Title, Action::Quit | Action::InstallUpdate) => return Some(action),
@@ -4022,13 +4041,14 @@ impl Menu {
     }
 
     /// Takes newly loaded faces, frees the ones no account needs any more, and uploads
-    /// the waiting ones; a replaced texture is destroyed.
-    fn upload_faces(&mut self, renderer: &mut Renderer) {
+    /// the waiting ones; a replaced texture is destroyed. In a world, where no menu shows
+    /// a face, none is on the GPU.
+    fn upload_faces(&mut self, renderer: &mut Renderer, in_world: bool) {
         let rev = self.accounts.revision();
         if self.faces_revision != Some(rev) {
             self.faces_revision = Some(rev);
             let free = |f: FaceTexture, renderer: &mut Renderer| {
-                if let FaceTexture::Ready(t) = f {
+                if let FaceTexture::Ready(t, _) = f {
                     renderer.destroy_texture(t);
                 }
             };
@@ -4052,6 +4072,15 @@ impl Menu {
                 }
             }
         }
+        if in_world {
+            for (_, f) in &mut self.faces {
+                if let Some(t) = f.rest() {
+                    renderer.destroy_texture(t);
+                    self.faces_pending = true;
+                }
+            }
+            return;
+        }
         if !self.faces_pending {
             return;
         }
@@ -4066,7 +4095,11 @@ impl Menu {
             };
             let levels: Vec<&[u8]> = face.levels.iter().map(Vec::as_slice).collect();
             match renderer.create_texture(desc, &levels, Arrival::NextFrame) {
-                Ok(t) => *f = FaceTexture::Ready(t),
+                Ok(t) => {
+                    if let FaceTexture::Pending(face) = std::mem::take(f) {
+                        *f = FaceTexture::Ready(t, face);
+                    }
+                }
                 // No room this frame: the rest wait too.
                 Err(e) if e.try_again() => {
                     any_pending = true;
@@ -4324,6 +4357,7 @@ impl Menu {
         }
         self.container_frame(renderer, pixel_size, window_size);
         let scene_frame = self.cached_scene_frame();
+        let in_world = scene_frame.is_some() && !self.leaving;
         self.game_mode_switcher_frame(renderer, scene_frame.as_deref());
         self.dialog_frame(renderer, pixel_size);
         self.advancement_frame(renderer, pixel_size, now);
@@ -4360,10 +4394,7 @@ impl Menu {
             .mouse
             .map(|(x, y)| scale.from_window(x, y, window_size, pixel_size));
         self.packs_frame(renderer, pointer, dt);
-        // Leaving the server list (Escape) has no renderer at hand: free its icons now.
-        if matches!(self.screen, Screen::Title)
-            && let Some(s) = self.servers.take()
-        {
+        if let Some(s) = self.servers_follow(in_world, scale) {
             s.close(renderer);
         }
         if let Some(s) = &mut self.servers {
@@ -4383,7 +4414,7 @@ impl Menu {
             );
         }
         self.sync_accounts();
-        self.upload_faces(renderer);
+        self.upload_faces(renderer, in_world);
         self.apply_motion();
         let dragging = self
             .settings_screen
@@ -4404,7 +4435,7 @@ impl Menu {
                 .iter()
                 .find(|(k, _)| k.as_ref() == skin)
                 .and_then(|(_, f)| match f {
-                    FaceTexture::Ready(t) if renderer.texture_ready(*t) => Some(t.index()),
+                    FaceTexture::Ready(t, _) if renderer.texture_ready(*t) => Some(t.index()),
                     _ => None,
                 })
         };
@@ -4781,8 +4812,47 @@ impl Menu {
 
     pub fn open_servers(&mut self, pixel_size: (u32, u32)) {
         let scale = self.layout(pixel_size);
-        self.servers = Some(Servers::open(self.servers_path.clone(), scale, &self.fonts));
+        self.open_server_list(scale);
         self.screen = Screen::Servers;
+    }
+
+    /// Reads the server list and pings its servers, the row selected that was when a
+    /// world took the list's place.
+    fn open_server_list(&mut self, scale: UiScale) {
+        if let Some(s) = &mut self.servers {
+            // (Left and opened again within a frame: its icons are still to be let go.)
+            s.refresh();
+            s.sync_rows(&self.fonts);
+            return;
+        }
+        let mut s = Servers::open(self.servers_path.clone(), scale, &self.fonts);
+        s.screen.select(self.servers_selected.take());
+        self.servers = Some(s);
+    }
+
+    /// The server list is there while it shows and while a screen may go back to it as
+    /// it was. In a world and on the title it goes, with an icon for every server, its
+    /// pings and its search of the local network; back from a world it is opened anew,
+    /// as vanilla's is. The list to close.
+    fn servers_follow(&mut self, in_world: bool, scale: UiScale) -> Option<Servers> {
+        match self.screen {
+            Screen::Title => {
+                self.servers_selected = None;
+                self.servers.take()
+            }
+            Screen::Servers => {
+                if self.servers.is_none() {
+                    self.open_server_list(scale);
+                }
+                None
+            }
+            _ if in_world => {
+                let s = self.servers.take()?;
+                self.servers_selected = s.selected().map(|(i, _)| i);
+                Some(s)
+            }
+            _ => None,
+        }
     }
 
     /// Development: opens a form over the server list (for screenshots): "add", "edit"
@@ -6552,6 +6622,70 @@ mod tests {
             ServerList::load(&path).servers[0].accepted_code_of_conduct,
             0
         );
+    }
+
+    /// In a world the server list and its icons are gone; back on the list it is read and
+    /// pinged anew with the same row selected, also when the list was never opened (a join
+    /// by address). The title lets it go for good.
+    #[test]
+    fn the_server_list_makes_way_for_a_world_and_comes_back() {
+        let (_tmp, dir) = temp("servers-follow");
+        let path = dir.join("servers.dat");
+        let mut list = ServerList::default();
+        for name in ["A", "B", "C"] {
+            list.add(ServerEntry::new(name, "127.0.0.1:1"), false);
+        }
+        list.save(&path).unwrap();
+        let mut m = Menu::new(
+            Some(path.clone()),
+            Accounts::disabled(),
+            SettingsFile::transient(),
+        );
+        let scale = m.layout((1600, 900));
+        m.open_servers((1600, 900));
+        m.select_server(1);
+        // Joining, it is kept: a Cancel goes back to it as it was.
+        m.connecting_form(NetStage::Connecting);
+        assert!(m.servers_follow(false, scale).is_none() && m.servers.is_some());
+        m.enter_game();
+        assert!(m.servers_follow(true, scale).is_some(), "to be closed");
+        assert!(m.servers.is_none());
+        for _ in 0..2 {
+            assert!(m.servers_follow(true, scale).is_none() && m.servers.is_none());
+        }
+        // The session wrote to the file meanwhile.
+        list.servers[2].name = "C2".into();
+        list.save(&path).unwrap();
+        m.leave();
+        assert!(m.servers_follow(true, scale).is_none());
+        let s = m.servers.as_ref().expect("the list again");
+        assert_eq!(s.selected().map(|(i, _)| i), Some(1));
+        assert_eq!(s.list.servers[2].name, "C2");
+        m.screen = Screen::Title;
+        assert!(m.servers_follow(false, scale).is_some() && m.servers.is_none());
+        m.screen = Screen::Servers;
+        assert!(m.servers_follow(false, scale).is_none());
+        assert_eq!(m.servers.as_ref().and_then(|s| s.screen.selected()), None);
+        // Opened over one still there, it is that one (its icons can't get lost).
+        m.select_server(2);
+        m.open_servers((1600, 900));
+        assert_eq!(
+            m.servers.as_ref().and_then(|s| s.screen.selected()),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_face_nothing_shows_waits_without_its_texture() {
+        let face = Face {
+            size: 1,
+            levels: vec![vec![9; 4]],
+        };
+        let mut f = FaceTexture::Ready(TextureId::MISSING, face.clone());
+        assert_eq!(f.rest(), Some(TextureId::MISSING));
+        assert!(matches!(&f, FaceTexture::Pending(kept) if *kept == face));
+        assert_eq!(f.rest(), None);
+        assert!(matches!(f, FaceTexture::Pending(_)));
     }
 
     #[test]
