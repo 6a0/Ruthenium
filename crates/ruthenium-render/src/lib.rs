@@ -1553,11 +1553,12 @@ impl Renderer {
                         assets: None,
                     });
                 }
-                // A table full with nothing on its way out stays full: the new textures
-                // are made before the old ones go, so on a table of few slots (the fixed
-                // one) a world and its crowd leave no room for a second world's. What is
-                // made again when wanted makes room, and the next frames try again.
-                if let ruthenium_gpu::Error::TextureTableFull { retiring: 0, .. } = error
+                // The new textures are made before the old ones go, so on a table of few
+                // slots (the fixed one) a world and what is in it can leave no room for
+                // a second world's. What is made again when wanted makes room, and the
+                // next frames try again. (Whatever is on its way out already: a slot or
+                // two being freed are not the room of a world.)
+                if let ruthenium_gpu::Error::TextureTableFull { .. } = error
                     && let Some(b) = &mut self.block_entities
                 {
                     let gone = b.make_room(&mut self.textures);
@@ -1851,11 +1852,7 @@ impl Renderer {
         }
         match &mut self.marks {
             Some(marks) => marks.replace_pictures(&mut self.textures, fresh.cracks),
-            None => {
-                for id in fresh.cracks.into_iter().flatten() {
-                    self.textures.destroy(id);
-                }
-            }
+            None => block_marks::destroy_stages(&mut self.textures, fresh.cracks),
         }
         if let Some(w) = &mut self.world {
             w.replace_assets(
@@ -2936,7 +2933,12 @@ impl Renderer {
     /// The textures there are, counted by the code that made them
     /// ([`TextureTable::census`]): what a full table is full of.
     pub fn texture_census(&self) -> String {
-        self.textures.census()
+        let pictures = self
+            .block_entities
+            .as_ref()
+            .map(|b| format!("; {}", b.pictures_census()))
+            .unwrap_or_default();
+        format!("{}{pictures}", self.textures.census())
     }
 
     /// Whether there are clouds to draw: the last picture of them could be read.

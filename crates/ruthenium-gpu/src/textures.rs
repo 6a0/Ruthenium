@@ -72,16 +72,78 @@ const MAX_HIDDEN_TARGETS: u32 = 64;
 const MISSING_SIZE: u32 = 16;
 const MISSING_COLORS: [[u8; 4]; 2] = [[0xF8, 0x00, 0xF8, 0xFF], [0x00, 0x00, 0x00, 0xFF]];
 
-/// A texture's index in the table, as shaders take it.
+/// A texture's index in the table, as shaders take it. It can also name one cell of a
+/// texture that is a page of small pictures ([`TextureId::cell`]): many pictures behind
+/// one slot, for the stages that read a picture's place from its word (`picture.glsl`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId(u32);
+
+/// The bits of a picture's word, as `glsl/include/picture.glsl` reads them: the slot,
+/// that only the upper half of the cell is the picture, the cell's number, and that it
+/// is a cell at all.
+const PICTURE_SLOT: u32 = 0x003F_FFFF;
+const PICTURE_HALF: u32 = 0x0040_0000;
+const PICTURE_CELL_SHIFT: u32 = 23;
+const PICTURE_CELL: u32 = 0x8000_0000;
+const _: () = assert!(crate::device::MAX_TEXTURE_SLOTS <= PICTURE_SLOT + 1);
 
 impl TextureId {
     /// The checkerboard every unused slot shows; always present.
     pub const MISSING: TextureId = TextureId(0);
+    /// A page of cells has this many of them across and down.
+    pub const PAGE_CELLS: u32 = 8;
 
+    /// The word shaders take. A cell's has more than its slot in it: only stages that
+    /// read a picture through `picture.glsl` can be given one.
     pub fn index(self) -> u32 {
         self.0
+    }
+
+    /// The slot in the table: of the texture, or of the page a cell is in.
+    pub fn slot(self) -> u32 {
+        self.0 & PICTURE_SLOT
+    }
+
+    /// Cell `cell` of this texture, a page of [`Self::PAGE_CELLS`] cells across and
+    /// down counted along its rows; `half`: the picture is the cell's upper half (its
+    /// own height half its width). The table takes it wherever it takes the page's id,
+    /// except to destroy it.
+    pub fn cell(self, cell: u32, half: bool) -> TextureId {
+        debug_assert!(!self.is_cell() && cell < Self::PAGE_CELLS * Self::PAGE_CELLS);
+        let half = if half { PICTURE_HALF } else { 0 };
+        TextureId(self.slot() | half | cell << PICTURE_CELL_SHIFT | PICTURE_CELL)
+    }
+
+    pub fn is_cell(self) -> bool {
+        self.0 & PICTURE_CELL != 0
+    }
+
+    /// A cell's number in its page.
+    pub fn cell_number(self) -> Option<u32> {
+        self.is_cell()
+            .then_some((self.0 >> PICTURE_CELL_SHIFT) & 0xFF)
+    }
+
+    /// The page a cell is in; a texture is its own.
+    pub fn page(self) -> TextureId {
+        TextureId(self.slot())
+    }
+
+    /// Where the picture is in its texture: `[u, v]` of its corner and its size, the
+    /// whole of it (`[0, 0, 1, 1]`) unless it is a cell.
+    pub fn rect(self) -> [f32; 4] {
+        if !self.is_cell() {
+            return [0.0, 0.0, 1.0, 1.0];
+        }
+        let cell = self.cell_number().unwrap_or(0);
+        let side = 1.0 / Self::PAGE_CELLS as f32;
+        let tall = if self.0 & PICTURE_HALF != 0 { 0.5 } else { 1.0 };
+        [
+            (cell % Self::PAGE_CELLS) as f32 * side,
+            (cell / Self::PAGE_CELLS) as f32 * side,
+            side,
+            side * tall,
+        ]
     }
 }
 
@@ -611,6 +673,11 @@ impl TextureTable {
         self.stats
     }
 
+    /// Slots a texture can be made in now.
+    pub fn spare(&self) -> u32 {
+        self.slots.capacity - (self.stats.live + self.stats.retiring).min(self.slots.capacity)
+    }
+
     /// Whether slot `index` shows a texture of its own in the frame last begun, as that
     /// frame's copy of the set was written; if not (a free slot, a texture still arriving
     /// or created since, an index outside the table) it shows the missing texture. A
@@ -830,14 +897,14 @@ impl TextureTable {
 
     fn live(&self, id: TextureId) -> &Texture {
         self.textures
-            .get(id.0 as usize)
+            .get(id.slot() as usize)
             .and_then(Option::as_ref)
             .unwrap_or_else(|| panic!("{id:?} is not a live texture"))
     }
 
     fn live_mut(&mut self, id: TextureId) -> &mut Texture {
         self.textures
-            .get_mut(id.0 as usize)
+            .get_mut(id.slot() as usize)
             .and_then(Option::as_mut)
             .unwrap_or_else(|| panic!("{id:?} is not a live texture"))
     }
@@ -1100,6 +1167,10 @@ impl TextureTable {
     /// If `id` is the missing texture or not a live texture.
     pub fn destroy(&mut self, id: TextureId) {
         assert!(id != TextureId::MISSING, "the missing texture stays");
+        assert!(
+            !id.is_cell(),
+            "{id:?} is a cell: its page is what is destroyed"
+        );
         let t = self.textures[id.0 as usize]
             .take()
             .unwrap_or_else(|| panic!("{id:?} is not a live texture"));

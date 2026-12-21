@@ -7,6 +7,7 @@
 #include "push.glsl"
 #include "textures.glsl"
 #include "world.glsl"
+#include "picture.glsl"
 
 layout(push_constant) uniform Push {
     uint world;
@@ -45,8 +46,9 @@ void main() {
     vec2 offset = scroll
         ? vec2(float((effects >> 8u) & 0xFFFu), float((effects >> 20u) & 0xFFFu)) / 4096.0
         : vec2(0.0);
-    v_uv = a_uv + offset;
-    v_texture = model_part_texture(part);
+    uint picture = model_part_texture(part);
+    v_uv = picture_uv(picture, a_uv) + offset;
+    v_texture = picture_slot(picture);
     v_colour = model_part_colour(part);
     v_repeat = scroll ? 1u : 0u;
 }

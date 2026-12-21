@@ -212,6 +212,36 @@ pub(crate) struct BlockMarks {
     stats: MarkStats,
 }
 
+/// Whether the stages are all one texture, the sheet of them [`BlockMarks::make_stages`]
+/// makes on a texture table of few slots: then each is read in its part of it.
+fn one_sheet(stages: &[Option<TextureId>; STAGES]) -> bool {
+    stages[0].is_some() && stages.iter().all(|s| *s == stages[0])
+}
+
+/// Destroys the stages' pictures: ten textures, or the one they all are.
+pub(crate) fn destroy_stages(textures: &mut TextureTable, stages: [Option<TextureId>; STAGES]) {
+    let each = if one_sheet(&stages) { 1 } else { STAGES };
+    for id in stages.into_iter().take(each).flatten() {
+        textures.destroy(id);
+    }
+}
+
+/// Moves a quad of cracks ([`Crack`]'s words, whose last eight are its corners' `u` and
+/// `v`) to its stage's part of the sheet of them, the stages one under the other.
+///
+/// The picture repeats over a block's faces, and a quad reads it anywhere (`v` is `-y`
+/// on a side): the quad is moved by whole pictures to where its `v` begins in 0..1.
+/// One that is taller than a block is cut off there instead of repeating.
+fn sheet_v(words: &mut [f32; 20], stage: u8) {
+    let v = |words: &[f32; 20], n: usize| words[13 + n * 2];
+    let least = (0..4).map(|n| v(words, n)).fold(f32::INFINITY, f32::min);
+    let whole = (least + 1.0e-4).floor();
+    for n in 0..4 {
+        let within = (v(words, n) - whole).clamp(0.0, 1.0 - 1.0 / 1024.0);
+        words[13 + n * 2] = (f32::from(stage) + within) / STAGES as f32;
+    }
+}
+
 impl BlockMarks {
     /// Puts the stages' pictures on the GPU: `pictures` in their order, as far as there
     /// are any (see [`Made::picture`]: a full upload ring or texture table is an error,
@@ -223,6 +253,16 @@ impl BlockMarks {
         pictures: &[SkyImage],
     ) -> Result<[Option<TextureId>; STAGES], ruthenium_gpu::Error> {
         let mut stages = [None; STAGES];
+        // On a table of few slots (the fixed one) the stages are one picture, one under
+        // the other, if they can be: nine slots less ([`sheet_v`]).
+        let few_slots = textures.path() == ruthenium_gpu::TextureTablePath::Fixed;
+        let all: Vec<&SkyImage> = pictures.iter().collect();
+        let sheet = (few_slots && all.len() == STAGES)
+            .then(|| crate::sky::sheet_of(&all, 1))
+            .flatten();
+        if let Some(sheet) = sheet {
+            return Ok([made.picture(textures, uploads, Some(&sheet))?; STAGES]);
+        }
         for (stage, i) in stages.iter_mut().zip(pictures) {
             *stage = made.picture(textures, uploads, Some(i))?;
         }
@@ -305,12 +345,7 @@ impl BlockMarks {
         textures: &mut TextureTable,
         stages: [Option<TextureId>; STAGES],
     ) {
-        for id in std::mem::replace(&mut self.stages, stages)
-            .into_iter()
-            .flatten()
-        {
-            textures.destroy(id);
-        }
+        destroy_stages(textures, std::mem::replace(&mut self.stages, stages));
     }
 
     pub fn stats(&self) -> MarkStats {
@@ -513,7 +548,12 @@ impl BlockMarks {
                 .alloc(count as u32 * CRACK.words(), 4)
                 .filter(|_| count > 0)
             {
-                for ((_, words), record) in list.iter().zip(bytes.as_chunks_mut::<80>().0) {
+                let sheet = one_sheet(&self.stages);
+                for ((stage, words), record) in list.iter().zip(bytes.as_chunks_mut::<80>().0) {
+                    let mut words = *words;
+                    if sheet {
+                        sheet_v(&mut words, *stage);
+                    }
                     for (word, out) in words.iter().zip(record.as_chunks_mut::<4>().0) {
                         *out = word.to_ne_bytes();
                     }
@@ -768,6 +808,47 @@ mod tests {
         assert_eq!(line_width(854.0), 2.5);
         assert_eq!(line_width(1920.0), 2.5);
         assert_eq!(line_width(3840.0), 5.0);
+    }
+
+    /// On a sheet of the stages a quad reads its stage's tenth, from wherever its own
+    /// coordinates lie.
+    #[test]
+    fn a_quad_of_cracks_is_moved_to_its_stage_of_the_sheet() {
+        let quad = |v: [f32; 4]| {
+            let mut words = [0.0; 20];
+            for (n, v) in v.into_iter().enumerate() {
+                words[12 + n * 2] = 0.25;
+                words[13 + n * 2] = v;
+            }
+            words
+        };
+        let moved = |v: [f32; 4], stage| {
+            let mut words = quad(v);
+            sheet_v(&mut words, stage);
+            assert!((0..4).all(|n| words[12 + n * 2] == 0.25), "u stays");
+            [words[13], words[15], words[17], words[19]]
+        };
+        assert_eq!(
+            moved([0.25, 0.25, 0.75, 0.75], 0),
+            [0.025, 0.025, 0.075, 0.075]
+        );
+        // A side's `v` is `-y`: from -1 to 0, read as from 0 to (nearly) 1.
+        let last = (3.0 + (1.0 - 1.0 / 1024.0)) / 10.0;
+        assert_eq!(moved([-1.0, -1.0, 0.0, 0.0], 3), [0.3, 0.3, last, last]);
+        assert_eq!(moved([-0.5, -0.5, 0.0, 0.0], 3), [0.35, 0.35, last, last]);
+        // A hair under a whole number is that number.
+        assert_eq!(moved([-1.0e-6, 0.5, 0.5, -1.0e-6], 9)[1], 0.95);
+        assert_eq!(moved([-1.0e-6, 0.5, 0.5, -1.0e-6], 9)[0], 0.9);
+        // Taller than a block: cut off, not into the next stage.
+        assert_eq!(
+            moved([0.0, 0.0, 1.5, 1.5], 1),
+            [
+                0.1,
+                0.1,
+                (1.0 + (1.0 - 1.0 / 1024.0)) / 10.0,
+                (1.0 + (1.0 - 1.0 / 1024.0)) / 10.0
+            ]
+        );
     }
 
     #[test]

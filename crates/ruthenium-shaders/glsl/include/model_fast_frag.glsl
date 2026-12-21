@@ -5,6 +5,7 @@
 
 #include "push.glsl"
 #include "textures.glsl"
+#include "picture.glsl"
 
 layout(push_constant) uniform Push {
     uint glint_texture;
@@ -53,7 +54,7 @@ void main() {
         MODEL_UV, 0.0);
 #else
     vec4 color = textureLod(
-        sampler2D(u_textures[pc.texture], u_samplers[SAMPLER_NEAREST_CLAMP]),
+        sampler2D(u_textures[pc.texture & PICTURE_SLOT], u_samplers[SAMPLER_NEAREST_CLAMP]),
         MODEL_UV, 0.0);
 #endif
 #ifdef ALPHA_CUTOUT

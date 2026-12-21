@@ -11,6 +11,7 @@
 #include "push.glsl"
 #include "textures.glsl"
 #include "world.glsl"
+#include "picture.glsl"
 
 layout(push_constant) uniform Push {
     uint world;  // word offset of the frame's WORLD record
@@ -154,11 +155,12 @@ void main() {
     float back_shade = unshaded ? 1.0 : (as_block ? block_shade(-n, nether) : shade(-facing));
     // A part has one colour and a face one shade: the fragment stage multiplies them.
     v_color = color;
+    uint picture = model_part_texture(part);
     v_shades_pictures = vec4(
         front_shade,
         back_shade,
-        uintBitsToFloat(model_part_texture(part)),
+        uintBitsToFloat(picture_slot(picture)),
         uintBitsToFloat(glint_picture));
     float xz2 = dot(position.xz, position.xz);
-    v_uv_fog = vec4(a_uv + uv_offset, sqrt(xz2 + position.y * position.y), max(sqrt(xz2), abs(position.y)));
+    v_uv_fog = vec4(picture_uv(picture, a_uv) + uv_offset, sqrt(xz2 + position.y * position.y), max(sqrt(xz2), abs(position.y)));
 }

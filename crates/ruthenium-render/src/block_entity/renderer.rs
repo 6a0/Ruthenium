@@ -2389,15 +2389,19 @@ fn weave(
 }
 
 /// A player's face on its skin's picture, and what is worn over it.
-fn face_quads(face: &HudFace, texture: u32) -> impl Iterator<Item = Quad> {
+fn face_quads(face: &HudFace, skin: TextureId) -> impl Iterator<Item = Quad> {
     let (x, y, size) = (face.x, face.y, face.size);
+    // The GUI's stage takes a slot and where to read it: a skin that is a cell of a page
+    // is read where the cell is.
+    let [u, v, wide, tall] = skin.rect();
     let quad = move |left: f32, flipped: bool| {
         let (top, bottom) = if flipped { (16.0, 8.0) } else { (8.0, 16.0) };
+        let [u0, v0, u1, v1] = [left, top, left + 8.0, bottom].map(|c| c / 64.0);
         Quad {
             rect: [x, y, x + size, y + size],
-            uv: [left, top, left + 8.0, bottom].map(|c| c / 64.0),
+            uv: [u + u0 * wide, v + v0 * tall, u + u1 * wide, v + v1 * tall],
             color: face.color,
-            texture,
+            texture: skin.slot(),
             slant: [0.0; 2],
         }
     };
@@ -4087,6 +4091,8 @@ pub(crate) struct BlockEntityRenderer {
     split_model_textures: bool,
     /// Whether the texture table is the fixed one (`TextureTablePath::Fixed`).
     fixed_table: bool,
+    /// The fixed table's last slots were kept back from a picture made on demand: said once.
+    kept_back_said: bool,
     /// Low quality tier: skip second-pass back-faces on worn armour (`ModelCutoutBacks`).
     cull_model_backs: bool,
     /// Scratch indirect draw commands (`VkDrawIndexedIndirectCommand`, 5 × u32) for `draw_models_in`.
@@ -4233,6 +4239,10 @@ pub(crate) struct Pictures {
     /// ([`BlockEntityRenderer::place_core_picture`]).
     on_demand: bool,
 }
+
+/// Slots of the fixed texture table that pictures made on demand leave free: a resource
+/// reload makes about seventeen textures before the old ones go, and a screen a few.
+const KEPT_BACK: u32 = 24;
 
 /// The models a chest's three pictures are drawn on, in [`HALVES`]' order.
 const CHEST_MODELS: [Model; 3] = [Model::Chest, Model::ChestLeft, Model::ChestRight];
@@ -4640,6 +4650,7 @@ impl BlockEntityRenderer {
             indirect,
             split_model_textures,
             fixed_table,
+            kept_back_said: false,
             cull_model_backs: false,
             indirect_cmds: Vec::new(),
             player_order: Vec::new(),
@@ -5016,10 +5027,24 @@ impl BlockEntityRenderer {
         self.runs.clear();
     }
 
-    /// Lets go of textures that are made again when next wanted (the skins and capes), to
-    /// make room in a full texture table, and says how many.
+    /// Lets go of textures that are made again when next wanted (the skins and capes
+    /// that are textures of their own), to make room in a full texture table, and says
+    /// how many.
     pub(crate) fn make_room(&mut self, textures: &mut TextureTable) -> usize {
         self.skins.let_go(textures)
+    }
+
+    /// What the pictures made when first wanted are of, for a census of a full table:
+    /// their paths below `textures/entity`, and how many skins and capes share pages.
+    pub(crate) fn pictures_census(&self) -> String {
+        let mut paths: Vec<&str> = self.textures.keys().map(String::as_str).collect();
+        paths.sort_unstable();
+        format!(
+            "{} skins and capes in {} pages; entity pictures: {}",
+            self.skins.cells_taken(),
+            self.skins.pages(),
+            paths.join(", ")
+        )
     }
 
     /// Gives the items' vertex pool its first page if `assets` have items and it has none
@@ -5179,6 +5204,22 @@ impl BlockEntityRenderer {
             };
             if i.rgba.is_empty() || i.rgba.len() != i.width as usize * i.height as usize * 4 {
                 self.mob_textures_missing.insert(path);
+                continue;
+            }
+            // On the fixed table the last slots are kept for what a screen or a reload
+            // cannot do without: a mob's picture waits (the mob undrawn) rather than a
+            // menu's backdrop, a container's background or a world's new textures. The
+            // default skins are not kept waiting: a player is drawn in one until its
+            // own is there.
+            if self.fixed_table && textures.spare() < KEPT_BACK && !path.starts_with("player/") {
+                if !std::mem::replace(&mut self.kept_back_said, true) {
+                    eprintln!(
+                        "[render] the texture table has {} slots left: pictures made on demand wait ({path})",
+                        textures.spare()
+                    );
+                }
+                self.mob_textures_waiting.insert(path.clone(), i);
+                retry_mobs.push(path);
                 continue;
             }
             match textures.create_with(
@@ -12589,7 +12630,7 @@ impl BlockEntityRenderer {
         weave(layout, false, out, |piece, out| match piece {
             Woven::Face(face) => {
                 if let Some(look) = self.skins.look(&face.skin, textures) {
-                    out.extend(face_quads(face, look.body.index()));
+                    out.extend(face_quads(face, look.body));
                 }
             }
             Woven::Text(text) => {
@@ -17257,17 +17298,23 @@ mod tests {
             at: 0,
             color: 0x80FF_FFFF,
         };
-        let q: Vec<Quad> = face_quads(&face(true, false), 4).collect();
+        let q: Vec<Quad> = face_quads(&face(true, false), TextureId::MISSING).collect();
         assert_eq!(q.len(), 2);
         // (Tinted as the face says: the spectator menu's fade them.)
         assert!(q.iter().all(|q| q.rect == [10.0, 20.0, 18.0, 28.0]
-            && q.texture == 4
+            && q.texture == 0
             && q.color == 0x80FF_FFFF));
         assert_eq!(q[0].uv, [0.125, 0.125, 0.25, 0.25]);
         assert_eq!(q[1].uv, [0.625, 0.125, 0.75, 0.25]);
-        let q: Vec<Quad> = face_quads(&face(false, true), 4).collect();
+        let q: Vec<Quad> = face_quads(&face(false, true), TextureId::MISSING).collect();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].uv, [0.125, 0.25, 0.25, 0.125]);
+        // A skin that is a cell of a page (the third of its second row): the face is
+        // read in the cell, from the page's slot.
+        let cell = TextureId::MISSING.cell(10, false);
+        let q: Vec<Quad> = face_quads(&face(false, false), cell).collect();
+        assert_eq!(q[0].texture, 0);
+        assert_eq!(q[0].uv, [0.265625, 0.140625, 0.28125, 0.15625]);
     }
 
     #[test]

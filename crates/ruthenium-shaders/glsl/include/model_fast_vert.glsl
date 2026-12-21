@@ -15,6 +15,7 @@
 #include "push.glsl"
 #include "textures.glsl"
 #include "world.glsl"
+#include "picture.glsl"
 #ifndef MODEL_NOFOG
 #include "fog.glsl"
 #endif
@@ -161,6 +162,14 @@ void main() {
     uint part_colour = a_meta.y;
     uint part_texture = a_meta.z;
 #endif
+    // The picture's word: its slot goes on to the fragment stage, and where it lies in
+    // the slot's texture moves the texture coordinates (picture.glsl).
+#ifdef MIXED_TEX
+    vec2 uv_in_picture = picture_uv(part_texture, a_uv);
+    part_texture = picture_slot(part_texture);
+#else
+    vec2 uv_in_picture = picture_uv(pc.texture, a_uv);
+#endif
     vec4 place = vec4(a_position, 1.0);
     vec3 position = vec3(dot(row0, place), dot(row1, place), dot(row2, place));
     vec3 clip_pos = (packed_light & LIGHT_NEARER) != 0u ? position * TOWARDS_CAMERA : position;
@@ -272,7 +281,7 @@ void main() {
 #endif
 
 #ifdef MODEL_NOFOG
-    v_uv = a_uv;
+    v_uv = uv_in_picture;
 #else
     float fog = 0.0;
     if (pc.fog_color.a > 0.0) {
@@ -283,6 +292,6 @@ void main() {
             fog_amount(d_env, pc.fog_environmental),
             fog_amount(d_rd, pc.fog_render_distance)) * pc.fog_color.a;
     }
-    v_uv_fog = vec3(a_uv, fog);
+    v_uv_fog = vec3(uv_in_picture, fog);
 #endif
 }

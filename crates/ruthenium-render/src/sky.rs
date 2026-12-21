@@ -306,19 +306,59 @@ fn sunrise(out: &mut Vec<u8>) {
 
 /// A flat square of side 2 around the origin, facing up and down, showing its whole
 /// picture; the moon's is turned half round (`buildCelestialQuad`, `buildMoonPhases`).
-fn body(out: &mut Vec<u8>, moon: bool) {
+fn body(out: &mut Vec<u8>, moon: Option<Option<usize>>) {
     let corners = [
         [-1.0, 0.0, -1.0],
         [1.0, 0.0, -1.0],
         [1.0, 0.0, 1.0],
         [-1.0, 0.0, 1.0],
     ];
-    let uvs = if moon {
-        [[1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0]]
-    } else {
-        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    let uvs = match moon {
+        Some(_) => [[1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
+        None => [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+    };
+    // A phase's cell of the sheet of them.
+    let uvs = match moon {
+        Some(Some(phase)) => uvs.map(|[u, v]: [f32; 2]| {
+            let (column, row) = (phase % MOON_SHEET[0], phase / MOON_SHEET[0]);
+            [
+                (column as f32 + u) / MOON_SHEET[0] as f32,
+                (row as f32 + v) / MOON_SHEET[1] as f32,
+            ]
+        }),
+        _ => uvs,
     };
     quad(out, std::array::from_fn(|i| (corners[i], uvs[i])), WHITE);
+}
+
+/// The moon's phases as cells of one picture, this many across and down, along its rows.
+const MOON_SHEET: [usize; 2] = [4, 2];
+
+/// Pictures of one size laid out as the cells of one, `across` to a row; `None` unless
+/// each is whole and they are all of one size.
+pub(crate) fn sheet_of(pictures: &[&SkyImage], across: usize) -> Option<SkyImage> {
+    let first = pictures.first()?;
+    let (w, h) = (first.width as usize, first.height as usize);
+    let whole = |i: &&SkyImage| {
+        (i.width as usize, i.height as usize) == (w, h) && i.rgba.len() == w * h * 4
+    };
+    if w == 0 || h == 0 || across == 0 || !pictures.iter().all(whole) {
+        return None;
+    }
+    let down = pictures.len().div_ceil(across);
+    let mut rgba = vec![0; w * across * h * down * 4];
+    for (n, picture) in pictures.iter().enumerate() {
+        let (x, y) = (n % across * w, n / across * h);
+        for (row, texels) in picture.rgba.chunks_exact(w * 4).enumerate() {
+            let at = ((y + row) * w * across + x) * 4;
+            rgba[at..at + w * 4].copy_from_slice(texels);
+        }
+    }
+    Some(SkyImage {
+        width: (w * across) as u32,
+        height: (h * down) as u32,
+        rgba,
+    })
 }
 
 /// `java.util.Random`'s numbers, as the game's single-threaded random source draws them.
@@ -430,6 +470,9 @@ struct Pieces {
     stars: Piece,
     end: Piece,
     dome_clamps: [Piece; DOME_CLAMP_RADII.len()],
+    /// The moon again, for its phases in one picture ([`moon_sheet`]): each reads its
+    /// own cell of it.
+    moon_cells: [Piece; 8],
 }
 
 /// Every mesh of the sky, packed, and where each is.
@@ -439,8 +482,8 @@ fn meshes() -> (Vec<u8>, Pieces) {
         dome: piece(&mut out, |o| dome(o, true)),
         dark: piece(&mut out, |o| dome(o, false)),
         sunrise: piece(&mut out, sunrise),
-        sun: piece(&mut out, |o| body(o, false)),
-        moon: piece(&mut out, |o| body(o, true)),
+        sun: piece(&mut out, |o| body(o, None)),
+        moon: piece(&mut out, |o| body(o, Some(None))),
         stars: piece(&mut out, |o| {
             for star in star_corners().as_chunks::<4>().0 {
                 quad(o, star.map(|p| (p, [0.0; 2])), WHITE);
@@ -448,6 +491,7 @@ fn meshes() -> (Vec<u8>, Pieces) {
         }),
         end: piece(&mut out, end_box),
         dome_clamps: DOME_CLAMP_RADII.map(|r| piece(&mut out, |o| dome_with_radius(o, true, r))),
+        moon_cells: std::array::from_fn(|phase| piece(&mut out, |o| body(o, Some(Some(phase))))),
     };
     (out, pieces)
 }
@@ -504,6 +548,8 @@ struct Draw {
 struct Pictures {
     sun: Option<TextureId>,
     moon: [Option<TextureId>; 8],
+    /// The phases are cells of one picture ([`SkyPictures::moon_sheet`]).
+    moon_sheet: bool,
     end_sky: Option<TextureId>,
     end_flash: Option<TextureId>,
 }
@@ -601,8 +647,14 @@ fn plan(sky: &Sky, pieces: &Pieces, pictures: &Pictures, draws: &mut Vec<Draw>) 
             if let Some(texture) = pictures.sun {
                 draws.push(body(pieces.sun, across(s.sun_angle, SUN_SIZE), texture));
             }
-            if let Some(texture) = pictures.moon[usize::from(s.moon_phase.min(7))] {
-                draws.push(body(pieces.moon, across(s.moon_angle, MOON_SIZE), texture));
+            let phase = usize::from(s.moon_phase.min(7));
+            if let Some(texture) = pictures.moon[phase] {
+                let piece = if pictures.moon_sheet {
+                    pieces.moon_cells[phase]
+                } else {
+                    pieces.moon
+                };
+                draws.push(body(piece, across(s.moon_angle, MOON_SIZE), texture));
             }
             if s.star_brightness > 0.0 {
                 let model = chain(&[east, turn(0, s.star_angle)]);
@@ -639,6 +691,7 @@ pub(crate) struct SkyRenderer {
     pieces: Pieces,
     sun: Option<TextureId>,
     moon: [Option<TextureId>; 8],
+    moon_sheet: bool,
     end_sky: Option<TextureId>,
     end_flash: Option<TextureId>,
     draws: Vec<Draw>,
@@ -708,6 +761,9 @@ pub(crate) fn sky_push(
 pub(crate) struct SkyPictures {
     sun: Option<TextureId>,
     moon: [Option<TextureId>; 8],
+    /// The phases are one texture, each a cell of it ([`sheet_of`], [`MOON_SHEET`]): as
+    /// they are made on a texture table of few slots.
+    moon_sheet: bool,
     end_sky: Option<TextureId>,
     end_flash: Option<TextureId>,
 }
@@ -721,25 +777,40 @@ impl SkyPictures {
         uploads: &mut UploadRing,
         images: &SkyImages,
     ) -> Result<SkyPictures, Error> {
+        let few_slots = textures.path() == ruthenium_gpu::TextureTablePath::Fixed;
         let mut picture =
             |image: &Option<SkyImage>| made.picture(textures, uploads, image.as_ref());
         let sun = picture(&images.sun)?;
         let mut moon = [None; 8];
-        for (m, image) in moon.iter_mut().zip(&images.moon) {
-            *m = picture(image)?;
+        // On a table of few slots (the fixed one) the phases are one picture, if they
+        // can be: eight slots less in every world, and in what a reload makes anew.
+        let phases: Vec<&SkyImage> = images.moon.iter().flatten().collect();
+        let sheet = (few_slots && phases.len() == moon.len())
+            .then(|| sheet_of(&phases, MOON_SHEET[0]))
+            .flatten();
+        let moon_sheet = sheet.is_some();
+        if let Some(sheet) = sheet {
+            moon = [picture(&Some(sheet))?; 8];
+        } else {
+            for (m, image) in moon.iter_mut().zip(&images.moon) {
+                *m = picture(image)?;
+            }
         }
         Ok(SkyPictures {
             sun,
             moon,
+            moon_sheet,
             end_sky: picture(&images.end_sky)?,
             end_flash: picture(&images.end_flash)?,
         })
     }
 
     pub(crate) fn destroy(self, textures: &mut TextureTable) {
+        // (The phases can be one sheet: one texture, to destroy once.)
+        let moon = if self.moon_sheet { 1 } else { self.moon.len() };
         let ids = [self.sun, self.end_sky, self.end_flash]
             .into_iter()
-            .chain(self.moon);
+            .chain(self.moon.into_iter().take(moon));
         for id in ids.flatten() {
             textures.destroy(id);
         }
@@ -779,6 +850,7 @@ impl SkyRenderer {
         let SkyPictures {
             sun,
             moon,
+            moon_sheet,
             end_sky,
             end_flash,
         } = *pictures;
@@ -791,6 +863,7 @@ impl SkyRenderer {
             pieces,
             sun,
             moon,
+            moon_sheet,
             end_sky,
             end_flash,
             draws: Vec::new(),
@@ -804,6 +877,7 @@ impl SkyRenderer {
         let old = SkyPictures {
             sun: self.sun,
             moon: self.moon,
+            moon_sheet: self.moon_sheet,
             end_sky: self.end_sky,
             end_flash: self.end_flash,
         };
@@ -811,6 +885,7 @@ impl SkyRenderer {
         SkyPictures {
             sun: self.sun,
             moon: self.moon,
+            moon_sheet: self.moon_sheet,
             end_sky: self.end_sky,
             end_flash: self.end_flash,
         } = pictures;
@@ -867,6 +942,7 @@ impl SkyRenderer {
         let pictures = Pictures {
             sun: usable(self.sun),
             moon: self.moon.map(usable),
+            moon_sheet: self.moon_sheet,
             end_sky: usable(self.end_sky),
             end_flash: usable(self.end_flash),
         };
@@ -1068,6 +1144,59 @@ mod tests {
         assert!((sizes - 467_386.083).abs() < 0.5, "{sizes}");
     }
 
+    /// Pictures of one size become the cells of one, and a moon's phase reads its cell.
+    #[test]
+    fn the_moons_phases_can_be_one_sheet() {
+        let picture = |n: u8| SkyImage {
+            width: 2,
+            height: 1,
+            rgba: vec![n; 8],
+        };
+        let pictures: Vec<SkyImage> = (0..8).map(picture).collect();
+        let all: Vec<&SkyImage> = pictures.iter().collect();
+        let sheet = sheet_of(&all, MOON_SHEET[0]).unwrap();
+        assert_eq!((sheet.width, sheet.height), (8, 2));
+        let texel = |x: usize, y: usize| sheet.rgba[(y * 8 + x) * 4];
+        assert_eq!(
+            [texel(0, 0), texel(1, 0), texel(2, 0), texel(7, 0)],
+            [0, 0, 1, 3]
+        );
+        assert_eq!([texel(0, 1), texel(3, 1), texel(6, 1)], [4, 5, 7]);
+        // Under one another, as the stages of a block's cracks.
+        let column = sheet_of(&all[..3], 1).unwrap();
+        assert_eq!((column.width, column.height), (2, 3));
+        assert_eq!(column.rgba[2 * 8], 2);
+        // Not of one size, or not whole: no sheet.
+        let odd = SkyImage {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        };
+        assert!(sheet_of(&[&pictures[0], &odd], 2).is_none());
+        assert!(sheet_of(&[], 2).is_none());
+        // The sixth phase is the second cell of the second row.
+        let (bytes, pieces) = meshes();
+        let whole = vertices(&bytes, pieces.moon);
+        let cell = vertices(&bytes, pieces.moon_cells[5]);
+        for (w, c) in whole.iter().zip(&cell) {
+            assert_eq!(w.0, c.0);
+            assert_eq!(c.1, [(1.0 + w.1[0]) / 4.0, (1.0 + w.1[1]) / 2.0]);
+        }
+        // Drawn from the sheet, a phase is its own piece of the mesh.
+        let mut pictures = all_pictures();
+        let moon_of = |p: &Pictures| {
+            let sky = Sky::Overworld(OverworldSky {
+                moon_phase: 5,
+                ..noon()
+            });
+            planned(&sky, p).iter().map(|d| d.piece).collect::<Vec<_>>()
+        };
+        assert!(moon_of(&pictures).contains(&pieces.moon));
+        pictures.moon_sheet = true;
+        assert!(moon_of(&pictures).contains(&pieces.moon_cells[5]));
+        assert!(!moon_of(&pictures).contains(&pieces.moon));
+    }
+
     #[test]
     fn the_meshes_are_whole_triangles_where_the_pieces_say() {
         let (bytes, pieces) = meshes();
@@ -1081,6 +1210,7 @@ mod tests {
             (pieces.stars, 780 * 6),
             (pieces.end, 6 * 6),
         ];
+        let cells = pieces.moon_cells.map(|p| (p, 6));
         // One after the other, with nothing between.
         let mut next = 0;
         for (piece, count) in counts {
@@ -1090,6 +1220,10 @@ mod tests {
         for piece in pieces.dome_clamps {
             assert_eq!((piece.first, piece.count), (next, 8 * 3));
             next += 8 * 3;
+        }
+        for (piece, count) in cells {
+            assert_eq!((piece.first, piece.count), (next, count));
+            next += count;
         }
         assert_eq!(next as usize * SKY_VERTEX_BYTES, bytes.len());
         // The dome: its middle 16 blocks up, its rim 512 out, eight slices that meet
@@ -1170,6 +1304,7 @@ mod tests {
         Pictures {
             sun: Some(TextureId::MISSING),
             moon: [Some(TextureId::MISSING); 8],
+            moon_sheet: false,
             end_sky: Some(TextureId::MISSING),
             end_flash: Some(TextureId::MISSING),
         }
