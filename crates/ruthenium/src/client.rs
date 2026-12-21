@@ -2625,6 +2625,7 @@ fn run_inner(
         let t_gui = Instant::now();
         // The world as the game thread last published it, seen from where the mouse
         // has turned to: taken before the menus borrow themselves for the frame.
+        let worlds_cleared = renderer.worlds_cleared();
         let world = menu.world_view_at(t_gui);
         if let Some(w) = &world {
             audio.set_listener(&crate::sound::listener(&w.camera));
@@ -2702,6 +2703,9 @@ fn run_inner(
                 .frames_mut()
                 .set_acquire_limit(ACQUIRE_TIMEOUT, Some(deadline));
         }
+        // The session can have ended while the menus took in its news: the renderer has
+        // forgotten its world by now, and isn't to be given it again.
+        let world = world.filter(|_| renderer.worlds_cleared() == worlds_cleared);
         // A level that has just started waits to see the camera's section drawn.
         let awaiting = world
             .as_ref()

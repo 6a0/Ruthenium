@@ -1056,6 +1056,8 @@ pub struct Renderer {
     occlusion: Occlusion,
     occlusion_ready: bool,
     terrain_occlusion: TerrainOcclusion,
+    /// How often the world was cleared ([`Self::worlds_cleared`]).
+    worlds_cleared: u64,
     /// How the terrain's sections are to be drawn, for the world once it is loaded.
     terrain_draws: TerrainDraws,
     terrain_bands: TerrainBands,
@@ -1359,6 +1361,7 @@ impl Renderer {
             occlusion,
             occlusion_ready,
             terrain_occlusion: TerrainOcclusion::default(),
+            worlds_cleared: 0,
             terrain_draws,
             terrain_bands,
             terrain_culling: true,
@@ -2626,9 +2629,16 @@ impl Renderer {
             .map_or(0.0, |w| w.atlas_progress(&self.textures))
     }
 
+    /// How many times [`Self::clear_world`] has run: a [`WorldFrame`] taken before the
+    /// last of them is of a session that is over, and not to be drawn.
+    pub fn worlds_cleared(&self) -> u64 {
+        self.worlds_cleared
+    }
+
     /// Forgets every section's mesh: the session they were of has ended. The assets
     /// stay for the next one.
     pub fn clear_world(&mut self) {
+        self.worlds_cleared += 1;
         if let Some(w) = &mut self.world {
             w.clear(&mut self.uploads, self.last_frame);
         }
