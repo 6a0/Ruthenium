@@ -513,8 +513,8 @@ impl Menu {
         if self.packs.reloader.is_none() {
             let game = self.joiner.as_ref().and_then(|j| j.game());
             self.packs.reloader = Some(Reloader::new(game, true));
-            self.local_packs_start();
         }
+        self.local_packs_start();
         let wanted = std::mem::take(&mut self.packs.wanted);
         let Some(reloader) = &mut self.packs.reloader else {
             return;
@@ -775,9 +775,11 @@ impl Menu {
     }
 
     /// The packs listed and chosen at start-up (`Options.loadSelectedResourcePacks`): the
-    /// resources are made with them if there are any but vanilla's.
+    /// resources are made with them if there are any but vanilla's. Not before the first-run
+    /// setup is over: without the game files there are no built-in packs to be found, and a
+    /// reload fails, so packs the settings hold would be deselected as gone or broken.
     pub(super) fn local_packs_start(&mut self) {
-        if self.packs.repository.is_some() {
+        if self.packs.repository.is_some() || self.setup.is_some() {
             return;
         }
         let mut repository = Repository::new(self.discover_packs());
@@ -1244,6 +1246,44 @@ mod tests {
         m.settings.settings.resource_packs.packs = vec!["file/a".into()];
         m.local_packs_start();
         assert!(m.packs.wanted.is_empty());
+    }
+
+    /// While the setup prepares the game files the packs chosen are let be; they are read
+    /// once it is over.
+    #[test]
+    fn the_players_packs_wait_for_the_setup() {
+        use crate::account::Accounts;
+        use crate::settings::SettingsFile;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("packs/a");
+        std::fs::create_dir_all(&p).unwrap();
+        let format = ruthenium_assets::pack_meta::Format::game().major;
+        let meta = format!(
+            r#"{{"pack":{{"description":"","min_format":{format},"max_format":{format}}}}}"#
+        );
+        std::fs::write(p.join("pack.mcmeta"), meta).unwrap();
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.set_pack_folder(Some(dir.path().join("packs")));
+        let chosen: Vec<String> = ["vanilla", "programmer_art", "file/a"]
+            .map(str::to_owned)
+            .into();
+        m.settings.settings.resource_packs.packs = chosen.clone();
+        m.start_setup(ruthenium_prepare::job::Request {
+            version: ruthenium_prepare::supported_version(),
+            cache: dir.path().join("game"),
+            env: Default::default(),
+            from: None,
+            java: None,
+            exporters: None,
+            download: None,
+        });
+        m.local_packs_start();
+        assert!(m.packs.repository.is_none() && m.packs.wanted.is_empty());
+        assert_eq!(m.settings.settings.resource_packs.packs, chosen);
+        m.setup = None;
+        m.local_packs_start();
+        assert!(m.packs.repository.is_some());
+        assert_eq!(m.packs.wanted.len(), 1);
     }
 
     /// The swap back to vanilla's sounds, made late, doesn't undo the next server's.
