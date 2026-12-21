@@ -4,6 +4,7 @@
 //! a GUI), and the quads over them with the texts between them.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ruthenium_assets::atlas::Atlas;
 use ruthenium_gpu::{
@@ -40,6 +41,8 @@ const VIGNETTE_TICKS: u64 = 200;
 
 /// Screens' pictures kept however long ago they were shown.
 const CONTAINERS_KEPT: usize = 4;
+/// How long the space look's target is kept without a module that needs it.
+const SPACE_CACHE_KEPT: Duration = Duration::from_secs(10);
 
 /// `Lightmap.getBrightness`: how bright light of `level` (0 to 15) is in a dimension
 /// with that ambient light.
@@ -396,6 +399,46 @@ mod tests {
         hud.now += 100;
         assert_eq!(hud.take_unused_containers().len(), 2);
         assert_eq!(hud.containers.len(), CONTAINERS_KEPT);
+    }
+
+    /// The space look switched off, then the window resized: what was drawn for the old
+    /// size is not laid over the new one, nor when the look is on again before its target
+    /// is made anew.
+    #[test]
+    fn a_space_layer_of_another_size_shows_nothing() {
+        for on in [false, true] {
+            let mut hud = hud();
+            let quad = Quad {
+                rect: [0.0, 0.0, 10.0, 10.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: !0,
+                texture: 0,
+                slant: [0.0; 2],
+            };
+            let mut cache =
+                SpaceLayerCache::new(TextureId::MISSING, vk::Format::UNDEFINED, [64, 32]);
+            cache.blit_quads.push(quad);
+            cache.baked = true;
+            hud.space_cache = Some(cache);
+            if on {
+                hud.space.shapes.push(ruthenium_ui::modern::Shape {
+                    rect: quad.rect,
+                    fill: [1.0; 4],
+                    radius: 0.0,
+                    glass: false,
+                    highlight: 0.0,
+                    refraction: 0.0,
+                    bevel: 0.0,
+                    image: None,
+                    ring: 0.0,
+                    paint: None,
+                    clip: ruthenium_ui::Clip::NONE,
+                });
+            }
+            hud.update_space_cache([128, 64], 1.0);
+            assert!(hud.space_cache.as_ref().unwrap().blit_quads.is_empty());
+            assert_eq!(hud.space_live_shapes.len(), usize::from(on));
+        }
     }
 
     #[test]
@@ -990,6 +1033,32 @@ struct SpaceLayerCache {
     baked: bool,
 }
 
+impl SpaceLayerCache {
+    /// A cache in `target`, of `size` pixels, nothing baked into it yet.
+    fn new(target: TextureId, format: vk::Format, size: [u32; 2]) -> SpaceLayerCache {
+        SpaceLayerCache {
+            target,
+            format,
+            width: size[0],
+            height: size[1],
+            clusters: Vec::new(),
+            cached_shapes: Vec::new(),
+            cached_glyphs: Vec::new(),
+            shape_clusters: Vec::new(),
+            glyph_clusters: Vec::new(),
+            atlas_index: 0,
+            blit_quads: Vec::new(),
+            blit_bytes: Vec::new(),
+            scratch_shapes: Vec::new(),
+            scratch_glyphs: Vec::new(),
+            scratch_rects: Vec::new(),
+            scratch_hashes: Vec::new(),
+            dirty: SpaceCacheDirty::Clean,
+            baked: false,
+        }
+    }
+}
+
 /// Rounds a float pixel rect `[x0, y0, x1, y1]` outward by 1 px for anti-aliased edge
 /// safety and clamps to `[0..w, 0..h]`. Returns `None` if empty.
 fn pad_clamp_rect(rect: [f32; 4], w: i32, h: i32) -> Option<[i32; 4]> {
@@ -1555,6 +1624,8 @@ pub(crate) struct Hud {
     /// Persistent off-screen cache for Space Style HUD slabs and glyphs, plus live slabs
     /// that sit under overlapping vanilla HUD/item quads.
     space_cache: Option<SpaceLayerCache>,
+    /// Since when no module is in the space look.
+    space_unused: Option<Instant>,
     space_live_shapes: Vec<ruthenium_ui::modern::Shape>,
     /// Reusable boolean flags marking live vs cached shapes during `update_space_cache`.
     space_shape_live: Vec<bool>,
@@ -1864,6 +1935,7 @@ impl Hud {
             space_next: SpaceLayer::default(),
             space: SpaceLayer::default(),
             space_cache: None,
+            space_unused: None,
             space_live_shapes: Vec::new(),
             space_shape_live: Vec::new(),
             extra_item_boxes: Vec::new(),
@@ -2760,9 +2832,19 @@ impl Hud {
         textures: &mut TextureTable,
     ) {
         let want = !self.space_next.shapes.is_empty() || !self.space_next.glyphs.is_empty();
+        if !want && self.space_cache.is_some() {
+            // Kept for a while: a module that shows now and then brings it back.
+            let since = *self.space_unused.get_or_insert_with(Instant::now);
+            if since.elapsed() >= SPACE_CACHE_KEPT
+                && let Some(old) = self.space_cache.take()
+            {
+                textures.destroy(old.target);
+            }
+        }
         if !want || size[0] == 0 || size[1] == 0 {
             return;
         }
+        self.space_unused = None;
         if self
             .space_cache
             .as_ref()
@@ -2780,26 +2862,7 @@ impl Hud {
         let Ok(target) = textures.create_target(format, extent) else {
             return;
         };
-        self.space_cache = Some(SpaceLayerCache {
-            target,
-            format,
-            width: size[0],
-            height: size[1],
-            clusters: Vec::new(),
-            cached_shapes: Vec::new(),
-            cached_glyphs: Vec::new(),
-            shape_clusters: Vec::new(),
-            glyph_clusters: Vec::new(),
-            atlas_index: 0,
-            blit_quads: Vec::new(),
-            blit_bytes: Vec::new(),
-            scratch_shapes: Vec::new(),
-            scratch_glyphs: Vec::new(),
-            scratch_rects: Vec::new(),
-            scratch_hashes: Vec::new(),
-            dirty: SpaceCacheDirty::Clean,
-            baked: false,
-        });
+        self.space_cache = Some(SpaceLayerCache::new(target, format, size));
     }
 
     /// Splits this frame's Space Style slabs/glyphs into live overlapping slabs (drawn under
@@ -2808,15 +2871,13 @@ impl Hud {
     fn update_space_cache(&mut self, size: [u32; 2], scale_f: f32) {
         self.space_live_shapes.clear();
         let has_space = !self.space.shapes.is_empty() || !self.space.glyphs.is_empty();
-        let Some(cache) = self
-            .space_cache
-            .as_mut()
-            .filter(|c| c.width == size[0] && c.height == size[1])
-        else {
+        let Some(cache) = self.space_cache.as_mut() else {
             self.space_live_shapes.extend_from_slice(&self.space.shapes);
             return;
         };
-        if !has_space {
+        // (One of another size, left from before the window changed, shows nothing.)
+        if !has_space || [cache.width, cache.height] != size {
+            self.space_live_shapes.extend_from_slice(&self.space.shapes);
             cache.cached_shapes.clear();
             cache.cached_glyphs.clear();
             cache.shape_clusters.clear();
