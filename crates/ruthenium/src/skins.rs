@@ -16,8 +16,9 @@ use ruthenium_render::SkyImage;
 use ruthenium_render::block_entity::skins::LoadedSkin;
 use ruthenium_sim::avatar::SkinSource;
 
-/// Threads that load; each waits for the network.
-const WORKERS: usize = 3;
+/// Threads that load; each waits for the network, most of the time a skin takes. (A lobby
+/// asks for a hundred at once.)
+const WORKERS: usize = 8;
 /// How long after a failure to try again.
 const RETRIES: [Duration; 3] = [
     Duration::from_secs(30),
@@ -45,6 +46,9 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     changed: Condvar,
+    /// What all of them fetch pictures through: the connections stay open from one picture
+    /// to the next, and the certificates are read once.
+    http: UreqHttp,
     game: Option<PathBuf>,
     cache: Option<PathBuf>,
     /// The packs profiles' own pictures are read from (`ClientAsset.ResourceTexture`):
@@ -69,6 +73,7 @@ impl SkinLoader {
         let shared = Arc::new(Shared {
             queue: Mutex::default(),
             changed: Condvar::new(),
+            http: UreqHttp::shared_by(WORKERS),
             game,
             cache,
             resources: Mutex::default(),
@@ -79,7 +84,7 @@ impl SkinLoader {
             let (shared, to) = (shared.clone(), to.clone());
             let started = std::thread::Builder::new()
                 .name(format!("skins-{i}"))
-                .spawn(move || work(&shared, &UreqHttp::new(), &to));
+                .spawn(move || work(&shared, &shared.http, &to));
             if let Err(e) = started {
                 eprintln!("[ruthenium] a thread for skins did not start: {e}");
             }
@@ -265,7 +270,7 @@ fn download(shared: &Shared, url: &str) -> Option<Vec<u8>> {
     if let Some(png) = kept.as_deref().and_then(|p| std::fs::read(p).ok()) {
         return Some(png);
     }
-    match skin::download(url) {
+    match skin::download(&shared.http, url) {
         Ok(png) => {
             if let Some(path) = kept
                 && decode(&png, MAX_SIDE).is_some()
@@ -391,6 +396,7 @@ mod tests {
         let s = Shared {
             queue: Mutex::default(),
             changed: Condvar::new(),
+            http: UreqHttp::new(),
             game: None,
             cache: Some(dir.clone()),
             resources: Mutex::default(),

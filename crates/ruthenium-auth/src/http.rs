@@ -36,7 +36,7 @@ pub trait Http: Send + Sync {
 
 /// [`Http`] over ureq.
 pub struct UreqHttp {
-    agent: ureq::Agent,
+    pub(crate) agent: ureq::Agent,
 }
 
 impl std::fmt::Debug for UreqHttp {
@@ -47,8 +47,9 @@ impl std::fmt::Debug for UreqHttp {
 
 const USER_AGENT: &str = concat!("Ruthenium/", env!("CARGO_PKG_VERSION"));
 
-/// An HTTPS agent: the platform's certificate verifier, 30 s timeouts, statuses as answers.
-pub(crate) fn agent() -> ureq::Agent {
+/// An HTTPS agent: the platform's certificate verifier, 30 s timeouts, statuses as answers,
+/// and as many as `idle` connections to a server kept open for the next request.
+fn agent(idle: usize) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
@@ -57,13 +58,22 @@ pub(crate) fn agent() -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(30)))
         .user_agent(USER_AGENT)
         .tls_config(tls)
+        .max_idle_connections(idle.max(10))
+        .max_idle_connections_per_host(idle)
         .build();
     ureq::Agent::new_with_config(config)
 }
 
 impl UreqHttp {
     pub fn new() -> UreqHttp {
-        UreqHttp { agent: agent() }
+        UreqHttp::shared_by(3)
+    }
+
+    /// One that this many threads ask through at once, each finding a connection open.
+    pub fn shared_by(threads: usize) -> UreqHttp {
+        UreqHttp {
+            agent: agent(threads),
+        }
     }
 
     fn finish(

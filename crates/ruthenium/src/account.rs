@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use ruthenium_assets::zip::Zip;
+use ruthenium_auth::http::UreqHttp;
 use ruthenium_auth::{Account, AccountStore, Auth, AuthError, DeviceCode, Session, SignedIn, skin};
 use ruthenium_ui::face::Face;
 
@@ -40,7 +41,7 @@ pub fn load_face(skin_url: Option<&str>, from: &FaceSource) -> Option<Face> {
         {
             return Some(face);
         }
-        match skin::download(url) {
+        match skin::download(&UreqHttp::new(), url) {
             Ok(png) => match Face::from_skin(&png) {
                 Some(face) => {
                     if let Some(p) = kept {
