@@ -7,6 +7,9 @@ name: Release
 # Started by hand instead (Actions, "Run workflow", or `gh workflow run release.yml`) it
 # is a rehearsal: the same builds, kept with the run for 14 days, and the list signed and
 # thrown away. Nothing is released. That is also how to get a build to hand to a tester.
+#
+# Started by hand on another branch (`--ref experimental`) it only builds: the signing
+# job is skipped, as the `release` environment and its key are for main and v* tags.
 on:
   push:
     tags: ['v*']
@@ -195,6 +198,8 @@ jobs:
     # else, and the key is in the environment of one step.
     name: Sign and release
     needs: [check, windows, linux]
+    # Not for a build of another branch: the environment would refuse it.
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     environment: release
     permissions:

@@ -39,6 +39,8 @@ The `Release` workflow then checks the tag against the version, that the commit 
 
 Start the `Release` workflow by hand on `main` (Actions, "Run workflow", or `gh workflow run release.yml`). It builds the same files and keeps them with the run for 14 days, signs a list to show that signing works and throws it away, and releases nothing. Do this before the first release and after any change to the workflow. It is also how to get a build to hand to a tester.
 
+To try a change on other machines before it is on `main`, push it to the `experimental` branch and start the workflow there (`gh workflow run release.yml --ref experimental`). That run only builds: the signing job is skipped, since the `release` environment admits `main` and `v*` tags alone. CI does not run for that branch, so run the tests before pushing. The branch may be rewritten at any time; what has proved itself goes to `main`.
+
 ## The signing key
 
 Update lists are signed with an Ed25519 key. `KEYS` in `crates/ruthenium-update/src/lib.rs` holds the public halves installed copies accept: the releases' key and a spare.
