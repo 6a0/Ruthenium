@@ -1976,6 +1976,27 @@ mod tests {
         assert!(mesh_all(&mut fresh, &world).is_empty());
     }
 
+    /// The player leaves a server, or is transferred: the next session's level has the
+    /// same chunks at the same places, and nothing of the level before stands in it.
+    #[test]
+    fn another_sessions_first_level_empties_the_tracker() {
+        let mut world = World::new(&surrounded());
+        world.set(1, 1, 1, testing::stone());
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::new();
+        let mut removed = Vec::new();
+        assert!(t.sync(&world.scene, &mut removed));
+        mesh_all(&mut t, &world);
+        let meshes = t.meshes().count();
+        assert!(meshes > 0 && removed.is_empty());
+
+        let mut other = World::new(&surrounded());
+        other.publish();
+        assert!(t.sync(&other.scene, &mut removed), "another level");
+        assert_eq!(removed.len(), meshes);
+        assert_eq!(t.meshes().count(), 0);
+    }
+
     #[test]
     fn a_new_level_empties_the_tracker_and_a_rescan_finds_what_keys_missed() {
         let mut world = World::new(&surrounded());

@@ -25,14 +25,15 @@
 //! every plane that is newer than what it used.
 //!
 //! **Identity.** Each level has an *epoch* (a new one for every dimension the player
-//! enters), each loaded chunk a *generation* (the stamp of its load: a chunk that left
-//! and came back at the same place has another), each plane the stamp of its last
-//! change. A mesh job pins the chunks around its section ([`Scene::pin`]), which gives
-//! it planes that never change under it and a [`Stamp`] of everything it may read,
-//! missing neighbours included; [`Scene::is_current`] says whether a result made from
-//! them still describes the level.
+//! enters, never one that another session's level had), each loaded chunk a
+//! *generation* (the stamp of its load: a chunk that left and came back at the same
+//! place has another), each plane the stamp of its last change. A mesh job pins the
+//! chunks around its section ([`Scene::pin`]), which gives it planes that never change
+//! under it and a [`Stamp`] of everything it may read, missing neighbours included;
+//! [`Scene::is_current`] says whether a result made from them still describes the level.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -1303,6 +1304,10 @@ pub struct PublishStats {
     pub frames_reused: u64,
 }
 
+/// Numbers each level, over every scene there has been: what a reader keeps under a
+/// level's epoch is never taken for another session's.
+static EPOCHS: AtomicU64 = AtomicU64::new(0);
+
 /// The game thread's side: the only writer.
 #[derive(Debug)]
 pub struct ScenePublisher {
@@ -1334,7 +1339,7 @@ impl ScenePublisher {
     /// is emptied under a new epoch, the queue with it, and readers are told to compare
     /// everything. Returns the epoch.
     pub fn begin_level(&mut self, dims: Dims) -> u64 {
-        self.epoch += 1;
+        self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed) + 1;
         // Queue before terrain, as readers lock them: see `Scene::drain_dirty`.
         let mut q = lock(&self.scene.shared.queue);
         let mut t = self
@@ -1723,9 +1728,10 @@ mod tests {
         let (mut level, mut publisher, scene) = world(&GRID, 4096);
         // The loads: each chunk as a whole, loaded, and next to others that loaded.
         let (keys, d) = drain(&scene);
-        assert_eq!(d.epoch, 1);
+        let epoch = publisher.epoch();
+        assert_eq!(d.epoch, epoch);
         // The level's beginning left a rescan; the keys came after it.
-        assert_eq!(d.rescan, Some(Rescan { epoch: 1, stamp: 0 }));
+        assert_eq!(d.rescan, Some(Rescan { epoch, stamp: 0 }));
         assert_eq!(
             keys[&[0, WHOLE_COLUMN, 0]],
             dirty::LOADED | dirty::NEIGHBOUR
@@ -1871,7 +1877,10 @@ mod tests {
         let (keys, d) = drain(&scene);
         assert!(keys.is_empty());
         let rescan = d.rescan.expect("the queue overflowed");
-        assert_eq!((rescan.epoch, rescan.stamp), (1, level.stamp()));
+        assert_eq!(
+            (rescan.epoch, rescan.stamp),
+            (publisher.epoch(), level.stamp())
+        );
         assert!(scene.queue_stats().overflows >= 1);
 
         // The reader recovers from the terrain's stamps alone.
@@ -1917,12 +1926,14 @@ mod tests {
         let mut nether = Level::new(0, 128);
         nether.set_has_skylight(false);
         nether.track_changes(64);
-        assert_eq!(publisher.begin_level(Dims::of(&nether)), 2);
+        let before = publisher.epoch();
+        let epoch = publisher.begin_level(Dims::of(&nether));
+        assert!(epoch > before);
         let (keys, d) = drain(&scene);
         // The old level's keys went with it.
         assert!(keys.is_empty());
-        assert_eq!(d.epoch, 2);
-        assert_eq!(d.rescan, Some(Rescan { epoch: 2, stamp: 0 }));
+        assert_eq!(d.epoch, epoch);
+        assert_eq!(d.rescan, Some(Rescan { epoch, stamp: 0 }));
         assert!(scene.with_terrain(|t| t.is_empty() && t.dims().sections == 8));
         assert!(scene.pin([0, 0, 0]).is_none());
         assert!(!scene.is_current(pin.stamp()));
@@ -1932,14 +1943,24 @@ mod tests {
         publisher.publish_level(&mut nether);
         assert!(!scene.is_current(pin.stamp()));
         let now = scene.pin([0, 0, 0]).unwrap();
-        assert_eq!(now.stamp().epoch, 2);
+        assert_eq!(now.stamp().epoch, epoch);
         assert_eq!(now.sky_light(3, 3, 3), 0);
         // The old pin still reads the old level's planes.
         assert_eq!(pin.block(3, -1, 3), 1);
         // Leaving the level altogether.
         publisher.end_level();
         assert!(scene.frame().is_none() && scene.pin([0, 0, 0]).is_none());
-        assert_eq!(drain(&scene).1.epoch, 3);
+        assert!(drain(&scene).1.epoch > epoch);
+    }
+
+    /// Each session has a scene of its own: the level another server's session starts in
+    /// is not taken for the level of the session before.
+    #[test]
+    fn no_two_sessions_levels_have_the_same_epoch() {
+        let (_, first, _) = world(&[(0, 0)], 64);
+        let (_, second, _) = world(&[(0, 0)], 64);
+        assert_ne!(first.epoch(), second.epoch());
+        assert!(first.epoch() != 0 && second.epoch() != 0);
     }
 
     #[test]
@@ -2013,7 +2034,11 @@ mod tests {
         publish(&mut publisher, 1, 3);
         // A reader holds the first frame while later ones are published.
         let held = scene.frame().unwrap();
-        assert_eq!((held.sequence, held.epoch, held.input_sequence), (1, 1, 1));
+        let epoch = publisher.epoch();
+        assert_eq!(
+            (held.sequence, held.epoch, held.input_sequence),
+            (1, epoch, 1)
+        );
         for i in 2..=40 {
             publish(&mut publisher, i, 5);
         }

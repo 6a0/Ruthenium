@@ -6421,7 +6421,8 @@ mod tests {
 
         r.packet(login());
         let f = r.frame(10);
-        assert_eq!((f.epoch, f.sequence, f.input_sequence), (1, 1, 1));
+        assert_eq!((f.sequence, f.input_sequence), (1, 1));
+        let first = f.epoch;
         assert_eq!(&*f.dimension, "minecraft:overworld");
         assert_eq!(f.environment.dimension_type, "minecraft:overworld");
         assert_eq!(
@@ -6620,7 +6621,8 @@ mod tests {
             data_to_keep: 0,
         });
         let f = r.frame(10);
-        assert_eq!(f.epoch, 2);
+        let second = f.epoch;
+        assert!(second > first);
         assert_eq!(&*f.dimension, "minecraft:the_nether");
         assert!(!f.environment.has_skylight);
         assert_eq!(
@@ -6636,21 +6638,21 @@ mod tests {
         assert!(!r.scene.is_current(old.stamp()));
         let mut out = Vec::new();
         let drained = r.scene.drain_dirty(&mut out);
-        assert_eq!(drained.epoch, 2);
+        assert_eq!(drained.epoch, second);
         assert!(drained.rescan.is_some() && out.is_empty());
         // A respawn in the same dimension keeps the level and its epoch.
         r.packet(play::Clientbound::Respawn {
             spawn: Box::new(spawn(1, "minecraft:the_nether")),
             data_to_keep: 0,
         });
-        assert_eq!(r.frame(10).epoch, 2);
+        assert_eq!(r.frame(10).epoch, second);
 
         // Back to configuration: the level is gone.
         r.packet(play::Clientbound::StartConfiguration);
         r.game.manual_ms = Some(r.ms + 10);
         assert!(r.game.frame(FrameInput::default()));
         assert!(r.scene.frame().is_none());
-        assert!(r.scene.with_terrain(|t| t.is_empty() && t.epoch() == 3));
+        assert!(r.scene.with_terrain(|t| t.is_empty() && t.epoch() > second));
     }
 
     /// Frame `i` of a scripted run: turns every frame, with scrolls, hotbar keys, use
