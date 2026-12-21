@@ -429,6 +429,9 @@ struct Candidate {
     /// Extensions to enable (all checked to be present).
     extensions: Vec<&'static CStr>,
     core13: bool,
+    /// `shaderSampledImageArrayDynamicIndexing`: every table's shaders pick textures and
+    /// samplers by a number of the draw's. The device is created with it where it is there.
+    dynamic_indexing: bool,
     /// The transfer family to create a queue from (`caps.transfer_family` unless disabled).
     use_transfer: Option<u32>,
 }
@@ -1385,6 +1388,7 @@ fn evaluate(
         caps,
         extensions,
         core13,
+        dynamic_indexing: sampled_image_dynamic_indexing,
         use_transfer: None,
     })
 }
@@ -1501,11 +1505,8 @@ fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Erro
     // The fixed table is made without descriptor indexing, also where the device has it
     // (when the path was asked for): a shader that still needs it then fails to load.
     let indexed = c.caps.texture_table != TextureTablePath::Fixed;
-    // The fixed table's shaders declare the capability of indexing an array of images
-    // (the path is chosen only where the device has it); the others' do not, and their
-    // device is made as it always was.
     let core = vk::PhysicalDeviceFeatures::default()
-        .shader_sampled_image_array_dynamic_indexing(!indexed)
+        .shader_sampled_image_array_dynamic_indexing(c.dynamic_indexing)
         .multi_draw_indirect(optional.multi_draw_indirect)
         .draw_indirect_first_instance(optional.draw_indirect_first_instance)
         .sampler_anisotropy(optional.sampler_anisotropy)
@@ -1608,6 +1609,7 @@ mod tests {
             },
             extensions: Vec::new(),
             core13: true,
+            dynamic_indexing: true,
             use_transfer: None,
         }
     }

@@ -71,7 +71,79 @@ macro_rules! spirv {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+
+    /// What a fragment shader is given may differ between the instances of one draw. An
+    /// index into the textures or samplers that comes from it has to be marked
+    /// (`nonuniformEXT`), or a GPU may read them all with one instance's.
+    #[test]
+    fn an_index_from_a_fragments_inputs_is_marked_as_non_uniform() {
+        let mut found = 0;
+        for s in ALL.iter().filter(|s| s.name.ends_with(".frag")) {
+            let words = s.words();
+            let mut code = Vec::new();
+            let mut at = 5;
+            while at < words.len() {
+                let len = (words[at] >> 16) as usize;
+                code.push((words[at] & 0xFFFF, &words[at + 1..at + len]));
+                at += len;
+            }
+            let (mut varies, mut tables, mut marked) = (HashSet::new(), Vec::new(), Vec::new());
+            for &(op, w) in &code {
+                match op {
+                    // OpDecorate NonUniform; OpVariable: an input, or a table (the storage
+                    // class of samplers and images is UniformConstant).
+                    71 if w[1] == 5300 => marked.push(w[0]),
+                    59 if w[2] == 1 => _ = varies.insert(w[1]),
+                    59 if w[2] == 0 => tables.push(w[1]),
+                    _ => {}
+                }
+            }
+            // What is computed from an input, until nothing more is (loops go backwards).
+            loop {
+                let before = varies.len();
+                for &(op, w) in &code {
+                    let from = match op {
+                        // OpStore: into the variable.
+                        62 => {
+                            if varies.contains(&w[1]) {
+                                varies.insert(w[0]);
+                            }
+                            continue;
+                        }
+                        // OpExtInst: a set and a number before the operands.
+                        12 => &w[4..],
+                        // OpLoad, OpCompositeExtract, OpCopyObject: the first operand.
+                        61 | 81 | 83 => &w[2..3],
+                        // OpAccessChain, OpVectorShuffle's vectors, conversions,
+                        // arithmetic, comparisons, bits, OpPhi.
+                        65 | 80 | 109..=205 | 245 => &w[2..],
+                        79 => &w[2..4],
+                        _ => continue,
+                    };
+                    if from.iter().any(|id| varies.contains(id)) {
+                        varies.insert(w[1]);
+                    }
+                }
+                if varies.len() == before {
+                    break;
+                }
+            }
+            for &(op, w) in &code {
+                if op == 65 && tables.contains(&w[2]) && varies.contains(&w[3]) {
+                    found += 1;
+                    assert!(
+                        marked.contains(&w[1]),
+                        "{}: an index that may differ within a draw is not marked",
+                        s.name
+                    );
+                }
+            }
+        }
+        assert!(found > 0, "no shader picks by an input");
+    }
 
     #[test]
     fn every_module_is_spirv() {
