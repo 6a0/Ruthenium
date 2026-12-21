@@ -59,8 +59,11 @@ enum Picture {
 /// See the module docs.
 #[derive(Debug)]
 pub(crate) struct CameraOverlays {
-    /// The pictures by file (`minecraft:textures/misc/spyglass_scope.png`).
-    pictures: Vec<(String, Picture)>,
+    /// The pictures by file (`minecraft:textures/misc/spyglass_scope.png`), each with the
+    /// frame that wanted it last.
+    pictures: Vec<(String, Picture, u64)>,
+    /// Counts the frames ([`Self::stage`]).
+    now: u64,
     scope: ScopeScale,
     layout: Vec<OverlayQuad>,
     /// The frame's quads, each with how it is sampled and the pipeline it is drawn with.
@@ -76,6 +79,7 @@ impl CameraOverlays {
     pub fn new() -> CameraOverlays {
         CameraOverlays {
             pictures: Vec::new(),
+            now: 0,
             scope: ScopeScale::default(),
             layout: Vec::new(),
             drawn: Vec::new(),
@@ -85,21 +89,23 @@ impl CameraOverlays {
 
     /// The picture of file `path`, wanted from now on if it is not known.
     fn picture(&mut self, path: &str) -> Option<&Picture> {
-        let at = match self.pictures.iter().position(|(p, _)| p == path) {
+        let at = match self.pictures.iter().position(|(p, ..)| p == path) {
             Some(at) => at,
             None if self.pictures.len() < MAX_PICTURES => {
-                self.pictures.push((path.to_owned(), Picture::Wanted));
+                self.pictures
+                    .push((path.to_owned(), Picture::Wanted, self.now));
                 self.pictures.len() - 1
             }
             None => return None,
         };
+        self.pictures[at].2 = self.now;
         Some(&self.pictures[at].1)
     }
 
     /// The files wanted since the last call, each asked for once.
     pub fn wanted(&mut self) -> Vec<String> {
         let mut out = Vec::new();
-        for (path, p) in &mut self.pictures {
+        for (path, p, _) in &mut self.pictures {
             if matches!(p, Picture::Wanted) {
                 *p = Picture::Asked;
                 out.push(path.clone());
@@ -110,7 +116,7 @@ impl CameraOverlays {
 
     /// The answer for a file asked for: its picture, or none in the packs.
     pub fn found(&mut self, path: &str, image: Option<OverlayImage>) {
-        if let Some((_, p)) = self.pictures.iter_mut().find(|(p, _)| p == path) {
+        if let Some((_, p, _)) = self.pictures.iter_mut().find(|(p, ..)| p == path) {
             let whole = |i: &OverlayImage| {
                 i.image.width > 0
                     && i.image.rgba.len() == i.image.width as usize * i.image.height as usize * 4
@@ -125,7 +131,7 @@ impl CameraOverlays {
     /// The first picture read and not yet on the GPU, taken out (its place says
     /// Missing until it is put back); the others are left as they are.
     fn take_waiting(&mut self) -> Option<(usize, OverlayImage)> {
-        let at = (self.pictures.iter()).position(|(_, p)| matches!(p, Picture::Waiting(_)))?;
+        let at = (self.pictures.iter()).position(|(_, p, _)| matches!(p, Picture::Waiting(_)))?;
         match std::mem::replace(&mut self.pictures[at].1, Picture::Missing) {
             Picture::Waiting(i) => Some((at, i)),
             _ => None,
@@ -134,6 +140,7 @@ impl CameraOverlays {
 
     /// Starts the uploads of the pictures read since.
     pub fn stage(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {
+        self.now += 1;
         while let Some((at, i)) = self.take_waiting() {
             let p = &mut self.pictures[at].1;
             match textures.create_with(
@@ -152,6 +159,29 @@ impl CameraOverlays {
         }
     }
 
+    /// Lets go of the pictures not drawn lately, and says how many: worn or looked through
+    /// again, they are read again.
+    pub fn let_go_unused(&mut self, textures: &mut TextureTable) -> usize {
+        let gone = self.take_unused();
+        for &id in &gone {
+            textures.destroy(id);
+        }
+        gone.len()
+    }
+
+    fn take_unused(&mut self) -> Vec<TextureId> {
+        let now = self.now;
+        let mut gone = Vec::new();
+        self.pictures.retain(|(_, p, used)| match p {
+            Picture::Ready(id, _) if used + crate::UNUSED_FRAMES <= now => {
+                gone.push(*id);
+                false
+            }
+            _ => true,
+        });
+        gone
+    }
+
     /// Carries the scope's growth over from the HUD it replaces (its pictures are read
     /// again, from the new packs).
     pub fn continue_from(&mut self, old: &CameraOverlays) {
@@ -160,7 +190,7 @@ impl CameraOverlays {
     }
 
     pub fn destroy(self, textures: &mut TextureTable) {
-        for (_, p) in self.pictures {
+        for (_, p, _) in self.pictures {
             if let Picture::Ready(id, _) = p {
                 textures.destroy(id);
             }
@@ -348,6 +378,30 @@ mod tests {
             o.picture(POWDER_SNOW_TEXTURE),
             Some(Picture::Missing)
         ));
+    }
+
+    /// A picture on the GPU goes once nothing was drawn of it for a while, and is asked for
+    /// again when next worn.
+    #[test]
+    fn a_picture_not_drawn_lately_goes_and_comes_back() {
+        let mut o = CameraOverlays::new();
+        for p in [SCOPE_TEXTURE, PUMPKIN_TEXTURE] {
+            o.picture(p);
+        }
+        o.wanted();
+        for p in &mut o.pictures {
+            p.1 = Picture::Ready(TextureId::MISSING, SamplerId::NearestClamp);
+        }
+        o.now += crate::UNUSED_FRAMES;
+        assert!(o.picture(PUMPKIN_TEXTURE).is_some());
+        assert_eq!(o.take_unused().len(), 1);
+        assert!(o.take_unused().is_empty());
+        assert!(matches!(
+            o.picture(PUMPKIN_TEXTURE),
+            Some(Picture::Ready(..))
+        ));
+        assert!(matches!(o.picture(SCOPE_TEXTURE), Some(Picture::Wanted)));
+        assert_eq!(o.wanted(), [SCOPE_TEXTURE]);
     }
 
     /// A server naming ever more pictures stops being asked after the limit.

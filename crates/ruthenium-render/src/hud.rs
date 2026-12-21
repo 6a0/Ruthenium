@@ -37,6 +37,9 @@ const VIGNETTE_STEP: f32 = 0.01;
 /// up for long.
 const VIGNETTE_TICKS: u64 = 200;
 
+/// Screens' pictures kept however long ago they were shown.
+const CONTAINERS_KEPT: usize = 4;
+
 /// `Lightmap.getBrightness`: how bright light of `level` (0 to 15) is in a dimension
 /// with that ambient light.
 fn brightness(ambient: f32, level: i32) -> f32 {
@@ -357,6 +360,41 @@ mod tests {
         };
         layer.clear();
         assert!(layer.atlas.is_none());
+    }
+
+    fn hud() -> Hud {
+        let atlas = Atlas {
+            def: ruthenium_assets::atlas::ATLASES[0],
+            width: 0,
+            height: 0,
+            max_level: 0,
+            levels: Vec::new(),
+            sprites: Default::default(),
+            animated: Vec::new(),
+            warnings: Vec::new(),
+        };
+        Hud::new(atlas, None, Vec::new())
+    }
+
+    /// Of the screens' pictures those shown long ago go, oldest first, and are wanted again
+    /// when their screen next opens; the last few stay.
+    #[test]
+    fn screens_not_shown_lately_give_up_their_pictures() {
+        let resources = std::sync::Arc::new(ruthenium_assets::Resources::new(Vec::new()));
+        let mut hud = hud().with_resources(Some(resources));
+        hud.containers = (0..8u64)
+            .map(|i| ContainerPicture {
+                name: i.to_string(),
+                texture: TextureId::MISSING,
+                used: std::cell::Cell::new(i),
+            })
+            .collect();
+        hud.now = crate::UNUSED_FRAMES + 1;
+        assert_eq!(hud.take_unused_containers().len(), 2);
+        assert!(hud.containers.iter().all(|c| c.used.get() >= 2));
+        hud.now += 100;
+        assert_eq!(hud.take_unused_containers().len(), 2);
+        assert_eq!(hud.containers.len(), CONTAINERS_KEPT);
     }
 
     #[test]
@@ -1482,7 +1520,9 @@ pub(crate) struct Hud {
     hotbar_atlas_quads: Vec<Quad>,
     /// The container screens' pictures, until staged, then their textures by name.
     containers_waiting: Vec<(String, SkyImage)>,
-    containers: Vec<(String, TextureId)>,
+    containers: Vec<ContainerPicture>,
+    /// Counts the frames ([`Self::stage`]).
+    now: u64,
     /// Resource stack for lazy on-demand container/advancement background decoding,
     /// names requested by open screens, and names absent from the active packs.
     resources: Option<std::sync::Arc<ruthenium_assets::Resources>>,
@@ -1530,9 +1570,10 @@ pub(crate) struct Hud {
     /// Container screens draw their entities beside the slots, the mount and the
     /// smithing table's armour stand (a dev flag turns them off).
     gui_entity_shown: bool,
-    /// The maps' pictures on the GPU (`MapTextureManager`): each map's id, texture and
-    /// the version of its colours it shows, all of the level's maps of `map_store`.
-    map_textures: Vec<(i32, TextureId, u64)>,
+    /// The picture on the GPU of the map a container screen shows, one of the level's maps
+    /// of `map_store`. (The game gives every map a texture of its own; a screen shows one
+    /// at a time.)
+    map_picture: Option<MapPicture>,
     map_store: u64,
     /// This frame's pictures ready to draw: the map's id and the texture's index.
     map_ready: Vec<(i32, u32)>,
@@ -1552,6 +1593,23 @@ pub struct MenuItem {
     pub y: f32,
     pub size: f32,
     pub clip: [i32; 4],
+}
+
+/// A screen's picture on the GPU, and the frame that wanted it last.
+#[derive(Debug)]
+struct ContainerPicture {
+    name: String,
+    texture: TextureId,
+    used: std::cell::Cell<u64>,
+}
+
+/// The map a container screen shows, on the GPU: its texture, whose it is and which
+/// version of its colours.
+#[derive(Debug, Clone, Copy)]
+struct MapPicture {
+    id: i32,
+    version: u64,
+    texture: TextureId,
 }
 
 /// One layer of a dialog's screen, made ready to draw: the quads under its items, its
@@ -1791,6 +1849,7 @@ impl Hud {
             hotbar_atlas_quads: Vec::new(),
             containers_waiting: containers,
             containers: Vec::new(),
+            now: 0,
             resources: None,
             containers_wanted: std::cell::RefCell::new(Vec::new()),
             containers_missing: Vec::new(),
@@ -1812,7 +1871,7 @@ impl Hud {
             menu_drawn: Vec::new(),
             gui_book_shown: true,
             gui_entity_shown: true,
-            map_textures: Vec::new(),
+            map_picture: None,
             map_store: 0,
             map_ready: Vec::new(),
             map_decorations: None,
@@ -1847,9 +1906,9 @@ impl Hud {
     }
 
     /// `MapTextureManager.prepareMapTexture` for the map a container screen shows
-    /// (`shown`): its picture is made the first time, and made again whole when its
-    /// colours changed (`MapInstance.updateTextureIfNeeded`); the pictures go with the
-    /// level's maps (`resetData`). `on`: whether maps are drawn at all. Before the
+    /// (`shown`): its picture is made the first time, and made again whole when another
+    /// map is shown or its colours changed (`MapInstance.updateTextureIfNeeded`); it goes
+    /// with the level's maps (`resetData`). `on`: whether maps are drawn at all. Before the
     /// frame's `UploadRing::record`.
     pub fn map_stage(
         &mut self,
@@ -1861,8 +1920,8 @@ impl Hud {
     ) {
         self.map_pictures = on;
         if maps.store != self.map_store {
-            for (_, t, _) in self.map_textures.drain(..) {
-                textures.destroy(t);
+            if let Some(m) = self.map_picture.take() {
+                textures.destroy(m.texture);
             }
             self.map_store = maps.store;
         }
@@ -1873,9 +1932,9 @@ impl Hud {
             return;
         };
         let side = ruthenium_sim::map::MAP_SIZE as u32;
-        match self.map_textures.iter_mut().find(|(m, ..)| *m == id) {
-            Some((_, t, version)) => {
-                if *version == data.version || !textures.is_ready(*t) {
+        match &mut self.map_picture {
+            Some(m) => {
+                if (m.id, m.version) == (id, data.version) || !textures.is_ready(m.texture) {
                     return;
                 }
                 let region = ruthenium_gpu::ImageRegion {
@@ -1887,10 +1946,10 @@ impl Hud {
                 };
                 // (A full ring: next frame.)
                 if textures
-                    .update(uploads, *t, &[(region, &data.rgba())])
+                    .update(uploads, m.texture, &[(region, &data.rgba())])
                     .is_ok()
                 {
-                    *version = data.version;
+                    (m.id, m.version) = (id, data.version);
                 }
             }
             None => {
@@ -1900,9 +1959,11 @@ impl Hud {
                     &[&data.rgba()],
                     Arrival::NextFrame,
                 );
-                if let Ok(t) = made {
-                    self.map_textures.push((id, t, data.version));
-                }
+                self.map_picture = made.ok().map(|texture| MapPicture {
+                    id,
+                    version: data.version,
+                    texture,
+                });
             }
         }
     }
@@ -2116,8 +2177,9 @@ impl Hud {
     }
 
     fn container_texture(&self, name: &str, textures: &TextureTable) -> Option<u32> {
-        if let Some((_, t)) = self.containers.iter().find(|(n, _)| n == name) {
-            return textures.is_ready(*t).then_some(t.index());
+        if let Some(c) = self.containers.iter().find(|c| c.name == name) {
+            c.used.set(self.now);
+            return textures.is_ready(c.texture).then_some(c.texture.index());
         }
         if self.resources.is_some() && !self.containers_missing.iter().any(|n| n == name) {
             let mut wanted = self.containers_wanted.borrow_mut();
@@ -2315,7 +2377,7 @@ impl Hud {
             let wanted = std::mem::take(&mut *self.containers_wanted.borrow_mut());
             let mut remaining = Vec::new();
             for name in wanted {
-                if self.containers.iter().any(|(n, _)| n == &name)
+                if self.containers.iter().any(|c| c.name == name)
                     || self.containers_waiting.iter().any(|(n, _)| n == &name)
                     || self.containers_missing.iter().any(|n| n == &name)
                 {
@@ -2355,14 +2417,23 @@ impl Hud {
                 &[&image.rgba],
                 Arrival::Background,
             ) {
-                Ok(id) => self.containers.push((name, id)),
+                Ok(texture) => self.containers.push(ContainerPicture {
+                    name,
+                    texture,
+                    used: std::cell::Cell::new(self.now),
+                }),
                 Err(e) if e.try_again() => {
                     self.containers_waiting.push((name, image));
                     break;
                 }
-                Err(_) => {}
+                // (Asked for again, it would be read again only to fail again.)
+                Err(e) => {
+                    eprintln!("[render] no picture for the {name} screen: {e}");
+                    self.containers_missing.push(name);
+                }
             }
         }
+        self.now += 1;
         self.camera_overlays.stage(textures, uploads);
         if let Some(image) = self.vignette_waiting.take() {
             let whole = image.rgba.len() == image.width as usize * image.height as usize * 4;
@@ -2437,6 +2508,34 @@ impl Hud {
         self.stats
     }
 
+    /// Lets go of the pictures no screen or overlay was drawn from lately, and says how
+    /// many. Each is read again when it is next wanted.
+    pub fn let_go_unused(&mut self, textures: &mut TextureTable) -> usize {
+        let gone = self.take_unused_containers();
+        for &id in &gone {
+            textures.destroy(id);
+        }
+        gone.len() + self.camera_overlays.let_go_unused(textures)
+    }
+
+    /// Takes out the screens' pictures not wanted lately, but for the last few: those
+    /// opened again and again are there at once.
+    fn take_unused_containers(&mut self) -> Vec<TextureId> {
+        let mut gone = Vec::new();
+        // (Without the packs to read them from they could not come back.)
+        while self.containers.len() > CONTAINERS_KEPT && self.resources.is_some() {
+            let oldest = (self.containers.iter().enumerate())
+                .min_by_key(|(_, c)| c.used.get())
+                .filter(|(_, c)| c.used.get() + crate::UNUSED_FRAMES <= self.now)
+                .map(|(i, _)| i);
+            let Some(i) = oldest else {
+                break;
+            };
+            gone.push(self.containers.swap_remove(i).texture);
+        }
+        gone
+    }
+
     /// Carries what the HUD counts over time (how dark the vignette is, the hearts'
     /// state) over from the HUD it replaces.
     pub fn continue_from(&mut self, old: &Hud) {
@@ -2473,8 +2572,8 @@ impl Hud {
             .into_iter()
             .chain(self.vignette_picture)
             .chain(self.space_cache.map(|c| c.target))
-            .chain(self.containers.into_iter().map(|(_, id)| id))
-            .chain(self.map_textures.into_iter().map(|(_, id, _)| id));
+            .chain(self.containers.into_iter().map(|c| c.texture))
+            .chain(self.map_picture.map(|m| m.texture));
         for id in ids {
             textures.destroy(id);
         }
@@ -3453,8 +3552,8 @@ impl Hud {
             });
             self.map_ready.clear();
             if self.map_pictures {
-                let ready = self.map_textures.iter().filter(|m| textures.is_ready(m.1));
-                (self.map_ready).extend(ready.map(|(id, t, _)| (*id, t.index())));
+                let ready = (self.map_picture).filter(|m| textures.is_ready(m.texture));
+                (self.map_ready).extend(ready.map(|m| (m.id, m.texture.index())));
             }
             let pictures = GuiBannerPictures { models, textures };
             let draw = ContainerDraw {

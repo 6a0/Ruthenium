@@ -50,6 +50,9 @@ pub use gui::GuiFrame;
 pub use hitboxes::HitboxStyle;
 pub use hud::{HudParams, HudStats, MenuItem};
 
+/// Frames a picture that can be made again goes undrawn before it may be let go of.
+pub(crate) const UNUSED_FRAMES: u64 = 600;
+
 /// What a dialog's or book's screen is laid out and drawn with ([`Renderer::dialog_frame`]).
 #[allow(missing_debug_implementations)]
 pub struct DialogFrame<'a> {
@@ -3535,6 +3538,15 @@ impl Renderer {
                         &mut self.textures,
                         &mut self.uploads,
                     );
+                }
+                // A table with few slots left: what stands idle makes room for what waits.
+                if self.textures.spare() < block_entity::renderer::KEPT_BACK {
+                    if let Some(models) = &mut self.block_entities {
+                        models.let_go_unused(&mut self.textures);
+                    }
+                    if let Some(hud) = &mut self.hud {
+                        hud.let_go_unused(&mut self.textures);
+                    }
                 }
                 lap.was(&mut self.world_times, part::STAGE_OTHER);
                 renderer.set_environment(&w.frame.environment);
