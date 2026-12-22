@@ -162,11 +162,8 @@ pub fn gather(
         } else {
             unfrozen
         };
-        let p = f64::from(partial);
-        let rel: [f32; 3] = std::array::from_fn(|i| {
-            let pos = e.old_position[i] + (e.position[i] - e.old_position[i]) * p;
-            (pos - camera[i]) as f32
-        });
+        let at = ruthenium_sim::scene::place_at(e.old_position, e.position, e.on_ground, partial);
+        let rel: [f32; 3] = std::array::from_fn(|i| (at[i] - camera[i]) as f32);
         let hw = e.size[0] * 0.5;
         let h = e.size[1];
         let x = [rel[0] - hw, rel[0] + hw];

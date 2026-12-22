@@ -1116,6 +1116,19 @@ impl Frame {
     }
 }
 
+/// Where something is that a tick took from `old` to `now`, at `motion`
+/// ([`Frame::motion_tick_unfrozen`]). What a fall has brought to the ground
+/// (`on_ground`) stays on it past the tick's end: going on, it would be drawn in the
+/// ground until the next tick's frame, its shadow with nothing to lie on.
+pub fn place_at(old: [f64; 3], now: [f64; 3], on_ground: bool, motion: f32) -> [f64; 3] {
+    let t = f64::from(motion);
+    let mut at: [f64; 3] = std::array::from_fn(|i| old[i] + t * (now[i] - old[i]));
+    if on_ground {
+        at[1] = at[1].max(old[1].min(now[1]));
+    }
+    at
+}
+
 #[derive(Debug)]
 struct Shared {
     terrain: RwLock<Terrain>,
@@ -2093,5 +2106,17 @@ mod tests {
         assert_eq!(f.motion_tick_unfrozen(at(500)), 1.0 + OVERDUE);
         f.frozen = true;
         assert_eq!(f.partial_tick(t0), 1.0);
+    }
+
+    #[test]
+    fn what_has_landed_stays_on_the_ground_while_the_next_tick_is_late() {
+        let (old, now) = ([0.0, 64.5, 0.0], [1.0, 64.0, -1.0]);
+        // Falling, it goes on in every direction.
+        assert_eq!(place_at(old, now, false, 1.125), [1.125, 63.9375, -1.125]);
+        // Landed, only along the ground; until then as ever.
+        assert_eq!(place_at(old, now, true, 1.125), [1.125, 64.0, -1.125]);
+        assert_eq!(place_at(old, now, true, 0.5), [0.5, 64.25, -0.5]);
+        // A step up goes on.
+        assert_eq!(place_at(now, old, true, 1.125)[1], 64.5625);
     }
 }

@@ -419,7 +419,7 @@ pub(super) struct Moment {
 
 /// Where an entity is between its last two ticks.
 pub(super) fn position(e: &EntityRecord, partial: f32) -> [f64; 3] {
-    std::array::from_fn(|i| mth::lerp_f64(f64::from(partial), e.old_position[i], e.position[i]))
+    ruthenium_sim::scene::place_at(e.old_position, e.position, e.on_ground, partial)
 }
 
 /// Parameters of `InventoryScreen.renderEntityInInventoryFollowsMouse`.

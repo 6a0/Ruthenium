@@ -603,10 +603,9 @@ fn world_view_from_camera(
     let camera_partial = camera_partial_tick(f, now);
     let motion_tick = f.motion_tick_unfrozen(now);
     let motion = camera_motion_tick(f, now);
-    let t = f64::from(motion);
     let p = &f.player;
     let mut position: [f64; 3] =
-        std::array::from_fn(|i| p.old_position[i] + (p.position[i] - p.old_position[i]) * t);
+        ruthenium_sim::scene::place_at(p.old_position, p.position, p.on_ground, motion);
     let (mut y_rot, mut x_rot) = (camera.y_rot, camera.x_rot);
     let mut eye_height = p.eye_height;
     // A spectated entity's eyes instead (`Camera.alignWithEntity`, Camera.java:250): its
@@ -616,8 +615,7 @@ fn world_view_from_camera(
         .camera_entity
         .and_then(|id| f.entities.iter().find(|e| e.id == id))
     {
-        position =
-            std::array::from_fn(|i| e.old_position[i] + (e.position[i] - e.old_position[i]) * t);
+        position = ruthenium_sim::scene::place_at(e.old_position, e.position, e.on_ground, motion);
         let head = e
             .mob
             .as_ref()

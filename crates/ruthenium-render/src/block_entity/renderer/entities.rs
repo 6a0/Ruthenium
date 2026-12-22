@@ -695,9 +695,8 @@ fn fishing_hand_pos(
         p = [p[0], p[1] * cx + p[2] * sx, p[2] * cx - p[1] * sx];
         // `owner.getEyePosition(partialTicks)`.
         let pl = &frame.player;
-        let t = f64::from(partial);
-        let eye: [f64; 3] =
-            std::array::from_fn(|i| pl.old_position[i] + (pl.position[i] - pl.old_position[i]) * t);
+        let eye =
+            ruthenium_sim::scene::place_at(pl.old_position, pl.position, pl.on_ground, partial);
         return Some([
             eye[0] + p[0],
             eye[1] + f64::from(pl.eye_height) + p[1],
