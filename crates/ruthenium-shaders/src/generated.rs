@@ -310,12 +310,6 @@ pub static SIGN_TEXT_NOFOG_FRAG: Spirv = crate::spirv!("sign_text_nofog.frag");
 /// `glsl/sign_text_nofog.vert`
 pub static SIGN_TEXT_NOFOG_VERT: Spirv = crate::spirv!("sign_text_nofog.vert");
 
-/// `glsl/sky.frag`
-pub static SKY_FRAG: Spirv = crate::spirv!("sky.frag");
-
-/// `glsl/sky.vert`
-pub static SKY_VERT: Spirv = crate::spirv!("sky.vert");
-
 /// `glsl/sky_flat.frag`
 pub static SKY_FLAT_FRAG: Spirv = crate::spirv!("sky_flat.frag");
 
@@ -520,8 +514,6 @@ pub static ALL: &[&Spirv] = &[
     &SIGN_TEXT_VERT,
     &SIGN_TEXT_NOFOG_FRAG,
     &SIGN_TEXT_NOFOG_VERT,
-    &SKY_FRAG,
-    &SKY_VERT,
     &SKY_FLAT_FRAG,
     &SKY_FLAT_VERT,
     &SKY_TEX_FRAG,

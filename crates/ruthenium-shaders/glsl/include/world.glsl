@@ -74,18 +74,6 @@ uint cull_box_section(uint at) {
     return frame_words[at + 6u];
 }
 
-// One draw of the sky: the dome, the glow of a sunrise, the sun, the moon, the stars.
-#define SKY_WORDS 16u
-
-// From the draw's own space, in blocks around the camera, to clip space, columns first.
-mat4 sky_transform(uint at) {
-    return mat4(
-        uintBitsToFloat(frame_words[at + 0u]), uintBitsToFloat(frame_words[at + 1u]), uintBitsToFloat(frame_words[at + 2u]), uintBitsToFloat(frame_words[at + 3u]),
-        uintBitsToFloat(frame_words[at + 4u]), uintBitsToFloat(frame_words[at + 5u]), uintBitsToFloat(frame_words[at + 6u]), uintBitsToFloat(frame_words[at + 7u]),
-        uintBitsToFloat(frame_words[at + 8u]), uintBitsToFloat(frame_words[at + 9u]), uintBitsToFloat(frame_words[at + 10u]), uintBitsToFloat(frame_words[at + 11u]),
-        uintBitsToFloat(frame_words[at + 12u]), uintBitsToFloat(frame_words[at + 13u]), uintBitsToFloat(frame_words[at + 14u]), uintBitsToFloat(frame_words[at + 15u]));
-}
-
 // One part of a model: record number gl_InstanceIndex from the offset in push constants.
 #define MODEL_PART_WORDS 16u
 
@@ -449,82 +437,4 @@ uint lit_quad_light_cd(uint at) {
 // An index into the texture table.
 uint lit_quad_texture(uint at) {
     return frame_words[at + 26u];
-}
-
-// One particle: record number gl_InstanceIndex from the offset in push constants.
-#define PARTICLE_WORDS 28u
-
-// Where its middle was a tick ago, in blocks from the records' origin.
-vec3 particle_old(uint at) {
-    return vec3(uintBitsToFloat(frame_words[at + 0u]), uintBitsToFloat(frame_words[at + 1u]), uintBitsToFloat(frame_words[at + 2u]));
-}
-
-// Half its side, in blocks.
-float particle_size(uint at) {
-    return uintBitsToFloat(frame_words[at + 3u]);
-}
-
-// Where its middle is now.
-vec3 particle_position(uint at) {
-    return vec3(uintBitsToFloat(frame_words[at + 4u]), uintBitsToFloat(frame_words[at + 5u]), uintBitsToFloat(frame_words[at + 6u]));
-}
-
-// Its age in ticks, for one that grows into its size.
-float particle_age(uint at) {
-    return uintBitsToFloat(frame_words[at + 7u]);
-}
-
-// Where its picture is read at its left, top, right and bottom.
-vec4 particle_uv(uint at) {
-    return vec4(uintBitsToFloat(frame_words[at + 8u]), uintBitsToFloat(frame_words[at + 9u]), uintBitsToFloat(frame_words[at + 10u]), uintBitsToFloat(frame_words[at + 11u]));
-}
-
-// What the picture is multiplied by: red in the low byte, then green, blue and alpha.
-uint particle_colour(uint at) {
-    return frame_words[at + 12u];
-}
-
-// Block light in the low half and sky light in the high one, each 0 to 240.
-uint particle_light(uint at) {
-    return frame_words[at + 13u];
-}
-
-// Its lifetime in ticks, for one that grows into its size over a thirty-second of it; 0 for one that does not grow.
-float particle_lifetime(uint at) {
-    return uintBitsToFloat(frame_words[at + 14u]);
-}
-
-// The sheet its picture is in, an index into the texture table.
-uint particle_texture(uint at) {
-    return frame_words[at + 15u];
-}
-
-// Half its side a tick on: the size goes from size to this through the tick.
-float particle_size_end(uint at) {
-    return uintBitsToFloat(frame_words[at + 16u]);
-}
-
-// Its colour a tick on.
-uint particle_colour_end(uint at) {
-    return frame_words[at + 17u];
-}
-
-// Its light a tick on.
-uint particle_light_end(uint at) {
-    return frame_words[at + 18u];
-}
-
-// 0: the camera, turned by turn.x; 1: upright, turned only about the vertical as the camera is, and by turn.x; 2: turned by the quaternion turn (x, y, z, w).
-uint particle_facing(uint at) {
-    return frame_words[at + 19u];
-}
-
-// The roll (x) or the quaternion at the tick's start.
-vec4 particle_turn(uint at) {
-    return vec4(uintBitsToFloat(frame_words[at + 20u]), uintBitsToFloat(frame_words[at + 21u]), uintBitsToFloat(frame_words[at + 22u]), uintBitsToFloat(frame_words[at + 23u]));
-}
-
-// The same a tick on.
-vec4 particle_turn_end(uint at) {
-    return vec4(uintBitsToFloat(frame_words[at + 24u]), uintBitsToFloat(frame_words[at + 25u]), uintBitsToFloat(frame_words[at + 26u]), uintBitsToFloat(frame_words[at + 27u]));
 }

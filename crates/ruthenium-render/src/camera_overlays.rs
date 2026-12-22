@@ -245,8 +245,8 @@ impl CameraOverlays {
                 _ => q.uv,
             };
             let pipeline = match q.blend {
-                OverlayBlend::Translucent => PipelineId::WorldGui,
-                OverlayBlend::Additive => PipelineId::NauseaOverlay,
+                OverlayBlend::Translucent => PipelineId::CameraOverlayAlpha,
+                OverlayBlend::Additive => PipelineId::CameraOverlayAdd,
             };
             let quad = Quad {
                 rect: q.rect,

@@ -202,17 +202,6 @@ pub const CULL_BOX: Record = Record {
     ],
 };
 
-/// What one draw of the sky reads in its vertex stage.
-pub const SKY: Record = Record {
-    name: "sky",
-    doc: "One draw of the sky: the dome, the glow of a sunrise, the sun, the moon, the stars.",
-    fields: &[Field {
-        name: "transform",
-        ty: Ty::Mat4,
-        doc: "From the draw's own space, in blocks around the camera, to clip space, columns first.",
-    }],
-};
-
 /// What one part of a drawn model reads: found by the instance number.
 pub const MODEL_PART: Record = Record {
     name: "model_part",
@@ -630,96 +619,12 @@ pub const LIT_QUAD: Record = Record {
     ],
 };
 
-/// One particle: a square that faces the camera.
-pub const PARTICLE: Record = Record {
-    name: "particle",
-    doc: "One particle: record number gl_InstanceIndex from the offset in push constants.",
-    fields: &[
-        Field {
-            name: "old",
-            ty: Ty::Vec3,
-            doc: "Where its middle was a tick ago, in blocks from the records' origin.",
-        },
-        Field {
-            name: "size",
-            ty: Ty::Float,
-            doc: "Half its side, in blocks.",
-        },
-        Field {
-            name: "position",
-            ty: Ty::Vec3,
-            doc: "Where its middle is now.",
-        },
-        Field {
-            name: "age",
-            ty: Ty::Float,
-            doc: "Its age in ticks, for one that grows into its size.",
-        },
-        Field {
-            name: "uv",
-            ty: Ty::Vec4,
-            doc: "Where its picture is read at its left, top, right and bottom.",
-        },
-        Field {
-            name: "colour",
-            ty: Ty::Uint,
-            doc: "What the picture is multiplied by: red in the low byte, then green, blue and alpha.",
-        },
-        Field {
-            name: "light",
-            ty: Ty::Uint,
-            doc: "Block light in the low half and sky light in the high one, each 0 to 240.",
-        },
-        Field {
-            name: "lifetime",
-            ty: Ty::Float,
-            doc: "Its lifetime in ticks, for one that grows into its size over a thirty-second of it; 0 for one that does not grow.",
-        },
-        Field {
-            name: "texture",
-            ty: Ty::Uint,
-            doc: "The sheet its picture is in, an index into the texture table.",
-        },
-        Field {
-            name: "size_end",
-            ty: Ty::Float,
-            doc: "Half its side a tick on: the size goes from size to this through the tick.",
-        },
-        Field {
-            name: "colour_end",
-            ty: Ty::Uint,
-            doc: "Its colour a tick on.",
-        },
-        Field {
-            name: "light_end",
-            ty: Ty::Uint,
-            doc: "Its light a tick on.",
-        },
-        Field {
-            name: "facing",
-            ty: Ty::Uint,
-            doc: "0: the camera, turned by turn.x; 1: upright, turned only about the vertical as the camera is, and by turn.x; 2: turned by the quaternion turn (x, y, z, w).",
-        },
-        Field {
-            name: "turn",
-            ty: Ty::Vec4,
-            doc: "The roll (x) or the quaternion at the tick's start.",
-        },
-        Field {
-            name: "turn_end",
-            ty: Ty::Vec4,
-            doc: "The same a tick on.",
-        },
-    ],
-};
-
 /// Every record `world.glsl` has accessors for.
-pub const RECORDS: [&Record; 16] = [
+pub const RECORDS: [&Record; 14] = [
     &WORLD,
     &WORLD_MATRIX,
     &SECTION,
     &CULL_BOX,
-    &SKY,
     &MODEL_PART,
     &SIGN,
     &GLYPH,
@@ -730,7 +635,6 @@ pub const RECORDS: [&Record; 16] = [
     &CRACK,
     &WEATHER,
     &LIT_QUAD,
-    &PARTICLE,
 ];
 
 /// The text of `glsl/include/world.glsl`.
@@ -796,8 +700,6 @@ mod tests {
         assert_eq!(WORLD.offset("atlas_size"), 3);
         assert_eq!(WORLD.offset("lightmap"), 5);
         assert_eq!(WORLD.words(), 7);
-        assert_eq!(SKY.offset("transform"), 0);
-        assert_eq!(SKY.bytes(), 64);
         assert_eq!(WORLD_MATRIX.bytes(), 64);
         assert_eq!(SECTION.offset("visibility"), 3);
         assert_eq!(SECTION.bytes(), 16);

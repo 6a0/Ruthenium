@@ -24,7 +24,7 @@ use crate::terrain::View;
 /// Bytes of one sky vertex: a position, a texture coordinate and a colour.
 pub const SKY_VERTEX_BYTES: usize = 24;
 
-/// The layout the sky pipelines read: `sky.vert`'s inputs at locations 0, 1 and 2.
+/// The layout the sky pipelines read: `sky_tex.vert`'s inputs at locations 0, 1 and 2.
 pub const SKY_VERTEX: VertexInput = VertexInput {
     stride: SKY_VERTEX_BYTES as u32,
     attributes: &[
@@ -46,7 +46,7 @@ pub const SKY_VERTEX: VertexInput = VertexInput {
     instance_attributes: &[],
 };
 
-/// `sky.frag`'s kinds of draw.
+/// `sky_tex.frag`'s kinds of draw.
 pub(crate) const FOGGED: u32 = 0;
 pub(crate) const COLOURED: u32 = 1;
 const TEXTURED: u32 = 2;
@@ -1561,7 +1561,7 @@ mod tests {
         }
         assert_eq!(SkyOrder::default(), SkyOrder::Late);
         assert_eq!(SkyOrder::parse("never"), None);
-        // The push constants, where sky.vert and sky.frag declare them.
+        // The push constants, where sky_tex.vert and sky_tex.frag declare them.
         let m: [f32; 16] = std::array::from_fn(|i| i as f32 + 1.0);
         let push = sky_push(
             &m,

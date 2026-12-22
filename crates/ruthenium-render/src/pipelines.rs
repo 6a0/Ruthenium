@@ -299,6 +299,7 @@ pub enum PipelineId {
     Crosshair,
     CrosshairUniform,
     CameraOverlayAlpha,
+    /// Nausea's overlay, added to what is behind it (`GUI_NAUSEA_OVERLAY`).
     CameraOverlayAdd,
     Vignette,
     VignetteGray,
@@ -306,8 +307,6 @@ pub enum PipelineId {
     WaterOverlay,
     /// Fused underwater overlay + grayscale HUD vignette in one Premultiplied pass.
     WaterVignette,
-    /// Nausea's overlay, added to what is behind it (`GUI_NAUSEA_OVERLAY`).
-    NauseaOverlay,
     /// A menu's layer laid over the world behind it.
     Layer,
     /// Particles: fully-opaque solid (no discard), cutout opaque, and translucent.
@@ -348,7 +347,7 @@ impl PipelineId {
         PipelineId::Layer as usize,
     ];
 
-    pub const ALL: [PipelineId; 153] = [
+    pub const ALL: [PipelineId; 152] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -490,7 +489,6 @@ impl PipelineId {
         PipelineId::VignetteGray,
         PipelineId::WaterOverlay,
         PipelineId::WaterVignette,
-        PipelineId::NauseaOverlay,
         PipelineId::Layer,
         PipelineId::ParticleSolid,
         PipelineId::ParticleOpaque,
@@ -1763,10 +1761,6 @@ impl PipelineId {
                 fragment: shaders::WATER_VIGNETTE_FRAG.words(),
                 blend: Blend::Premultiplied,
                 ..over_world("water_vignette", PipelineId::Gui)
-            },
-            PipelineId::NauseaOverlay => GraphicsDesc {
-                blend: Blend::Add,
-                ..over_world("nausea_overlay", PipelineId::Gui)
             },
             PipelineId::Background => GraphicsDesc::flat(
                 "background",

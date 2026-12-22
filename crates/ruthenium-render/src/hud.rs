@@ -3868,7 +3868,7 @@ impl Hud {
                     break;
                 };
                 gui::write_quad_with(*quad, *sampler, bytes);
-                if quad.texture == NO_TEXTURE && *pipeline == PipelineId::WorldGui {
+                if quad.texture == NO_TEXTURE {
                     let mut push = [0u8; 16];
                     push[0..4].copy_from_slice(&size[0].to_ne_bytes());
                     push[4..8].copy_from_slice(&size[1].to_ne_bytes());
@@ -3881,9 +3881,7 @@ impl Hud {
                     };
                     // SAFETY: flat GUI push constants match and the quad is untextured.
                     unsafe { pass.draw(pipe.index(), &push, 6, 1) };
-                } else if quad.texture != NO_TEXTURE
-                    && matches!(pipeline, PipelineId::WorldGui | PipelineId::NauseaOverlay)
-                {
+                } else {
                     let mut push = [0u8; 24];
                     push[0..4].copy_from_slice(&size[0].to_ne_bytes());
                     push[4..8].copy_from_slice(&size[1].to_ne_bytes());
@@ -3891,21 +3889,8 @@ impl Hud {
                     push[12..16].copy_from_slice(&first.to_ne_bytes());
                     push[16..20].copy_from_slice(&quad.texture.to_ne_bytes());
                     push[20..24].copy_from_slice(&sampler.index().to_ne_bytes());
-                    let pipe = if *pipeline == PipelineId::NauseaOverlay {
-                        PipelineId::CameraOverlayAdd
-                    } else {
-                        PipelineId::CameraOverlayAlpha
-                    };
                     // SAFETY: `gui_overlay.vert/frag` 24-byte push constants match and the
                     // overlay texture has arrived.
-                    unsafe { pass.draw(pipe.index(), &push, 6, 1) };
-                } else {
-                    let mut push = [0u8; 16];
-                    push[0..4].copy_from_slice(&size[0].to_ne_bytes());
-                    push[4..8].copy_from_slice(&size[1].to_ne_bytes());
-                    push[8..12].copy_from_slice(&scale.to_ne_bytes());
-                    push[12..16].copy_from_slice(&first.to_ne_bytes());
-                    // SAFETY: as the quads below; its picture has arrived (or it has none).
                     unsafe { pass.draw(pipeline.index(), &push, 6, 1) };
                 }
             }

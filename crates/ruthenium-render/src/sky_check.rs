@@ -545,7 +545,7 @@ impl SkyCheck {
             ));
         }
         let mut pass = encoder.readback_pass_with_depth(pipelines, &mut self.target, &self.depth);
-        // SAFETY: the push constants are sky.vert's and clouds.vert's, and the records
+        // SAFETY: the push constants are sky_tex.vert's and clouds.vert's, and the records
         // they point at were written just above; both buffers' contents have arrived, and
         // every draw stays inside them.
         unsafe {
