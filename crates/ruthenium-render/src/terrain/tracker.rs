@@ -89,6 +89,8 @@ struct Entry {
     in_queue: bool,
     /// It is in `dirty_keys`, where it is once however often it changes.
     listed: bool,
+    /// Its job is for the player's own change.
+    own_job: bool,
     /// Since when it has been dirty, and since when the change its job is for was
     /// known.
     since: Option<Since>,
@@ -1286,6 +1288,7 @@ impl<M> Tracker<M> {
             e.dirty = 0;
             self.dirty_count -= counted;
             e.meshing = true;
+            e.own_job = urgent;
             let since = e.since.take().unwrap_or(self.now);
             e.in_flight = Some(since);
             self.stats.jobs += 1;
@@ -1333,7 +1336,10 @@ impl<M> Tracker<M> {
                 e.since = Some(since);
             }
             let waiting = e.dirty != 0;
-            self.mark(key, dirty::BLOCKS);
+            // The player's own change goes first again, whether the job was for it or it
+            // came while the job was out.
+            let own = e.own_job || e.dirty & dirty::URGENT != 0;
+            self.mark(key, dirty::BLOCKS | if own { dirty::URGENT } else { 0 });
             // It was left out of the order of work while its job was out.
             if waiting
                 && let Some(camera) = self.sorted_for
@@ -1424,6 +1430,11 @@ impl<M> Tracker<M> {
         match &mut e.stamp {
             Some(kept) => **kept = stamp,
             None => e.stamp = Some(Box::new(stamp)),
+        }
+        if e.dirty & dirty::URGENT != 0 && !e.urgent {
+            // As below, for the player's own change: its turn went by meanwhile.
+            e.urgent = true;
+            self.urgent.push_back(key);
         }
         if e.dirty != 0
             && e.reached
@@ -2374,6 +2385,65 @@ mod tests {
         assert_eq!(job.neighbourhood.section(), under[4]);
         // It was never counted as waiting: nothing reached waited.
         assert_eq!(c.t.counts().2, 0);
+    }
+
+    #[test]
+    fn the_players_own_change_goes_first_after_a_job_that_was_out() {
+        let mut world = World::new(&surrounded());
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::new();
+        let mut removed = Vec::new();
+        t.sync(&world.scene, &mut removed);
+        mesh_all(&mut t, &world);
+        let far = [0, 2, 0];
+        let job_out = |t: &mut Tracker<SectionKey>, world: &World| {
+            t.mark(far, dirty::BLOCKS);
+            let job = t.next_job(&world.scene, CAMERA).unwrap();
+            assert_eq!((job.neighbourhood.section(), job.urgent), (far, false));
+            // The player changes the section while its job is out, and a nearer one
+            // changes too.
+            t.mark(far, dirty::BLOCKS | dirty::URGENT);
+            t.mark([0, 0, 0], dirty::LIGHT);
+            job
+        };
+        let own_first = |t: &mut Tracker<SectionKey>, world: &World| {
+            let job = t.next_job(&world.scene, CAMERA).unwrap();
+            assert_eq!((job.neighbourhood.section(), job.urgent), (far, true));
+            job
+        };
+        let finish = |t: &mut Tracker<SectionKey>, world: &World, job: Job| {
+            t.install(job.neighbourhood.stamp().clone(), Some(far));
+            assert_eq!(mesh_all(t, world), vec![[0, 0, 0]]);
+        };
+        // Whether the queue is asked again before the job comes back or not.
+        for asked in [false, true] {
+            let job = job_out(&mut t, &world);
+            if asked {
+                let near = t.next_job(&world.scene, CAMERA).unwrap();
+                assert_eq!(near.neighbourhood.section(), [0, 0, 0]);
+                t.install(near.neighbourhood.stamp().clone(), Some([0, 0, 0]));
+                t.mark([0, 0, 0], dirty::LIGHT);
+            }
+            t.keep(job.neighbourhood.stamp().clone());
+            let own = own_first(&mut t, &world);
+            finish(&mut t, &world, own);
+
+            let job = job_out(&mut t, &world);
+            if asked {
+                let near = t.next_job(&world.scene, CAMERA).unwrap();
+                assert_eq!(near.neighbourhood.section(), [0, 0, 0]);
+                t.install(near.neighbourhood.stamp().clone(), Some([0, 0, 0]));
+                t.mark([0, 0, 0], dirty::LIGHT);
+            }
+            t.give_up(job.neighbourhood.section());
+            let own = own_first(&mut t, &world);
+            // Its own job comes to nothing as well: it is still the player's change.
+            t.give_up(own.neighbourhood.section());
+            let own = own_first(&mut t, &world);
+            finish(&mut t, &world, own);
+        }
+        assert!(t.next_job(&world.scene, CAMERA).is_none());
+        assert_eq!(t.counts().2, 0);
     }
 
     #[test]
