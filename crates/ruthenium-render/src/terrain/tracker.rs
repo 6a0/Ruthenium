@@ -87,6 +87,8 @@ struct Entry {
     urgent: bool,
     /// It is currently present in the distance-ordered min-heap.
     in_queue: bool,
+    /// It is in `dirty_keys`, where it is once however often it changes.
+    listed: bool,
     /// Since when it has been dirty, and since when the change its job is for was
     /// known.
     since: Option<Since>,
@@ -633,7 +635,9 @@ impl<M> Tracker<M> {
                         // Only now does its change wait to be shown.
                         e.since = Some(self.now);
                         self.dirty_count += 1;
-                        self.dirty_keys.push(*key);
+                        if !std::mem::replace(&mut e.listed, true) {
+                            self.dirty_keys.push(*key);
+                        }
                         if !e.meshing
                             && !e.in_queue
                             && let Some(camera) = self.sorted_for
@@ -790,7 +794,9 @@ impl<M> Tracker<M> {
     ) {
         if e.dirty == 0 && e.reached {
             *dirty_count += 1;
-            dirty_keys.push(key);
+            if !std::mem::replace(&mut e.listed, true) {
+                dirty_keys.push(key);
+            }
             if !e.meshing
                 && !e.in_queue
                 && let Some(camera) = sorted_for
@@ -1192,11 +1198,6 @@ impl<M> Tracker<M> {
                 e.in_queue = false;
             }
         }
-        if self.dirty_count == 0 {
-            self.dirty_keys.clear();
-            self.sorted_for = Some(camera);
-            return;
-        }
         let mut items = Vec::with_capacity(self.dirty_count);
         // Scan only `dirty_keys` rather than all ~15,000 sections in `self.sections`.
         let mut write = 0usize;
@@ -1217,6 +1218,8 @@ impl<M> Tracker<M> {
                     self.dirty_keys[write] = key;
                     write += 1;
                 }
+            } else {
+                e.listed = false;
             }
         }
         self.dirty_keys.truncate(write);
@@ -2385,6 +2388,38 @@ mod tests {
         assert_eq!(job.neighbourhood.section(), under[4]);
         // It was never counted as waiting: nothing reached waited.
         assert_eq!(c.t.counts().2, 0);
+    }
+
+    #[test]
+    fn changes_seen_from_one_place_do_not_pile_up() {
+        let mut world = World::new(&surrounded());
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::new();
+        let mut removed = Vec::new();
+        t.sync(&world.scene, &mut removed);
+        mesh_all(&mut t, &world);
+        for i in 0..200 {
+            world.set(3, 3, 3, if i % 2 == 0 { testing::stone() } else { 0 });
+            world.publish();
+            t.sync(&world.scene, &mut removed);
+            assert!(mesh_all(&mut t, &world).contains(&[0, 0, 0]));
+        }
+        assert!(t.dirty_keys.len() <= t.sections.len());
+        // What changed is still found from another section, with a job out or not.
+        t.mark([0, 0, 0], dirty::BLOCKS);
+        let out = t.next_job(&world.scene, CAMERA).unwrap();
+        t.mark([0, 0, 0], dirty::BLOCKS);
+        t.mark([0, 1, 0], dirty::BLOCKS);
+        let next = t.next_job(&world.scene, [0, 2, 0]).unwrap();
+        assert_eq!(next.neighbourhood.section(), [0, 1, 0]);
+        t.keep(next.neighbourhood.stamp().clone());
+        t.keep(out.neighbourhood.stamp().clone());
+        assert_eq!(mesh_all(&mut t, &world), vec![[0, 0, 0]]);
+        // Nothing is left of it once the camera has moved on.
+        assert!(t.next_job(&world.scene, [0, 1, 0]).is_none());
+        assert!(t.dirty_keys.is_empty());
+        t.mark([0, 0, 0], dirty::BLOCKS);
+        assert_eq!(t.dirty_keys, vec![[0, 0, 0]]);
     }
 
     #[test]
