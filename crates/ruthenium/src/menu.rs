@@ -1368,11 +1368,18 @@ impl Menu {
         })
     }
 
+    /// Whether the session's world is not to be drawn, though it may still have one: with
+    /// the assets of a server whose session is over, and from the moment the player leaves.
+    /// The Game Menu and its veil go at once then, and the connection's thread can take
+    /// some frames more to end the session: they would show the world bare.
+    fn world_hidden(&self) -> bool {
+        self.packs.stale || self.leaving
+    }
+
     /// The world to draw this frame, if the session is in one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn world_view(&self) -> Option<crate::ingame::WorldView> {
-        // (Not with the assets of a server whose session is over.)
-        if self.packs.stale {
+        if self.world_hidden() {
             return None;
         }
         let fov = self.fov_degrees();
@@ -1387,7 +1394,7 @@ impl Menu {
 
     /// Same as [`Self::world_view`], reusing the lock-free scene-frame cache and `now`.
     pub fn world_view_at(&mut self, now: Instant) -> Option<crate::ingame::WorldView> {
-        if self.packs.stale {
+        if self.world_hidden() {
             return None;
         }
         let frame = self.cached_scene_frame()?;
@@ -6040,9 +6047,12 @@ mod tests {
         // Disconnect.
         key(&mut m, SCANCODE_ESCAPE);
         m.transition = MenuTransition::at(1.0);
+        assert!(!m.world_hidden());
         m.act(Action::Cancel, None, &clip);
         assert!(m.leaving && matches!(m.screen, Screen::Servers));
         assert!(m.pause.is_none() && !m.transition.shows());
+        // The veil is gone, so the world goes with it, not when the session has ended.
+        assert!(m.world_hidden());
     }
 
     #[test]
