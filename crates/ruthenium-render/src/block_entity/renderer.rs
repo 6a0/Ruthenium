@@ -14426,7 +14426,9 @@ impl BlockEntityRenderer {
         let model_fog = if fog.colour[3] > 0.0 {
             let fog_start = fog.environmental[0].min(fog.render_distance[0]);
             let mut max_dist = 0.0f32;
-            for inst in &self.instances[..count] {
+            // (All of them, also where only `count` have room: which those are is by their
+            // order in the draws, not here.)
+            for inst in &self.instances {
                 let m = &inst.transform.0;
                 let t_l1 = m[0][3].abs() + m[1][3].abs() + m[2][3].abs();
                 let s_l1 = m[0][0].abs()
