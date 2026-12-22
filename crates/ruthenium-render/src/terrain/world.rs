@@ -115,6 +115,20 @@ fn most_pool_bytes(gpu: &Gpu) -> u64 {
 /// How much more room than when it was refused there has to be before a mesh is tried again.
 const STARVED_ROOM: u64 = 1 << 20;
 
+/// What a mesh finds room in: the pool's free bytes, and what the pool may grow to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Room {
+    free: u64,
+    budget: u64,
+}
+
+/// Whether a mesh refused with `then` is worth another try. A larger budget is a reason
+/// of its own: the pool adds a page for a mesh that asks for one, and one too large for
+/// what is free may be the only one to ask.
+fn room_again(then: Room, now: Room) -> bool {
+    now.free >= then.free + STARVED_ROOM || now.budget > then.budget
+}
+
 /// Bytes of meshes out of the visibility graph's reach to let go of. They are kept for when
 /// the camera reaches them again, until the pool can have no further page and has less than
 /// one free (what is being let go of already counts as free).
@@ -1697,9 +1711,9 @@ pub(crate) struct WorldRenderer {
     /// Entity hurt overlay tint written into the frame's WORLD record (packed ABGR).
     hurt_colour: u32,
     warned_dropped: bool,
-    /// The sections whose last mesh found no room, and the pool's free bytes then.
+    /// The sections whose last mesh found no room, and the [`Room`] there was then.
     starved: Vec<SectionKey>,
-    starved_free: u64,
+    starved_with: Room,
     warned_envelope: bool,
     /// The most the terrain's buffers may take whatever the view distance
     /// ([`most_pool_bytes`]), and what they are planned to take and may take at the
@@ -2300,7 +2314,7 @@ impl WorldRenderer {
             hurt_colour: VANILLA_HURT_COLOUR,
             warned_dropped: false,
             starved: Vec::new(),
-            starved_free: 0,
+            starved_with: Room::default(),
             warned_envelope: false,
             pool_most,
             pool_envelope: POOL_ENVELOPE,
@@ -2757,9 +2771,7 @@ impl WorldRenderer {
                 );
             }
         }
-        if !self.starved.is_empty()
-            && self.pool.stats().free_bytes >= self.starved_free + STARVED_ROOM
-        {
+        if !self.starved.is_empty() && room_again(self.starved_with, self.room()) {
             for key in self.starved.drain(..) {
                 self.tracker.retry(key);
             }
@@ -3140,6 +3152,13 @@ impl WorldRenderer {
         }
     }
 
+    fn room(&self) -> Room {
+        Room {
+            free: self.pool.stats().free_bytes,
+            budget: self.pool_budget,
+        }
+    }
+
     fn note_installed(&mut self, mesh: &SectionMesh, bytes: u64, since: Instant) {
         self.stats.installed += 1;
         self.stats.installed_quads += u64::from(mesh.quads());
@@ -3154,7 +3173,7 @@ impl WorldRenderer {
     /// more room than now.
     fn starve(&mut self, p: usize) {
         self.starved.push(self.pending[p].stamp.section);
-        self.starved_free = self.pool.stats().free_bytes;
+        self.starved_with = self.room();
         self.drop_for_memory(p, "the terrain's memory budget is used up");
     }
 
@@ -7040,6 +7059,52 @@ mod tests {
         let far = pool_budget(24, u64::MAX);
         assert_eq!(evict_bytes(&pool(most, 0, 0), far), 0);
         assert_eq!(evict_bytes(&pool(far / PAGE_BYTES, 0, 0), far), PAGE_BYTES);
+    }
+
+    /// A mesh too large for what is free is tried again when the pool may grow, which it
+    /// does not of itself while there is room for smaller ones.
+    #[test]
+    fn a_mesh_that_found_no_room_is_tried_again_when_there_may_be_some() {
+        const KIB: u64 = 1 << 10;
+        let page = 4096 * KIB;
+        let mut pool = ruthenium_gpu::RangePool::new(PoolConfig {
+            page_bytes: page,
+            granule: VERTEX_BYTES as u64,
+            budget_bytes: page,
+            low_watermark: page / 4,
+            high_watermark: page + page / 2,
+            release_after: 0,
+        });
+        pool.set_min_largest_free(512 * KIB);
+        pool.add_page();
+        let align = VERTEX_BYTES as u64;
+        pool.alloc(2048 * KIB, align).expect("half of the page");
+        let mesh = 2560 * KIB;
+        assert_eq!(pool.alloc(mesh, align), Err(PoolError::Full));
+        let room = |pool: &ruthenium_gpu::RangePool, budget| Room {
+            free: pool.stats().free_bytes,
+            budget,
+        };
+        let then = room(&pool, page);
+        assert!(!room_again(then, room(&pool, page)));
+        // A smaller budget is no reason.
+        assert!(!room_again(then, room(&pool, page / 2)));
+        // A farther view: nothing changes in the pool until a mesh asks.
+        pool.set_budget_bytes(2 * page);
+        assert!(!pool.wants_page());
+        assert!(room_again(then, room(&pool, 2 * page)));
+        assert_eq!(pool.alloc(mesh, align), Err(PoolError::Growing));
+        assert!(pool.wants_page());
+        pool.add_page();
+        assert!(pool.alloc(mesh, align).is_ok());
+        // Meshes that went are another.
+        let then = Room {
+            free: 0,
+            budget: page,
+        };
+        let freed = |free| Room { free, budget: page };
+        assert!(!room_again(then, freed(STARVED_ROOM - 1)));
+        assert!(room_again(then, freed(STARVED_ROOM)));
     }
 
     /// The terrain's memory is planned by the columns in view, and held under half
