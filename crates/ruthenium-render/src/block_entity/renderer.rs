@@ -2302,6 +2302,9 @@ pub(crate) struct PlayerView<'a> {
     /// (`getGameTimeDeltaPartialTick(true)`): an entity that is frozen
     /// ([`Frame::tick_entity_frozen`]) is drawn at 1 instead.
     pub partial: f32,
+    /// The same for where things are and how they are turned: it goes on for a little
+    /// past 1 while the next tick is late ([`Frame::motion_tick_unfrozen`]).
+    pub motion: f32,
     /// What the sky's light lacks to its full strength now (`getSkyDarken`).
     pub sky_darken: i32,
     /// Target viewport size in pixels.
@@ -2328,6 +2331,7 @@ mod view_scale_tests {
                 view_distance,
                 entity_distance,
                 partial: 0.0,
+                motion: 0.0,
                 sky_darken: 0,
                 screen: [1.0; 2],
             }
@@ -3382,6 +3386,7 @@ struct VisiblePlayer {
     away: f64,
     idx: u32,
     partial: f32,
+    motion: f32,
     here: [f64; 3],
     tick_slot: u32,
 }
@@ -7072,15 +7077,15 @@ impl BlockEntityRenderer {
             if away >= reach * reach || away.is_nan() {
                 continue;
             }
-            let e_partial = if frozen && frame.tick_entity_frozen(tc.entity_id) {
-                1.0
+            let (e_partial, motion) = if frozen && frame.tick_entity_frozen(tc.entity_id) {
+                (1.0, 1.0)
             } else {
-                partial
+                (partial, seen.motion)
             };
             let here = if tc.pos_stationary {
                 tc.pos
             } else {
-                avatar::position(&frame.entities[tc.idx as usize], e_partial)
+                avatar::position(&frame.entities[tc.idx as usize], motion)
             };
             let half_w = f64::from(tc.half_w);
             let height = f64::from(tc.height);
@@ -7113,6 +7118,7 @@ impl BlockEntityRenderer {
                 away,
                 idx: tc.idx,
                 partial: e_partial,
+                motion,
                 here,
                 tick_slot,
             });
@@ -7122,12 +7128,12 @@ impl BlockEntityRenderer {
             && !frame.camera_hides(e.id)
             && let Some(r) = e.avatar.as_deref()
         {
-            let e_partial = if frame.tick_entity_frozen(e.id) {
-                1.0
+            let (e_partial, motion) = if frame.tick_entity_frozen(e.id) {
+                (1.0, 1.0)
             } else {
-                partial
+                (partial, seen.motion)
             };
-            let here = avatar::position(e, e_partial);
+            let here = avatar::position(e, motion);
             let [width, height] = r.size.map(f64::from);
             let reach = (width + height + width) / 3.0 * 640.0 * scale;
             let dx = e.position[0] - camera[0];
@@ -7163,6 +7169,7 @@ impl BlockEntityRenderer {
                             away,
                             idx: own_idx as u32,
                             partial: e_partial,
+                            motion,
                             here,
                             tick_slot: u32::MAX,
                         });
@@ -7260,6 +7267,7 @@ impl BlockEntityRenderer {
                 away,
                 idx,
                 partial,
+                motion,
                 here,
                 tick_slot,
             } = visible[vis_idx as usize];
@@ -7311,28 +7319,28 @@ impl BlockEntityRenderer {
                             })
                         } else {
                             let body = ruthenium_javamath::mth::rot_lerp(
-                                partial,
+                                motion,
                                 ta.body_rot.0,
                                 ta.body_rot.1,
                             );
                             let head_rot = ruthenium_javamath::mth::rot_lerp(
-                                partial,
+                                motion,
                                 ta.head_rot.0,
                                 ta.head_rot.1,
                             );
                             let y_rot = ruthenium_javamath::mth::wrap_degrees(head_rot - body);
                             let x_rot = ruthenium_javamath::mth::lerp(
-                                partial,
+                                motion,
                                 ta.x_rot_pair.0,
                                 ta.x_rot_pair.1,
                             );
-                            let walk_pos = ta.walk_position - ta.walk_speed.1 * (1.0 - partial);
+                            let walk_pos = ta.walk_position - ta.walk_speed.1 * (1.0 - motion);
                             let walk_speed = ruthenium_javamath::mth::lerp(
-                                partial,
+                                motion,
                                 ta.walk_speed.0,
                                 ta.walk_speed.1,
                             )
-                            .min(1.0);
+                            .clamp(0.0, 1.0);
                             let sp_key = StandingPoseCacheKey {
                                 flags: u8::from(look.slim)
                                     | (u8::from(crouching) << 1)
@@ -7806,7 +7814,7 @@ impl BlockEntityRenderer {
                     .is_some_and(|ta| ta.pose_settled && entry.pose.is_some());
                 if !pose_settled {
                     let (body, y_rot, x_rot, walk_pos, walk_speed) =
-                        Figure::standing_angles(e, r, partial, pitch);
+                        Figure::standing_angles(e, r, motion, pitch);
                     let pose_key = PlayerPoseKey {
                         slim: look.slim,
                         crouching,
@@ -8249,7 +8257,11 @@ impl BlockEntityRenderer {
                     }
                 }
             } else {
-                let at = Moment { partial, camera };
+                let at = Moment {
+                    partial,
+                    motion,
+                    camera,
+                };
                 let figure = Figure::new_with_cape(e, r, at, need_cape, pitch);
                 self.add_player_parts(
                     &figure, r, look, crouching, partial, light, atlases, textures,
@@ -10218,14 +10230,14 @@ impl BlockEntityRenderer {
             .probe(eyes)
             .map_or((0, 15), |p| (p.block_light, p.sky_light));
         let light = record_light(if r.on_fire { 15 } else { block }, sky);
-        let m = options.bob(from_view, r, seen.partial);
+        let m = options.bob(from_view, r, seen.motion);
         let hands = Hands {
             r,
             partial: seen.partial,
             x_rot: seen.camera.x_rot,
             y_rot: seen.camera.y_rot,
         };
-        let m = hands.trailing(m);
+        let m = hands.trailing(m, seen.motion);
         let shield_offset = 0.7 * self.overlay_tweaks.shield_offset.clamp(0.0, 0.5);
         // The hands are gathered as everything else is, into a list of their own.
         std::mem::swap(&mut self.instances, &mut self.hand);

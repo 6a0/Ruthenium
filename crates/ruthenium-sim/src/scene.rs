@@ -872,6 +872,11 @@ pub struct ClockSample {
     pub rate: f32,
 }
 
+/// How much of a tick motion goes on for while the next tick's frame is late (7.5 ms at
+/// 20 ticks a second): longer than a tick takes, and short enough that what stops
+/// suddenly is hardly drawn past where it stopped.
+pub const OVERDUE: f32 = 0.15;
+
 /// One frame of the game thread, as its last tick left things.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -1091,6 +1096,16 @@ impl Frame {
     pub fn tick_partial_unfrozen(&self, now: Instant) -> f32 {
         let ms = now.saturating_duration_since(self.tick_start).as_secs_f32() * 1000.0;
         (ms / self.ms_per_tick).clamp(0.0, 1.0)
+    }
+
+    /// How far what moves is drawn at `now`: as [`Self::tick_partial_unfrozen`], but going
+    /// on for a little past the tick's end ([`OVERDUE`]). The next tick runs on the game
+    /// thread, and its frame comes a few milliseconds after it is due; standing still
+    /// until then, everything would halt and catch up 20 times a second. Only places and
+    /// turns go by it: what animates may not take more than 1.
+    pub fn motion_tick_unfrozen(&self, now: Instant) -> f32 {
+        let ms = now.saturating_duration_since(self.tick_start).as_secs_f32() * 1000.0;
+        (ms / self.ms_per_tick).clamp(0.0, 1.0 + OVERDUE)
     }
 
     /// `TickRateManager.isEntityFrozen` as of the frame: the level doesn't run normally
@@ -2071,6 +2086,11 @@ mod tests {
             f.partial_tick(t0 + std::time::Duration::from_millis(80)),
             1.0
         );
+        // What moves goes on for a little, until the next tick's frame is there.
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(f.motion_tick_unfrozen(at(25)), 0.5);
+        assert!((f.motion_tick_unfrozen(at(55)) - 1.1).abs() < 1e-6);
+        assert_eq!(f.motion_tick_unfrozen(at(500)), 1.0 + OVERDUE);
         f.frozen = true;
         assert_eq!(f.partial_tick(t0), 1.0);
     }

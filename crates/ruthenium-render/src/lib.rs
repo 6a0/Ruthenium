@@ -342,6 +342,9 @@ pub struct WorldFrame<'a> {
     /// The same while the level is frozen too (`getGameTimeDeltaPartialTick(true)`): what
     /// players, what carries one, and the local player's hands and view bob go by.
     pub unfrozen_partial_tick: f32,
+    /// The same going on for a little past 1 while the next tick is late
+    /// ([`Frame::motion_tick_unfrozen`]): where what moves is, and how it is turned.
+    pub motion_tick: f32,
     /// The HUD over it, unless it is hidden.
     pub hud: Option<HudParams>,
     /// A screen stands for the world until it has loaded (the level loading screen):
@@ -3670,7 +3673,7 @@ impl Renderer {
                 let bob = self.view_options.bob(
                     Affine::IDENTITY,
                     &w.frame.player.first_person,
-                    w.unfrozen_partial_tick,
+                    w.motion_tick,
                 );
                 // Nausea's and a portal's warp, under the sway (`renderLevel`).
                 let bob = screen_warp(
@@ -3824,7 +3827,7 @@ impl Renderer {
                 marks.set_extra_lines(|out| {
                     hitboxes::gather(
                         w.frame,
-                        w.unfrozen_partial_tick,
+                        w.motion_tick,
                         w.camera.position,
                         block_marks::line_width(seen.size[0]),
                         style,
@@ -3931,6 +3934,7 @@ impl Renderer {
                 view_distance: w.view_distance,
                 entity_distance: self.entity_distance,
                 partial: w.unfrozen_partial_tick,
+                motion: w.motion_tick,
                 sky_darken: look.sky_darken,
                 screen: seen.size,
             };

@@ -146,7 +146,16 @@ impl BlockEntityRenderer {
         let light = record_light(GUI_LIGHT.0, GUI_LIGHT.1);
         self.gui_entity_picture(gui, preview.rect, gui_scale, |r| {
             let _ = r.add_mob(
-                &e, &mob, frame, 1.0, [0.0; 3], 0.0, light, atlases, textures, None,
+                &e,
+                &mob,
+                frame,
+                (1.0, 1.0),
+                [0.0; 3],
+                0.0,
+                light,
+                atlases,
+                textures,
+                None,
             );
         })
     }

@@ -2718,6 +2718,7 @@ fn run_inner(
             frame: &w.frame,
             partial_tick: w.partial_tick,
             unfrozen_partial_tick: w.unfrozen_partial_tick,
+            motion_tick: w.motion_tick,
             hud,
             covered: w.covered,
         });

@@ -413,6 +413,8 @@ pub(super) struct Figure {
 pub(super) struct Moment {
     pub partial: f32,
     pub camera: [f64; 3],
+    /// The same for where it is and how it is turned ([`super::renderer::PlayerView::motion`]).
+    pub motion: f32,
 }
 
 /// Where an entity is between its last two ticks.
@@ -498,7 +500,7 @@ impl Figure {
             let (old, now) = r.walk_speed;
             (
                 r.walk_position - now * (1.0 - partial),
-                mth::lerp(partial, old, now).min(1.0),
+                mth::lerp(partial, old, now).clamp(0.0, 1.0),
             )
         } else {
             (0.0, 0.0)
@@ -551,7 +553,7 @@ impl Figure {
         need_cape: bool,
         pitch: Option<f32>,
     ) -> Figure {
-        let p = at.partial;
+        let p = at.motion;
         let body_rot = mth::rot_lerp(p, r.body_rot.0, r.body_rot.1);
         let head_rot = mth::rot_lerp(p, r.head_rot.0, r.head_rot.1);
         let body = match r.vehicle_body {
@@ -577,6 +579,7 @@ impl Figure {
             y_rot,
             x_rot,
             r,
+            at.partial,
             p,
             need_cape,
         )
@@ -611,7 +614,8 @@ impl Figure {
         });
         let body_rot = mth::rot_lerp(partial, r.body_rot.0, r.body_rot.1);
         Figure::build(
-            pose_id, passenger, here, [0.0; 3], body, body_rot, y_rot, x_rot, r, partial, true,
+            pose_id, passenger, here, [0.0; 3], body, body_rot, y_rot, x_rot, r, partial, partial,
+            true,
         )
     }
 
@@ -627,6 +631,7 @@ impl Figure {
         mut x_rot: f32,
         r: &AvatarRecord,
         p: f32,
+        motion: f32,
         need_cape: bool,
     ) -> Figure {
         if r.upside_down {
@@ -637,8 +642,8 @@ impl Figure {
         let (walk_position, walk_speed) = if walks {
             let (old, now) = r.walk_speed;
             (
-                r.walk_position - now * (1.0 - p),
-                mth::lerp(p, old, now).min(1.0),
+                r.walk_position - now * (1.0 - motion),
+                mth::lerp(motion, old, now).clamp(0.0, 1.0),
             )
         } else {
             (0.0, 0.0)
@@ -686,7 +691,7 @@ impl Figure {
             transform: stand(pose_id, r, &anim, body, from, p),
             limbs: Limbs::new(&anim),
             cape: if need_cape {
-                cape_pose(r, here, body_rot, p)
+                cape_pose(r, here, body_rot, motion)
             } else {
                 CapePose::default()
             },
@@ -1209,6 +1214,7 @@ mod tests {
                 r,
                 Moment {
                     partial: 1.0,
+                    motion: 1.0,
                     camera: [0.0; 3],
                 },
             );
@@ -1260,6 +1266,7 @@ mod tests {
                 r,
                 Moment {
                     partial: 0.5,
+                    motion: 0.5,
                     camera: [10.0, 60.0, 5.0],
                 },
             )
@@ -1369,6 +1376,7 @@ mod tests {
             &r,
             Moment {
                 partial: 1.0,
+                motion: 1.0,
                 camera: [0.0; 3],
             },
         );

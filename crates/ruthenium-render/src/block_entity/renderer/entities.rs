@@ -1101,12 +1101,12 @@ impl BlockEntityRenderer {
                     let here = if te.pos_stationary {
                         td.pos
                     } else {
-                        let partial = if frozen && frame.tick_entity_frozen(td.entity_id) {
+                        let motion = if frozen && frame.tick_entity_frozen(td.entity_id) {
                             1.0
                         } else {
-                            seen.partial
+                            seen.motion
                         };
-                        avatar::position(&frame.entities[te.idx as usize], partial)
+                        avatar::position(&frame.entities[te.idx as usize], motion)
                     };
                     if !td.no_cull {
                         let min = [
@@ -1234,10 +1234,10 @@ impl BlockEntityRenderer {
             }
             // What is not a player, nor carries one, stands still while the game is frozen
             // (`isEntityFrozen`, LevelExtractor.java:267).
-            let partial = if frozen && frame.tick_entity_frozen(e.id) {
-                1.0
+            let (partial, motion) = if frozen && frame.tick_entity_frozen(e.id) {
+                (1.0, 1.0)
             } else {
-                seen.partial
+                (seen.partial, seen.motion)
             };
             let dx = e.position[0] - camera[0];
             let dy = e.position[1] - camera[1];
@@ -1250,7 +1250,7 @@ impl BlockEntityRenderer {
             let here = if pos_stationary {
                 e.position
             } else {
-                avatar::position(e, partial)
+                avatar::position(e, motion)
             };
             let no_cull = matches!(
                 look,
@@ -1452,7 +1452,7 @@ impl BlockEntityRenderer {
                     e,
                     mob,
                     frame,
-                    partial,
+                    (partial, motion),
                     from,
                     away,
                     light,
@@ -1662,7 +1662,7 @@ impl BlockEntityRenderer {
                     let Some(texture) = usable(self, path) else {
                         continue;
                     };
-                    let at = arrow_at(base, turned(e, partial));
+                    let at = arrow_at(base, turned(e, motion));
                     // One that has just struck shakes.
                     let wobble = arrow_wobble(*shake as f32 - partial);
                     self.add_model(
@@ -1677,7 +1677,7 @@ impl BlockEntityRenderer {
                     let Some(texture) = usable(self, TRIDENT) else {
                         continue;
                     };
-                    let at = trident_at(base, turned(e, partial));
+                    let at = trident_at(base, turned(e, motion));
                     let glint =
                         if *foil && self.glint_pictures[1].is_some_and(|t| textures.is_ready(t)) {
                             Glint::Entity
@@ -1753,14 +1753,14 @@ impl BlockEntityRenderer {
                     );
                 }
                 Look::LlamaSpit => {
-                    self.add_llama_spit(base, turned(e, partial), light, textures);
+                    self.add_llama_spit(base, turned(e, motion), light, textures);
                 }
                 Look::ShulkerBullet => {
-                    self.add_shulker_bullet(base, age, turned(e, partial), light, textures);
+                    self.add_shulker_bullet(base, age, turned(e, motion), light, textures);
                 }
                 Look::ArmorStand(s) => {
                     let s: &Stand = s;
-                    let (y, _) = turned(e, partial);
+                    let (y, _) = turned(e, motion);
                     let since_hit = frame.game_time.saturating_sub(s.last_hit) as f32 + partial;
                     let at = stand_at(base, y, since_hit);
                     let seen_stand = e.flags & shared::INVISIBLE == 0;
@@ -1780,12 +1780,12 @@ impl BlockEntityRenderer {
                     );
                 }
                 Look::Boat(b) => {
-                    self.add_boat(e, b, base, partial, light, textures);
+                    self.add_boat(e, b, base, motion, light, textures);
                     shadow = Some(super::vehicles::BOAT_SHADOW);
                 }
                 Look::Minecart(m) => {
                     self.add_minecart(
-                        e, m, here, base, partial, light, table, atlases, atlas_size, textures,
+                        e, m, here, base, motion, light, table, atlases, atlas_size, textures,
                     );
                     shadow = Some(super::vehicles::MINECART_SHADOW);
                 }
@@ -1837,7 +1837,7 @@ impl BlockEntityRenderer {
                     shadow = Some(BLOCK_SHADOW);
                 }
                 Look::FishingHook { owner, .. } => {
-                    let Some(hand_pos) = fishing_hand_pos(*owner, frame, seen, partial) else {
+                    let Some(hand_pos) = fishing_hand_pos(*owner, frame, seen, motion) else {
                         continue;
                     };
                     if let Some(texture) = usable(self, FISHING_HOOK) {
@@ -2317,7 +2317,7 @@ impl BlockEntityRenderer {
                         } else {
                             display_orientation(
                                 d.billboard,
-                                turned(e, partial),
+                                turned(e, motion),
                                 (seen.camera.y_rot, seen.camera.x_rot),
                             )
                         };
@@ -3513,6 +3513,7 @@ pub(super) mod tests {
                 view_distance: 8,
                 entity_distance: 1.0,
                 partial,
+                motion: partial,
                 sky_darken: 0,
                 screen: [1600.0, 900.0],
             };
@@ -3541,6 +3542,7 @@ pub(super) mod tests {
             view_distance: 8,
             entity_distance: 1.0,
             partial,
+            motion: partial,
             sky_darken: 0,
             screen: [1600.0, 900.0],
         };

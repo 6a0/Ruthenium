@@ -540,6 +540,8 @@ pub struct WorldView {
     /// The same while the level is frozen too ([`Frame::tick_partial_unfrozen`]): what
     /// players, what carries one and the local player's own view go by.
     pub unfrozen_partial_tick: f32,
+    /// The same going on while the next tick is late ([`Frame::motion_tick_unfrozen`]).
+    pub motion_tick: f32,
     /// The level loading screen stands for the world: it is not drawn yet.
     pub covered: bool,
 }
@@ -554,6 +556,17 @@ fn camera_partial_tick(f: &Frame, now: Instant) -> f32 {
     {
         Some(id) if f.tick_entity_frozen(id) => 1.0,
         _ => f.tick_partial_unfrozen(now),
+    }
+}
+
+/// As [`camera_partial_tick`], for where the camera is ([`Frame::motion_tick_unfrozen`]).
+fn camera_motion_tick(f: &Frame, now: Instant) -> f32 {
+    match camera_partial_tick(f, now) {
+        // (At its end, or frozen: a frozen entity stays there.)
+        1.0 if f.camera_entity.is_none_or(|id| !f.tick_entity_frozen(id)) => {
+            f.motion_tick_unfrozen(now)
+        }
+        partial => partial,
     }
 }
 
@@ -588,7 +601,9 @@ fn world_view_from_camera(
     let partial_tick = f.partial_tick(now);
     let unfrozen_partial_tick = f.tick_partial_unfrozen(now);
     let camera_partial = camera_partial_tick(f, now);
-    let t = f64::from(camera_partial);
+    let motion_tick = f.motion_tick_unfrozen(now);
+    let motion = camera_motion_tick(f, now);
+    let t = f64::from(motion);
     let p = &f.player;
     let mut position: [f64; 3] =
         std::array::from_fn(|i| p.old_position[i] + (p.position[i] - p.old_position[i]) * t);
@@ -608,7 +623,7 @@ fn world_view_from_camera(
             .as_ref()
             .map(|m| m.head_rot)
             .or_else(|| e.avatar.as_ref().map(|a| a.head_rot));
-        let a = t as f32;
+        let a = motion;
         y_rot = match head {
             Some((old, new)) => rot_lerp(a, old, new),
             None => rot_lerp(a, e.old_rot.0, e.y_rot),
@@ -637,6 +652,7 @@ fn world_view_from_camera(
         frame: camera.frame,
         partial_tick,
         unfrozen_partial_tick,
+        motion_tick,
         covered: false,
     }
 }
@@ -1009,8 +1025,13 @@ mod tests {
         });
         f.camera_entity = Some(5);
         assert_eq!(camera_partial_tick(&f, now), 1.0);
+        // It stays there while the next tick is late; the player's goes on.
+        let late = now + Duration::from_millis(30);
+        assert_eq!(camera_motion_tick(&f, late), 1.0);
         f.tick_unfrozen.push(5);
         assert_eq!(camera_partial_tick(&f, now), 0.5);
+        assert_eq!(camera_partial_tick(&f, late), 1.0);
+        assert!((camera_motion_tick(&f, late) - 1.1).abs() < 1e-6);
         // One not in the frame: the player's.
         f.tick_unfrozen.clear();
         f.camera_entity = Some(6);
