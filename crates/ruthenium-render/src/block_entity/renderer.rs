@@ -11673,6 +11673,8 @@ impl BlockEntityRenderer {
                     atlases.items
                 };
                 let Some(texture) = atlas else {
+                    // (An atlas arrives over several frames.)
+                    self.note_unsettled();
                     continue;
                 };
                 let run_layer = if translucent {
