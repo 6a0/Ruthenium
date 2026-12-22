@@ -169,6 +169,10 @@ pub(crate) struct Job {
     pub since: Since,
 }
 
+/// How many chunks from the camera a chunk that left is remembered for
+/// ([`Tracker::was_meshed`]): the longest render distance.
+const LEFT_WITHIN: u32 = 32;
+
 /// Structure-of-Arrays culling records parallel to `Tracker::meshes` for 8-wide SIMD
 /// frustum culling without touching cold `Slot<M>` metadata on rejected sections.
 #[derive(Debug, Default)]
@@ -278,6 +282,9 @@ pub(crate) struct Tracker<M> {
     heap: BinaryHeap<Reverse<(i64, SectionKey)>>,
     /// The sections of a chunk, by y: from the level's lowest section, so many.
     range: (i32, i32),
+    /// The sections, by chunk, that had been meshed when their chunk left, of the chunks
+    /// not far from the camera ([`Self::was_meshed`]).
+    left: HashMap<(i32, i32), Vec<i32>>,
     /// Scratch of [`Self::sync`] and [`Self::evict_hidden`].
     around: Around,
     /// The camera's section `heap` is ordered for (`None` until first `next_job`).
@@ -332,6 +339,7 @@ impl<M> Tracker<M> {
             urgent: VecDeque::new(),
             heap: BinaryHeap::new(),
             range: (0, 0),
+            left: HashMap::new(),
             around: Around::default(),
             sorted_for: None,
             keys: Vec::new(),
@@ -478,6 +486,15 @@ impl<M> Tracker<M> {
     /// Since when the section has had a mesh, whether or not it is reached now.
     pub fn meshed_since(&self, key: SectionKey) -> Option<Instant> {
         self.sections.get(&key).and_then(|e| e.first_at)
+    }
+
+    /// Whether the section has had a mesh in this level, its chunk having left since. The
+    /// game keeps a section's mesh as long as the section is within the render distance,
+    /// whether its chunk is there or not (`ViewArea`, `RenderSection.reset`).
+    pub fn was_meshed(&self, key: SectionKey) -> bool {
+        self.left
+            .get(&(key[0], key[2]))
+            .is_some_and(|ys| ys.contains(&key[1]))
     }
 
     /// The level the sections are of ([`ruthenium_sim::scene::Terrain::epoch`]), as of
@@ -837,6 +854,7 @@ impl<M> Tracker<M> {
     /// Forgets everything; the meshes go to `removed`.
     pub fn clear(&mut self, removed: &mut Vec<M>) {
         self.sections.clear();
+        self.left.clear();
         removed.extend(self.meshes.drain(..).map(|s| s.mesh));
         self.cull.clear();
         self.shown_count = 0;
@@ -857,16 +875,23 @@ impl<M> Tracker<M> {
     fn remove_column(&mut self, x: i32, z: i32, removed: &mut Vec<M>) {
         let (lowest, count) = self.range;
         let mut any_removed = false;
+        let mut meshed = Vec::new();
         for y in lowest..lowest + count {
             let Some(e) = self.sections.remove(&[x, y, z]) else {
                 continue;
             };
             any_removed = true;
+            if e.first_at.is_some() {
+                meshed.push(y);
+            }
             self.dirty_count -= usize::from(e.dirty != 0 && e.reached);
             self.reached -= usize::from(e.reached);
             if let Some(index) = e.mesh {
                 removed.push(self.take_mesh(index));
             }
+        }
+        if !meshed.is_empty() {
+            self.left.insert((x, z), meshed);
         }
         if any_removed {
             self.tracked_revision = self.tracked_revision.wrapping_add(1);
@@ -1185,6 +1210,11 @@ impl<M> Tracker<M> {
             self.sync_columns = sync_columns;
         }
         self.keys = keys;
+        if let Some(camera) = self.sorted_for {
+            let near = |a: i32, b: i32| a.abs_diff(b) <= LEFT_WITHIN;
+            self.left
+                .retain(|&(x, z), _| near(x, camera[0]) && near(z, camera[2]));
+        }
         epoch_changed
     }
 
@@ -1654,13 +1684,20 @@ mod tests {
         assert_eq!(removed, vec![[0, -1, 0], [0, 0, 0], [0, 1, 0], [0, 2, 0]]);
         assert_eq!(t.counts().1, 0);
         assert_eq!(t.meshes().count(), 0);
+        // What had a mesh is remembered, until it is far away or the level is another.
+        assert!(t.was_meshed([0, 1, 0]) && t.meshed_since([0, 1, 0]).is_none());
+        assert!(!t.was_meshed([0, 9, 0]) && !t.was_meshed([1, 1, 0]));
         // It comes back as another chunk: meshed anew.
         removed.clear();
         world.load(0, 0);
         world.publish();
         t.sync(&world.scene, &mut removed);
+        assert!(t.was_meshed([0, 1, 0]));
         assert_eq!(mesh_all(&mut t, &world).len(), 4);
         assert!(removed.is_empty());
+        assert!(t.next_job(&world.scene, [33, 0, 0]).is_none());
+        t.sync(&world.scene, &mut removed);
+        assert!(!t.was_meshed([0, 1, 0]));
     }
 
     /// Since when a section has been there to draw, if it has a mesh.

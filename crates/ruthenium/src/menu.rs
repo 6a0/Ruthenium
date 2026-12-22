@@ -365,6 +365,9 @@ impl FormKind {
     }
 }
 
+/// How long a respawn in the same level may take before the level loading form says so.
+const RESPAWN_FORM_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The death screen's state, and its quit confirmation's.
 #[derive(Debug, Clone)]
 struct DeathForm {
@@ -597,6 +600,9 @@ pub struct Menu {
     transferred: bool,
     /// The death screen while the player is dead: its texts and buttons as shown.
     death: Option<DeathForm>,
+    /// The server respawned the player, alive, in the level it was in: since when the
+    /// world shows without a form over it ([`Menu::respawned`]).
+    respawned_at: Option<Instant>,
     /// The debug screen, and the one that chooses its entries while it is open.
     debug_screen: debug_screen::DebugScreenState,
     debug_options: Option<Box<ruthenium_ui::modern::DebugOptionsScreen>>,
@@ -927,6 +933,7 @@ impl Menu {
             leaving: false,
             transferred: false,
             death: None,
+            respawned_at: None,
             debug_screen: Default::default(),
             debug_options: None,
             game_mode_switcher_icons: None,
@@ -1941,14 +1948,22 @@ impl Menu {
     /// The server respawned the player (`handleRespawn`): the level loading screen until
     /// the player is back in the world. After the death screen that is the world under
     /// the veil as it goes, with nothing to click (the connecting form, titled with the
-    /// server's name, flashed for a split second there); else (another dimension) the
-    /// form.
-    fn respawned(&mut self) {
+    /// server's name, flashed for a split second there); in the level it was in, alive,
+    /// the world as it is, as that is ready within ticks (servers do it to a player
+    /// beaten in a fight), with the form only if it does take longer
+    /// ([`RESPAWN_FORM_AFTER`]); else (another dimension) the form.
+    fn respawned(&mut self, same_level: bool) {
         // (`LocalPlayer.respawn` ends toggled keys, before the screen.)
         self.game.respawned(self.session.as_ref());
         let died = self.death.take().is_some();
         self.bed = false;
-        if died {
+        self.respawned_at = None;
+        if !died && same_level {
+            self.preserve_chat();
+            self.screen = Screen::Respawning;
+            self.respawned_at = Some(Instant::now());
+            eprintln!("[menu] respawned in the same level: the world until it is ready");
+        } else if died {
             self.preserve_chat();
             self.screen = Screen::Respawning;
             eprintln!("[menu] respawned: the world under the veil until it loads");
@@ -1983,6 +1998,13 @@ impl Menu {
         terrain: &dyn Fn() -> Option<crate::route::Terrain>,
         now: Instant,
     ) {
+        if matches!(self.screen, Screen::Respawning)
+            && let Some(at) = self.respawned_at
+            && now.saturating_duration_since(at) > RESPAWN_FORM_AFTER
+        {
+            self.respawned_at = None;
+            self.level_loading();
+        }
         let in_world = matches!(self.screen, Screen::Game);
         self.zoom_frame(in_world, now);
         let latest_frame = self.cached_scene_frame();
@@ -2095,7 +2117,11 @@ impl Menu {
     /// Whether the mouse should be grabbed: in the world, the window focused, and the
     /// input not a route's.
     pub fn wants_mouse_grab(&self) -> bool {
-        matches!(self.screen, Screen::Game) && self.game.focused() && self.route.is_none()
+        // (Not freed for the ticks a respawn in the same level takes: the pointer would
+        // flash up.)
+        let playing = matches!(self.screen, Screen::Game)
+            || matches!(self.screen, Screen::Respawning) && self.respawned_at.is_some();
+        playing && self.game.focused() && self.route.is_none()
     }
 
     /// The window gained or lost focus.
@@ -2240,7 +2266,9 @@ impl Menu {
                     }
                 }
                 SessionEvent::DeathScreenClosed => self.death_screen_closed(),
-                SessionEvent::Respawned if !self.leaving => self.respawned(),
+                SessionEvent::Respawned { same_level } if !self.leaving => {
+                    self.respawned(same_level);
+                }
                 SessionEvent::ShowDialog(d) if !self.leaving => self.dialog_open(d),
                 SessionEvent::ClearDialog => self.dialog_clear(),
                 SessionEvent::OpenBookView { pages } if !self.leaving => {
@@ -6338,7 +6366,7 @@ mod tests {
         assert!(matches!(m.screen, Screen::Form(FormKind::Died, ..)));
         assert!(!m.bed && !m.game.holds(w));
         assert_eq!(forward(&m), None);
-        m.respawned();
+        m.respawned(true);
         assert!(matches!(m.screen, Screen::Respawning));
         m.woke_up();
         m.enter_game();
@@ -6346,7 +6374,7 @@ mod tests {
         assert_eq!(m.game.holds(w), read_again);
         // Respawned alive into another level: the loading form, then the world.
         m.in_bed();
-        m.respawned();
+        m.respawned(false);
         assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
         assert_eq!(forward(&m), None);
         m.woke_up();
@@ -6395,11 +6423,20 @@ mod tests {
         assert!(matches!(m.screen, Screen::Form(FormKind::QuitConfirm, ..)));
         assert!(m.death_veiled());
         m.death_form();
-        m.respawned();
+        m.respawned(false);
         assert!(matches!(m.screen, Screen::Respawning));
         assert!(m.death.is_none() && !m.death_veiled());
         // A respawn into another dimension, alive: the level loading form.
-        m.respawned();
+        m.respawned(false);
+        assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
+        // In the level it is in: no form, unless it takes long.
+        m.enter_game();
+        m.respawned(true);
+        assert!(matches!(m.screen, Screen::Respawning));
+        let at = Instant::now();
+        m.game_frame_at(&|| None, at);
+        assert!(matches!(m.screen, Screen::Respawning));
+        m.game_frame_at(&|| None, at + 2 * RESPAWN_FORM_AFTER);
         assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
     }
 

@@ -4052,11 +4052,16 @@ impl WorldRenderer {
     /// (`LevelRenderer.isSectionCompiledAndVisible`). Not of a level the sections are
     /// not of (yet, or any more).
     pub fn section_shows(&self, epoch: u64, block: [i32; 3], now: Instant) -> bool {
-        self.tracker.epoch() == epoch
-            && self
-                .tracker
-                .meshed_since(block.map(|b| b >> 4))
-                .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY)
+        self.tracker.epoch() == epoch && {
+            let key = block.map(|b| b >> 4);
+            // (One whose chunk has left, as chunks do around a player that respawns
+            // where it is, keeps its mesh in the game, long faded in.)
+            self.tracker.was_meshed(key)
+                || self
+                    .tracker
+                    .meshed_since(key)
+                    .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY)
+        }
     }
 
     /// Whether the initial world mesh queue has drained at least once since join/reload.

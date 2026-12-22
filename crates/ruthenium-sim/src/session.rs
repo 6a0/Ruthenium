@@ -245,8 +245,11 @@ pub enum SessionEvent {
     /// The player is out of bed and the bed screen closed.
     WokeUp,
     /// The server brought the player back (`handleRespawn`): the death screen closes and
-    /// the level loads; [`SessionEvent::Loaded`] follows.
-    Respawned,
+    /// the level loads; [`SessionEvent::Loaded`] follows. In the `same_level` that is
+    /// a matter of ticks, unless the player comes back far from where it was.
+    Respawned {
+        same_level: bool,
+    },
     /// A container screen opened (the inventory, a chest...): its events go to
     /// [`Session::screen_input`] and it is drawn from [`Session::container_view`].
     ContainerOpened,
@@ -4681,7 +4684,18 @@ impl Game {
                     self.music_level_changed(true);
                 }
                 self.hud_dirty = true;
-                self.report(SessionEvent::Respawned);
+                eprintln!(
+                    "[session] respawned in {} ({} level)",
+                    spawn.dimension,
+                    if dimension_changed {
+                        "another"
+                    } else {
+                        "the same"
+                    }
+                );
+                self.report(SessionEvent::Respawned {
+                    same_level: !dimension_changed,
+                });
             }
             play::Clientbound::PostEffects(ids) => {
                 // `handlePostEffects`: the player's, which there is from the login on.
@@ -6859,6 +6873,21 @@ mod tests {
         r.game.section_shown.store(2, Release);
         r.frame(50);
         assert!(loaded(&r));
+        // It is told whether the level is the one the player was in.
+        let respawned = |r: &mut Rig, dimension: &str| {
+            r.packet(play::Clientbound::Respawn {
+                spawn: Box::new(spawn(1, dimension)),
+                data_to_keep: 0,
+            });
+            r.frame(50);
+            let events: Vec<SessionEvent> = r.events.try_iter().collect();
+            events.into_iter().find_map(|e| match e {
+                SessionEvent::Respawned { same_level } => Some(same_level),
+                _ => None,
+            })
+        };
+        assert_eq!(respawned(&mut r, "minecraft:the_nether"), Some(true));
+        assert_eq!(respawned(&mut r, "minecraft:the_end"), Some(false));
         // Above the level (the rig's overworld ends at 48) there is nothing to see.
         let mut r = join(true, 100.0);
         r.packet(chunks_start());

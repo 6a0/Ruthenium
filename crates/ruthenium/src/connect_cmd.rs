@@ -912,7 +912,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                 }
                 SessionEvent::QuitConfirmReady => println!("{t:7.3}s  quit confirmation ready"),
                 SessionEvent::DeathScreenClosed => println!("{t:7.3}s  death screen closed"),
-                SessionEvent::Respawned => println!("{t:7.3}s  respawned"),
+                SessionEvent::Respawned { .. } => println!("{t:7.3}s  respawned"),
                 SessionEvent::ShowDialog(d) => {
                     println!(
                         "{t:7.3}s  dialog: {}",
