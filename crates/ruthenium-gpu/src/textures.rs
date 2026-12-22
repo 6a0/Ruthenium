@@ -88,6 +88,13 @@ const PICTURE_CELL: u32 = 0x8000_0000;
 const _: () = assert!(crate::device::MAX_TEXTURE_SLOTS <= PICTURE_SLOT + 1);
 
 impl TextureId {
+    /// The texture in a slot, for tests of what keeps textures without a GPU: only a
+    /// table's own ids name one of its textures.
+    #[doc(hidden)]
+    pub fn of_slot(slot: u32) -> TextureId {
+        TextureId(slot & PICTURE_SLOT)
+    }
+
     /// The checkerboard every unused slot shows; always present.
     pub const MISSING: TextureId = TextureId(0);
     /// A page of cells has this many of them across and down.

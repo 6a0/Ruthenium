@@ -4,7 +4,9 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use ruthenium_gpu::{Arrival, ImageRegion, TextureDesc, TextureId, TextureTable, UploadRing};
+use ruthenium_gpu::{
+    Arrival, Error, ImageRegion, TextureDesc, TextureId, TextureTable, UploadError, UploadRing,
+};
 use ruthenium_sim::avatar::{DEFAULT_SKINS, SkinSource, default_skin};
 
 use super::FastMap;
@@ -192,6 +194,9 @@ enum State {
 #[derive(Debug)]
 struct Entry {
     state: State,
+    /// A cape that was found with a skin and could not be put on the GPU with it: the skin
+    /// is shown meanwhile.
+    cape_later: Option<Box<SkyImage>>,
     /// The frame it was last wanted in.
     used: u64,
 }
@@ -289,7 +294,86 @@ pub(super) struct Skins {
     held_until: u64,
 }
 
-/// The skins' and capes' pictures, many to a texture: a page is a texture of 8 by 8 cells
+/// What pictures are put on the GPU with ([`OnGpu`]; the tests have a table of their own).
+trait Table {
+    /// Makes a texture with `rgba` in it.
+    fn make(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        arrival: Arrival,
+    ) -> Result<TextureId, Error>;
+    fn is_ready(&self, id: TextureId) -> bool;
+    fn write(&mut self, id: TextureId, region: ImageRegion, rgba: &[u8]) -> Result<(), Error>;
+    fn destroy(&mut self, id: TextureId);
+}
+
+struct OnGpu<'a> {
+    textures: &'a mut TextureTable,
+    uploads: &'a mut UploadRing,
+}
+
+impl Table for OnGpu<'_> {
+    fn make(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        arrival: Arrival,
+    ) -> Result<TextureId, Error> {
+        let desc = TextureDesc::rgba8(width, height);
+        self.textures
+            .create_with(self.uploads, desc, &[rgba], arrival)
+    }
+
+    fn is_ready(&self, id: TextureId) -> bool {
+        self.textures.is_ready(id)
+    }
+
+    fn write(&mut self, id: TextureId, region: ImageRegion, rgba: &[u8]) -> Result<(), Error> {
+        self.textures
+            .update(self.uploads, id, &[(region, rgba)])
+            .map_err(Error::Upload)
+    }
+
+    fn destroy(&mut self, id: TextureId) {
+        self.textures.destroy(id);
+    }
+}
+
+/// Whether a picture of this size goes in a cell of a page: a skin's, or half of that as a
+/// cape's or a trim's.
+pub(super) fn goes_in_a_cell(width: u32, height: u32) -> bool {
+    width == CELL && (height == CELL || height == CELL / 2)
+}
+
+/// Why a picture is not on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// The frame's uploads are full: nothing else goes in this frame either.
+    Frame,
+    /// There is no slot or no cell for it now; another picture may need none.
+    Room,
+    /// The GPU does not take it.
+    Never,
+}
+
+impl From<Error> for Refused {
+    fn from(e: Error) -> Refused {
+        match e {
+            Error::Upload(UploadError::Full) => Refused::Frame,
+            Error::Upload(e) if e.try_again() => Refused::Room,
+            e if e.try_again() => Refused::Room,
+            _ => Refused::Never,
+        }
+    }
+}
+
+/// A new page's texels: clear.
+static CLEAR_PAGE: [u8; (PAGE * PAGE * 4) as usize] = [0; (PAGE * PAGE * 4) as usize];
+
+/// The skins', capes' and trims' pictures, many to a texture: a page is a texture of 8 by 8 cells
 /// of a skin's size, and a picture is one cell of it ([`TextureId::cell`]), a cape the
 /// upper half of one. A crowd's skins take a slot of the texture table for every 64 of
 /// them where they took one each: on a table of 128 slots (the fixed one) a lobby's
@@ -304,6 +388,13 @@ struct Cells {
     /// A bit for each cell of a page that pictures go in: all of them, but for
     /// [`Skins::set_page_cells`].
     used: u64,
+    /// On a table of few slots: before another page is made, the skins nobody has wanted
+    /// for a while give their cells back ([`Skins::make_cells`]).
+    few_slots: bool,
+    /// A picture found no free cell, and no page was made for it.
+    wanted: bool,
+    /// The next picture without a cell has a page made for it.
+    grow: bool,
 }
 
 #[derive(Debug)]
@@ -318,48 +409,38 @@ struct CellPage {
 impl Cells {
     /// Whether a picture goes in a cell, and then whether in half of one.
     fn fits(i: &SkyImage) -> Option<bool> {
-        match (i.width, i.height) {
-            (CELL, CELL) => Some(false),
-            (CELL, h) if h == CELL / 2 => Some(true),
-            _ => None,
-        }
+        goes_in_a_cell(i.width, i.height).then_some(i.height < CELL)
     }
 
-    /// Stages `image` ([`Self::fits`]) into a free cell. `Err`: not now (the page is
-    /// being made, or the upload ring or the texture table is full); the next frame
-    /// tries again.
+    /// Stages `image` ([`Self::fits`]) into a free cell. [`Refused::Room`]: not now (the
+    /// page is being made, or the texture table is full); a later frame tries again.
     fn put(
         &mut self,
-        textures: &mut TextureTable,
-        uploads: &mut UploadRing,
+        table: &mut impl Table,
         image: &SkyImage,
         half: bool,
         frame: u64,
-    ) -> Result<TextureId, ()> {
+    ) -> Result<TextureId, Refused> {
         self.wake(frame);
         let used = self.used;
-        let pages = &mut self.pages;
-        let Some(page) = pages.iter_mut().find(|p| p.room(used)) else {
+        let Some(page) = self.pages.iter_mut().find(|p| p.room(used)) else {
             // Every page is full, or there is none: another one, whose cells can be
             // written once it has arrived.
-            let empty = vec![0; (PAGE * PAGE * 4) as usize];
-            let texture = textures
-                .create_with(
-                    uploads,
-                    TextureDesc::rgba8(PAGE, PAGE),
-                    &[&empty],
-                    Arrival::NextFrame,
-                )
-                .map_err(|_| ())?;
-            pages.push(CellPage {
+            if self.few_slots && !self.grow && !self.pages.is_empty() {
+                self.wanted = true;
+                return Err(Refused::Room);
+            }
+            let texture = table.make(PAGE, PAGE, &CLEAR_PAGE, Arrival::NextFrame)?;
+            self.grow = false;
+            self.pages.push(CellPage {
                 texture,
                 taken: 0,
                 staged: [0; PAGE_CELLS],
             });
-            return Err(());
+            return Err(Refused::Room);
         };
-        if !textures.is_ready(page.texture) {
-            return Err(());
+        if !table.is_ready(page.texture) {
+            return Err(Refused::Room);
         }
         let cell = page.free_cell(used);
         let region = ImageRegion {
@@ -369,9 +450,7 @@ impl Cells {
             width: image.width,
             height: image.height,
         };
-        textures
-            .update(uploads, page.texture, &[(region, &image.rgba)])
-            .map_err(|_| ())?;
+        table.write(page.texture, region, &image.rgba)?;
         page.taken |= 1 << cell;
         page.staged[cell as usize] = frame;
         Ok(page.texture.cell(cell, half))
@@ -405,11 +484,11 @@ impl Cells {
 
     /// Lets go of a picture: a cell rests and is taken again, a texture of its own is
     /// destroyed.
-    fn release(&mut self, textures: &mut TextureTable, id: TextureId, frame: u64) {
+    fn release(&mut self, id: TextureId, frame: u64, destroy: impl FnOnce(TextureId)) {
         if id.is_cell() {
             self.resting.push((frame + RESTS, id));
         } else {
-            textures.destroy(id);
+            destroy(id);
         }
     }
 
@@ -417,11 +496,7 @@ impl Cells {
     /// goes in: the first with room, which is an empty one when the others are full (a
     /// page is made a frame before its first cell is written, and destroying it then
     /// would have the next frame make it again, for ever).
-    fn trim(&mut self, textures: &mut TextureTable) {
-        self.trim_with(|page| textures.destroy(page));
-    }
-
-    fn trim_with(&mut self, mut destroy: impl FnMut(TextureId)) {
+    fn trim(&mut self, mut destroy: impl FnMut(TextureId)) {
         let used = self.used;
         let mut next = false;
         self.pages.retain(|p| {
@@ -441,6 +516,9 @@ impl Default for Cells {
             pages: Vec::new(),
             resting: Vec::new(),
             used: u64::MAX,
+            few_slots: false,
+            wanted: false,
+            grow: false,
         }
     }
 }
@@ -494,9 +572,11 @@ impl Skins {
     /// are no cell of a page: pictures of another size than a skin's or a cape's), for
     /// a texture table of few slots, the fixed one. Past that a skin that was found
     /// waits, its player in a default skin, until one not wanted for [`UNWANTED`]
-    /// frames is let go of.
+    /// frames is let go of. Nor is another page made while the cells of skins that long
+    /// unwanted will do.
     pub fn set_budget(&mut self, textures: usize) {
         self.budget = textures;
+        self.cells.few_slots = self.budgeted();
         self.invalidate_ptr_cache();
     }
 
@@ -550,7 +630,7 @@ impl Skins {
             }
             for id in ids() {
                 gone += usize::from(!id.is_cell());
-                cells.release(textures, id, frame);
+                cells.release(id, frame, |id| textures.destroy(id));
             }
             false
         });
@@ -601,15 +681,20 @@ impl Skins {
 
     /// The default skins' pictures after a resource reload (the old ones are destroyed
     /// by their owner).
+    /// (The ones that are cells are let go of here.)
     pub fn set_defaults(&mut self, defaults: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS]) {
-        self.defaults = defaults;
+        let old = std::mem::replace(&mut self.defaults, defaults);
+        let cells = old.into_iter().flatten().map(|(id, _)| id);
+        self.old.extend(cells.filter(|id| id.is_cell()));
         self.wanted_defaults.set(0);
         self.invalidate_ptr_cache();
     }
 
     /// One default skin's picture, made after the others (its owner destroys it).
     pub fn set_default(&mut self, index: usize, id: TextureId, alpha: SkinAlpha) {
-        self.defaults[index] = Some((id, alpha));
+        let old = self.defaults[index].replace((id, alpha));
+        self.old
+            .extend(old.map(|(id, _)| id).filter(|id| id.is_cell()));
         self.invalidate_ptr_cache();
     }
 
@@ -654,6 +739,7 @@ impl Skins {
                 self.old.extend(body.iter().map(|b| b.0).chain(*cape));
             }
             e.state = State::Found(Box::new(skin));
+            e.cape_later = None;
             self.found = true;
         }
     }
@@ -661,9 +747,17 @@ impl Skins {
     /// Puts what was found on the GPU (capped per frame to avoid multi-ms `vkCreateImage`
     /// bursts), and lets go of what has not been wanted for longest if there are too many.
     pub fn stage(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {
+        self.stage_in(&mut OnGpu { textures, uploads });
+    }
+
+    fn stage_in(&mut self, table: &mut impl Table) {
         const MAX_SKINS_PER_FRAME: usize = 8;
+        if std::mem::take(&mut self.cells.wanted) {
+            self.make_cells(table);
+        }
         // A skin wanted now that waits for the budget's room.
         let mut waits = false;
+        let mut changed = false;
         if self.found && self.frame >= self.held_until {
             let mut later = false;
             let mut staged = 0usize;
@@ -674,81 +768,94 @@ impl Skins {
             };
             let (budget, frame) = (self.budget, self.frame);
             let cells = &mut self.cells;
+            // What takes textures of its own: the pictures that go in no cell.
+            let own =
+                |i: Option<&SkyImage>| usize::from(i.is_some_and(|i| Cells::fits(i).is_none()));
+            let mut put = |cells: &mut Cells, i: Option<&SkyImage>| {
+                let Some(i) = i else {
+                    return Ok(None);
+                };
+                let made: Result<TextureId, Refused> = match Cells::fits(i) {
+                    Some(half) => cells.put(table, i, half, frame),
+                    None => table
+                        .make(i.width, i.height, &i.rgba, Arrival::Background)
+                        .map_err(Refused::from),
+                };
+                match made {
+                    Ok(id) => Ok(Some(id)),
+                    // Shown without it, as if it had not been found.
+                    Err(Refused::Never) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            };
             for (source, e) in &mut self.entries {
-                let State::Found(skin) = &e.state else {
-                    continue;
+                let needs = match &e.state {
+                    State::Found(skin) => own(whole(&skin.body)) + own(whole(&skin.cape)),
+                    _ if e.cape_later.is_some() => own(e.cape_later.as_deref()),
+                    _ => continue,
                 };
                 if staged >= MAX_SKINS_PER_FRAME {
                     later = true;
                     break;
                 }
-                // What takes textures of its own: the pictures that go in no cell.
-                let own = |i: &Option<SkyImage>| {
-                    usize::from(whole(i).is_some_and(|i| Cells::fits(i).is_none()))
-                };
-                let needs = own(&skin.body) + own(&skin.cape);
                 if kept + needs > budget {
                     waits |= e.used + 1 >= frame;
                     later = true;
                     continue;
                 }
-                let mut put =
-                    |cells: &mut Cells, i: &Option<SkyImage>| -> Result<Option<TextureId>, ()> {
-                        let Some(i) = whole(i) else {
-                            return Ok(None);
-                        };
-                        if let Some(half) = Cells::fits(i) {
-                            return cells.put(textures, uploads, i, half, frame).map(Some);
+                // What finds no room is tried again by the next frame, and keeps none of
+                // the others from theirs.
+                let mut refused = None;
+                if let State::Found(skin) = &mut e.state {
+                    match put(cells, whole(&skin.body)) {
+                        Ok(body) => {
+                            e.cape_later = whole(&skin.cape)
+                                .is_some()
+                                .then(|| skin.cape.take().map(Box::new))
+                                .flatten();
+                            e.state = State::Kept {
+                                body: body.zip(skin.body.as_ref().map(SkinAlpha::analyze)),
+                                cape: None,
+                                slim: skin.slim,
+                                default: default_skin(skin.id.unwrap_or_else(|| source.0.id())),
+                            };
+                            changed = true;
+                            staged += 1;
+                            kept += needs;
                         }
-                        let desc = TextureDesc::rgba8(i.width, i.height);
-                        textures
-                            .create_with(uploads, desc, &[&i.rgba], Arrival::Background)
-                            .map(Some)
-                            .map_err(|_| ())
-                    };
-                // Full for now: the next frame tries again.
-                let Ok(body) = put(cells, &skin.body) else {
-                    later = true;
-                    break;
-                };
-                let Ok(cape) = put(cells, &skin.cape) else {
-                    if let Some(body) = body {
-                        cells.release(textures, body, frame);
+                        Err(r) => refused = Some(r),
                     }
-                    later = true;
+                }
+                if refused.is_none()
+                    && let State::Kept { cape, .. } = &mut e.state
+                {
+                    match put(cells, e.cape_later.as_deref()) {
+                        Ok(id) => {
+                            *cape = id;
+                            e.cape_later = None;
+                            changed = true;
+                        }
+                        Err(r) => refused = Some(r),
+                    }
+                }
+                later |= refused.is_some();
+                if refused == Some(Refused::Frame) {
                     break;
-                };
-                let body = body.zip(skin.body.as_ref().map(SkinAlpha::analyze));
-                e.state = State::Kept {
-                    body,
-                    cape,
-                    slim: skin.slim,
-                    default: default_skin(skin.id.unwrap_or_else(|| source.0.id())),
-                };
-                staged += 1;
-                kept += needs;
+                }
             }
             self.found = later;
-            self.invalidate_ptr_cache();
         }
         // One that waits takes the room of the one nobody has wanted for a while.
-        if waits
-            && let Some(unwanted) = self.unwanted()
-            && let Some(Entry {
-                state: State::Kept { body, cape, .. },
-                ..
-            }) = self.entries.remove(&unwanted)
-        {
-            for id in body.map(|b| b.0).into_iter().chain(cape) {
-                self.cells.release(textures, id, self.frame);
-            }
-            self.invalidate_ptr_cache();
+        if waits && let Some(unwanted) = self.unwanted() {
+            self.let_go_entry(&unwanted, table);
+            changed = true;
         }
         for id in self.old.drain(..) {
-            self.cells.release(textures, id, self.frame);
+            self.cells.release(id, self.frame, |id| table.destroy(id));
+            changed = true;
         }
         while self.entries.len() > KEPT {
-            self.invalidate_ptr_cache();
+            changed = true;
             let oldest = self
                 .entries
                 .iter()
@@ -758,17 +865,52 @@ impl Skins {
             let Some(oldest) = oldest else {
                 break;
             };
-            if let Some(Entry {
-                state: State::Kept { body, cape, .. },
-                ..
-            }) = self.entries.remove(&oldest)
-            {
-                for id in body.map(|b| b.0).into_iter().chain(cape) {
-                    self.cells.release(textures, id, self.frame);
-                }
+            self.let_go_entry(&oldest, table);
+        }
+        self.cells.trim(|page| table.destroy(page));
+        // (Only then: everything drawn with a skin is laid out anew.)
+        if changed {
+            self.invalidate_ptr_cache();
+        }
+    }
+
+    /// Forgets a skin, and lets go of its pictures.
+    fn let_go_entry(&mut self, source: &Wanted, table: &mut impl Table) {
+        if let Some(Entry {
+            state: State::Kept { body, cape, .. },
+            ..
+        }) = self.entries.remove(source)
+        {
+            for id in body.map(|b| b.0).into_iter().chain(cape) {
+                self.cells.release(id, self.frame, |id| table.destroy(id));
             }
         }
-        self.cells.trim(textures);
+    }
+
+    /// On a table of few slots a picture found every page full: the skins nobody has
+    /// wanted for [`UNWANTED`] frames let go of their cells, and only if there are none (nor
+    /// cells that rest) is another page made.
+    fn make_cells(&mut self, table: &mut impl Table) {
+        if !self.cells.resting.is_empty() {
+            return;
+        }
+        let unwanted: Vec<Wanted> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.used + UNWANTED <= self.frame
+                    && matches!(e.state, State::Kept { body, cape, .. }
+                        if body.is_some_and(|b| b.0.is_cell()) || cape.is_some_and(TextureId::is_cell))
+            })
+            .map(|(s, _)| Wanted(s.0.clone()))
+            .collect();
+        for source in &unwanted {
+            self.let_go_entry(source, table);
+        }
+        self.cells.grow = unwanted.is_empty();
+        if !unwanted.is_empty() {
+            self.invalidate_ptr_cache();
+        }
     }
 
     /// What to draw `source` with now; `None` before the default skins are there.
@@ -803,6 +945,7 @@ impl Skins {
         }
         if let Some(e) = self.entries.get_mut(WantedRef::from_ref(source)) {
             e.used = self.frame;
+            let cape_later = e.cape_later.is_some();
             if let State::Kept {
                 body,
                 cape,
@@ -831,7 +974,8 @@ impl Skins {
                         opaque_inners: alpha.opaque_inners[v],
                     };
                     // Cache once every texture of this skin (body and optional cape) has arrived.
-                    let settled = (cape.is_none() || cape_ready.is_some()) && !self.budgeted();
+                    let settled =
+                        !cape_later && (cape.is_none() || cape_ready.is_some()) && !self.budgeted();
                     if settled {
                         if self.ptr_cache.len() >= KEPT {
                             self.ptr_cache.clear();
@@ -847,6 +991,7 @@ impl Skins {
                 Wanted(source.clone()),
                 Entry {
                     state: State::Asked,
+                    cape_later: None,
                     used: self.frame,
                 },
             );
@@ -1144,7 +1289,7 @@ mod tests {
                 ..Cells::default()
             };
             let mut destroyed = 0;
-            cells.trim_with(|_| destroyed += 1);
+            cells.trim(|_| destroyed += 1);
             let left: Vec<u64> = cells.pages.iter().map(|p| p.taken).collect();
             (left, destroyed)
         };
@@ -1223,6 +1368,211 @@ mod tests {
         assert_eq!(s.textures_kept(), 1);
         s.frame += UNWANTED;
         assert_eq!(s.unwanted(), Some(Wanted(source(2))));
+    }
+
+    /// A texture table for the tests: `slots` textures at most, each ready from the frame
+    /// after the one it was made in.
+    struct Slots {
+        slots: usize,
+        live: Vec<TextureId>,
+        fresh: Vec<TextureId>,
+        /// Textures and cells made so far.
+        made: u32,
+        written: u32,
+    }
+
+    impl Slots {
+        fn new(slots: usize) -> Slots {
+            Slots {
+                slots,
+                live: Vec::new(),
+                fresh: Vec::new(),
+                made: 0,
+                written: 0,
+            }
+        }
+    }
+
+    impl Table for Slots {
+        fn make(&mut self, w: u32, h: u32, rgba: &[u8], _: Arrival) -> Result<TextureId, Error> {
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            if w > 1024 {
+                return Err(Error::Unsupported("too large".into()));
+            }
+            if self.live.len() == self.slots {
+                return Err(Error::TextureTableFull {
+                    capacity: self.slots as u32,
+                    retiring: 0,
+                });
+            }
+            self.made += 1;
+            let id = TextureId::of_slot(self.made);
+            self.live.push(id);
+            self.fresh.push(id);
+            Ok(id)
+        }
+
+        fn is_ready(&self, id: TextureId) -> bool {
+            assert!(self.live.contains(&id.page()), "{id:?} is not live");
+            !self.fresh.contains(&id.page())
+        }
+
+        fn write(&mut self, id: TextureId, _: ImageRegion, _: &[u8]) -> Result<(), Error> {
+            assert!(self.is_ready(id));
+            self.written += 1;
+            Ok(())
+        }
+
+        fn destroy(&mut self, id: TextureId) {
+            let at = self.live.iter().position(|l| *l == id);
+            self.live.swap_remove(at.expect("a live texture"));
+        }
+    }
+
+    fn picture(width: u32, height: u32) -> Option<SkyImage> {
+        Some(SkyImage {
+            width,
+            height,
+            rgba: vec![255; (width * height * 4) as usize],
+        })
+    }
+
+    /// A frame: what was found is staged, then every one of `wanted` is looked at. Which
+    /// of them are shown in their own skin, and which with their cape.
+    fn frame(s: &mut Skins, t: &mut Slots, wanted: &[u128]) -> (Vec<u128>, Vec<u128>) {
+        s.stage_in(t);
+        t.fresh.clear();
+        s.begin();
+        let (mut own, mut capes) = (Vec::new(), Vec::new());
+        for &id in wanted {
+            let (look, _) = s.look_by(&source(id), |_| true).unwrap();
+            if look.body != TextureId::MISSING {
+                own.push(id);
+            }
+            if look.cape.is_some() {
+                capes.push(id);
+            }
+        }
+        (own, capes)
+    }
+
+    fn find(s: &mut Skins, id: u128, body: Option<SkyImage>, cape: Option<SkyImage>) {
+        s.look_by(&source(id), |_| true);
+        let skin = LoadedSkin {
+            body,
+            cape,
+            ..LoadedSkin::default()
+        };
+        s.found(&source(id), skin);
+    }
+
+    /// A skin whose picture finds no slot, or that the GPU does not take, keeps none of
+    /// the others from the free cells of a page.
+    #[test]
+    fn a_skin_without_room_holds_up_no_other() {
+        let mut s = skins();
+        let mut t = Slots::new(1);
+        find(&mut s, 1, picture(64, 64), None);
+        frame(&mut s, &mut t, &[1]);
+        assert_eq!(frame(&mut s, &mut t, &[1]).0, [1]);
+        // Many with textures of their own, so that some come before the others whatever
+        // the order they are kept in.
+        for id in 10..30 {
+            find(&mut s, id, picture(128, 128), None);
+            find(&mut s, id + 100, picture(64, 64), None);
+            find(&mut s, id + 200, picture(2048, 2048), None);
+        }
+        let small: Vec<u128> = (110..130).collect();
+        for _ in 0..20 {
+            frame(&mut s, &mut t, &small);
+        }
+        assert_eq!(frame(&mut s, &mut t, &small).0, small);
+        assert!(s.found, "the large ones wait for a slot");
+        // The ones too large for the GPU are done with: shown as their default.
+        let too_large = &s.entries[&Wanted(source(210))];
+        assert!(matches!(too_large.state, State::Kept { body: None, .. }));
+    }
+
+    /// While a skin waits, nothing drawn with the others is laid out anew.
+    #[test]
+    fn a_waiting_skin_changes_nothing() {
+        let mut s = skins();
+        let mut t = Slots::new(1);
+        find(&mut s, 1, picture(64, 64), None);
+        frame(&mut s, &mut t, &[1]);
+        find(&mut s, 2, picture(128, 128), None);
+        for _ in 0..4 {
+            frame(&mut s, &mut t, &[1, 2]);
+        }
+        let (rev, written) = (s.revision(), t.written);
+        for _ in 0..50 {
+            assert_eq!(frame(&mut s, &mut t, &[1, 2]).0, [1]);
+        }
+        assert_eq!((s.revision(), t.written), (rev, written));
+        // A better answer does, as its old picture goes.
+        s.found(&source(1), LoadedSkin::default());
+        frame(&mut s, &mut t, &[1]);
+        assert_ne!(s.revision(), rev);
+    }
+
+    /// A skin with a cape for which there is one cell: the skin takes it and stays, and
+    /// the cape follows once there is room.
+    #[test]
+    fn a_cape_without_room_comes_later() {
+        let mut s = skins();
+        s.set_page_cells(1);
+        let mut t = Slots::new(1);
+        find(&mut s, 1, picture(64, 64), picture(64, 32));
+        frame(&mut s, &mut t, &[1]);
+        for _ in 0..50 {
+            assert_eq!(frame(&mut s, &mut t, &[1]), (vec![1], vec![]));
+        }
+        assert_eq!(t.written, 1);
+        t.slots = 2;
+        for _ in 0..3 {
+            frame(&mut s, &mut t, &[1]);
+        }
+        assert_eq!(frame(&mut s, &mut t, &[1]), (vec![1], vec![1]));
+        assert_eq!((t.written, t.made), (2, 2));
+        let settled = s.look_by(&source(1), |_| true).unwrap().1;
+        assert!(settled);
+    }
+
+    /// On a table of few slots the cells of skins nobody has wanted for a while are used
+    /// before another page is made; with everyone in view another one is.
+    #[test]
+    fn unwanted_skins_give_their_cells_back() {
+        let run = |few: bool| {
+            let mut s = skins();
+            s.set_page_cells(4);
+            if few {
+                s.set_budget(42);
+            }
+            let mut t = Slots::new(100);
+            for lobby in 0..10u128 {
+                let there: Vec<u128> = (lobby * 10..lobby * 10 + 4).collect();
+                for &id in &there {
+                    find(&mut s, id, picture(64, 64), None);
+                }
+                for _ in 0..UNWANTED + 30 {
+                    frame(&mut s, &mut t, &there);
+                }
+                assert_eq!(frame(&mut s, &mut t, &there).0, there);
+            }
+            // All of a larger crowd are shown.
+            let crowd: Vec<u128> = (1000..1010).collect();
+            for &id in &crowd {
+                find(&mut s, id, picture(64, 64), None);
+            }
+            let pages = s.pages();
+            for _ in 0..UNWANTED + 60 {
+                frame(&mut s, &mut t, &crowd);
+            }
+            assert_eq!(frame(&mut s, &mut t, &crowd).0, crowd);
+            pages
+        };
+        assert_eq!(run(false), 10);
+        assert!(run(true) <= 2);
     }
 
     #[test]
