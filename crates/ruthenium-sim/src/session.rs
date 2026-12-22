@@ -8272,6 +8272,48 @@ mod tests {
         assert!(f.player.position[1].is_finite());
     }
 
+    /// Turning the mouse evenly out of its eyes, the player's head and body turn evenly
+    /// too: drawn between their last two ticks (`yHeadRotO`, `yBodyRotO`), not in steps
+    /// of a tick, and the pitch is the mouse's at once (`Entity.turn` turns `xRotO` too).
+    #[test]
+    fn the_players_own_figure_turns_evenly_with_the_mouse() {
+        use ruthenium_javamath::mth;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.frame_with(
+            50,
+            FrameInput {
+                perspective_clicks: 1,
+                ..FrameInput::default()
+            },
+        );
+        // Ten frames a tick, each turning 0.75 degrees to the side and 0.03 down.
+        let mut drawn = Vec::new();
+        for i in 0..200 {
+            let f = r.frame_with(
+                5,
+                FrameInput {
+                    turns: vec![(5.0, 0.2)],
+                    ..FrameInput::default()
+                },
+            );
+            let own = f.own.as_ref().expect("drawn from behind");
+            let a = own.avatar.as_deref().unwrap();
+            let partial = ((i + 1) % 10) as f32 / 10.0;
+            assert!((mth::lerp(partial, a.old_rot.1, own.x_rot) - f.player.x_rot).abs() < 1e-4);
+            drawn.push([a.head_rot, a.body_rot].map(|(o, n)| mth::rot_lerp(partial, o, n)));
+        }
+        // Once the body is dragged along (50 degrees behind).
+        for w in drawn[120..].windows(2) {
+            for part in 0..2 {
+                let step = mth::wrap_degrees(w[1][part] - w[0][part]);
+                assert!((step - 0.75).abs() < 0.01, "{part}: {step}");
+            }
+        }
+    }
+
     /// Toggle Perspective's presses are read by the ticks (`handleKeybinds`): each cycles
     /// the view, and the frames say which, how far a detached camera would stand (the
     /// `camera_distance` attribute times the scale) and, out of the eyes, carry the local

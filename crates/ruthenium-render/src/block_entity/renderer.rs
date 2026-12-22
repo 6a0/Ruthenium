@@ -6935,7 +6935,7 @@ impl BlockEntityRenderer {
                             let pose_ok =
                                 if angles_stationary && let Some(pose) = entry.pose.as_ref() {
                                     let (body, y_rot, x_rot, walk_pos, walk_speed) =
-                                        Figure::standing_angles(e, r, 0.0);
+                                        Figure::standing_angles(e, r, 0.0, None);
                                     let pk = PlayerPoseKey {
                                         slim: look.slim,
                                         crouching: e.pose == ruthenium_sim::entity::pose::CROUCHING,
@@ -7704,6 +7704,16 @@ impl BlockEntityRenderer {
             };
             self.outline_from(e.outline);
             let r = e.avatar.as_deref().expect("avatar checked");
+            // The local player's head pitches with the camera, which has the mouse's
+            // turns the frame has not (F5: behind it, or before it looking back).
+            let pitch = (idx == own_idx).then(|| {
+                let x_rot = seen.camera.x_rot;
+                if frame.camera_type.is_mirrored() {
+                    -x_rot
+                } else {
+                    x_rot
+                }
+            });
             let ta_opt = (tick_slot != u32::MAX).then(|| player_tick.avatars[tick_slot as usize]);
             let cache_idx = match &ta_opt {
                 Some(ta) => ta.cache_idx as usize,
@@ -7796,7 +7806,7 @@ impl BlockEntityRenderer {
                     .is_some_and(|ta| ta.pose_settled && entry.pose.is_some());
                 if !pose_settled {
                     let (body, y_rot, x_rot, walk_pos, walk_speed) =
-                        Figure::standing_angles(e, r, partial);
+                        Figure::standing_angles(e, r, partial, pitch);
                     let pose_key = PlayerPoseKey {
                         slim: look.slim,
                         crouching,
@@ -8240,7 +8250,7 @@ impl BlockEntityRenderer {
                 }
             } else {
                 let at = Moment { partial, camera };
-                let figure = Figure::new_with_cape(e, r, at, need_cape);
+                let figure = Figure::new_with_cape(e, r, at, need_cape, pitch);
                 self.add_player_parts(
                     &figure, r, look, crouching, partial, light, atlases, textures,
                 );

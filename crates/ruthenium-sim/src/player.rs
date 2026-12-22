@@ -693,6 +693,8 @@ pub struct LocalPlayer {
     /// `yHeadRot`: the yaw as the last tick left it, turned with a boat; an item's
     /// attack range is aimed along it.
     pub head_y_rot: f32,
+    /// The same as the tick before left it (`yHeadRotO`), which its head is drawn from.
+    old_head_y_rot: f32,
     pub on_ground: bool,
     pub horizontal_collision: bool,
     pub minor_horizontal_collision: bool,
@@ -805,6 +807,7 @@ pub struct LocalPlayer {
     position_reminder: i32,
     /// Where the player was and how it was turned as its last tick began
     /// (`xo`, `yRotO`...): the camera and the crosshair's pick interpolate from them.
+    /// The mouse turns both rotations ([`Self::turn`]), so its turns show at once.
     pub old_position: [f64; 3],
     pub old_rot: (f32, f32),
     /// The inventory and the hands.
@@ -980,6 +983,7 @@ impl LocalPlayer {
             y_rot: -180.0,
             x_rot: 0.0,
             head_y_rot: -180.0,
+            old_head_y_rot: -180.0,
             on_ground: false,
             horizontal_collision: false,
             minor_horizontal_collision: false,
@@ -1822,9 +1826,10 @@ impl LocalPlayer {
     }
 
     /// `Entity.turn`: the mouse's turn for one frame (from [`crate::input::turn_amount`]),
-    /// in floats.
+    /// in floats, of the rotation and of the last tick's.
     pub fn turn(&mut self, xo: f64, yo: f64) {
         (self.y_rot, self.x_rot) = turned(self.y_rot, self.x_rot, xo, yo);
+        self.old_rot = turned(self.old_rot.0, self.old_rot.1, xo, yo);
     }
 
     /// The chunk the camera (the player's block position) is in.
@@ -2063,6 +2068,7 @@ impl LocalPlayer {
         // Level.tickNonPassenger: setOldPosAndRot, and the tick count.
         self.old_position = self.position;
         self.old_rot = (self.y_rot, self.x_rot);
+        self.old_head_y_rot = self.head_y_rot;
         self.tick_count += 1;
         // AbstractClientPlayer.tick: what is only drawn starts its tick too.
         self.first_person.begin_tick();
@@ -2172,7 +2178,7 @@ impl LocalPlayer {
         out.hidden = out.invisible && !sees_invisible;
         out.alive = !self.removed && !self.is_dead_or_dying();
         out.old_rot = self.old_rot;
-        out.head_rot = (self.old_rot.0, self.head_y_rot);
+        out.head_rot = (self.old_head_y_rot, self.head_y_rot);
         out.death_time = self.death_time;
         self.first_person.fill_avatar_anim(out);
         out.chest = crate::avatar::chest_of(worn[crate::avatar::WORN_CHEST]);

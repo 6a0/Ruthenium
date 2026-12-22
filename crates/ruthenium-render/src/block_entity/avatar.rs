@@ -468,7 +468,7 @@ pub(super) fn inventory_transform(
 impl Figure {
     #[cfg(test)]
     pub fn new(e: &EntityRecord, r: &AvatarRecord, at: Moment) -> Figure {
-        Figure::new_with_cape(e, r, at, true)
+        Figure::new_with_cape(e, r, at, true, None)
     }
 
     /// Computes `(body, y_rot, x_rot, walk_position, walk_speed)` for a common standing/crouching
@@ -479,6 +479,7 @@ impl Figure {
         e: &EntityRecord,
         r: &AvatarRecord,
         partial: f32,
+        pitch: Option<f32>,
     ) -> (f32, f32, f32, f32, f32) {
         let body_rot = mth::rot_lerp(partial, r.body_rot.0, r.body_rot.1);
         let head_rot = mth::rot_lerp(partial, r.head_rot.0, r.head_rot.1);
@@ -491,7 +492,7 @@ impl Figure {
             None => body_rot,
         };
         let y_rot = mth::wrap_degrees(head_rot - body);
-        let x_rot = mth::lerp(partial, r.old_rot.1, e.x_rot);
+        let x_rot = pitch.unwrap_or_else(|| mth::lerp(partial, r.old_rot.1, e.x_rot));
         let walks = e.vehicle.is_none() && r.alive;
         let (walk_position, walk_speed) = if walks {
             let (old, now) = r.walk_speed;
@@ -541,12 +542,14 @@ impl Figure {
     }
 
     /// Same as [`Self::new`], skipping [`cape_pose`] trigonometry when the player has no
-    /// visible cape texture.
+    /// visible cape texture; `pitch` stands for the head's own (the local player's, which
+    /// the mouse has turned since the frame was published).
     pub fn new_with_cape(
         e: &EntityRecord,
         r: &AvatarRecord,
         at: Moment,
         need_cape: bool,
+        pitch: Option<f32>,
     ) -> Figure {
         let p = at.partial;
         let body_rot = mth::rot_lerp(p, r.body_rot.0, r.body_rot.1);
@@ -561,7 +564,7 @@ impl Figure {
             None => body_rot,
         };
         let y_rot = mth::wrap_degrees(head_rot - body);
-        let x_rot = mth::lerp(p, r.old_rot.1, e.x_rot);
+        let x_rot = pitch.unwrap_or_else(|| mth::lerp(p, r.old_rot.1, e.x_rot));
         let here = position(e, p);
         let from: [f32; 3] = std::array::from_fn(|i| (here[i] - at.camera[i]) as f32);
         Figure::build(
