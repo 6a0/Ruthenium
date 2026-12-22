@@ -3021,6 +3021,7 @@ impl Game {
                 w.level.block_entities.enchant_tables(&mut f.enchant_tables);
                 w.level.block_entities.bells(&mut f.bells);
                 w.level.block_entities.pot_wobbles(&mut f.pot_wobbles);
+                w.level.block_entities.pistons(&mut f.pistons);
                 w.level
                     .block_entities
                     .conduits_and_beacons(&mut f.conduits, &mut f.beacons);

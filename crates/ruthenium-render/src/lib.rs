@@ -3887,6 +3887,15 @@ impl Renderer {
                     view,
                     &self.textures,
                 );
+                renderer.gather_pistons(
+                    models,
+                    w.scene,
+                    w.frame,
+                    w.partial_tick,
+                    w.camera.position,
+                    view,
+                    &self.textures,
+                );
                 models.gather_beams(
                     w.frame,
                     w.partial_tick,

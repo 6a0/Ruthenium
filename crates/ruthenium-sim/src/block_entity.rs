@@ -25,8 +25,8 @@ use crate::shape::{Aabb, Axis, Shape};
 
 mod drawn;
 pub use drawn::{
-    Beacon, BeaconRecord, BeamSection, BellRecord, Conduit, ConduitRecord, PotWobble, Surroundings,
-    beam_dye,
+    Beacon, BeaconRecord, BeamSection, BellRecord, Conduit, ConduitRecord, PistonRecord, PotWobble,
+    Surroundings, beam_dye,
 };
 
 pub type Pos = [i32; 3];

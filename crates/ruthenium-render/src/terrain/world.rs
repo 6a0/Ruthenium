@@ -1609,6 +1609,8 @@ pub(crate) struct WorldRenderer {
     /// Reusable scratch of visible within-range block-entity sections gathered outside the
     /// terrain read lock.
     visible_block_entities: Vec<SectionKey>,
+    /// The blocks pistons have put down that the meshes don't show yet.
+    landed: crate::block_entity::renderer::Landed,
     visible: Vec<Visible>,
     /// Compact L1-resident occlusion metadata parallel to `visible`.
     visible_occlude: Vec<OccludeMeta>,
@@ -2231,6 +2233,7 @@ impl WorldRenderer {
             far_block_entities: HashSet::new(),
             block_entities_revision: u64::MAX,
             visible_block_entities: Vec::new(),
+            landed: Default::default(),
             visible: Vec::new(),
             visible_occlude: Vec::new(),
             visible_cache: None,
@@ -2527,6 +2530,7 @@ impl WorldRenderer {
         self.far_block_entities.clear();
         self.starved.clear();
         self.block_entities_revision = u64::MAX;
+        self.landed.clear();
         for p in self.pending.drain(..) {
             match p.stage {
                 Stage::Waiting(_) => {}
@@ -3772,6 +3776,70 @@ impl WorldRenderer {
                     textures,
                     marks.as_deref_mut(),
                 );
+            }
+        });
+    }
+
+    /// Gathers the blocks pistons move, and those they have put down until their
+    /// sections' meshes show them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_pistons(
+        &mut self,
+        renderer: &mut BlockEntityRenderer,
+        scene: &Scene,
+        frame: &Frame,
+        partial: f32,
+        camera: [f64; 3],
+        view: &View,
+        textures: &TextureTable,
+    ) {
+        if self.landed.is_idle(&frame.pistons) {
+            return;
+        }
+        profiling::scope!("pistons_gather");
+        let now = Instant::now();
+        self.landed.update(&frame.pistons, now);
+        // The level first and the meshes after it: a mesh made from the level as it was
+        // read, or as it is later, shows the block.
+        let moving = ruthenium_data::v26_3::registries::Block::MovingPiston
+            .default_state()
+            .block();
+        let mut placed = std::collections::HashSet::new();
+        scene.with_terrain(|terrain| {
+            self.landed.retain(|r| {
+                let state = terrain.probe(r.pos).map_or(0, |p| u32::from(p.block));
+                if ruthenium_data::v26_3::blocks::BlockState::from_id(state)
+                    .is_some_and(|s| s.block() != moving)
+                {
+                    placed.insert(r.pos);
+                }
+                state != 0
+            });
+        });
+        let tracker = &self.tracker;
+        self.landed.retain(|r| {
+            !(placed.contains(&r.pos) && tracker.is_current(scene, r.pos.map(|c| c >> 4)))
+        });
+        if !textures.is_ready(self.atlas) {
+            return;
+        }
+        scene.with_terrain(|terrain| {
+            let look = crate::block_entity::renderer::BlockLook {
+                terrain,
+                table: &self.table,
+                biomes: &self.biomes,
+                smooth_lighting: self.options.smooth_lighting,
+                cardinal: frame.environment.cardinal_light,
+                atlas: (self.atlas, self.atlas_size),
+            };
+            for r in frame.pistons.iter().chain(self.landed.iter()) {
+                let shown = self
+                    .tracker
+                    .meshed_since(r.pos.map(|c| c >> 4))
+                    .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY);
+                if shown {
+                    renderer.add_piston(r, partial, &look, camera, view);
+                }
             }
         });
     }

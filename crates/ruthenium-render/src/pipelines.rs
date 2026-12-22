@@ -216,11 +216,16 @@ pub enum PipelineId {
     /// What only leaves its depth (`RenderPipelines.WATER_MASK`: a boat's water patch,
     /// which keeps the water out of the boat).
     ModelWaterMask,
-    /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
+    /// Dynamic per-corner lit quads (end crystal beams, paintings, the fire over the view).
     LitQuadSolid,
     LitQuadCutout,
     LitQuadCutoutRepeat,
     LitQuadTranslucent,
+    /// Blocks out of their place, falling or moved by pistons (`RenderPipelines.SOLID_BLOCK`,
+    /// `CUTOUT_BLOCK`, `TRANSLUCENT_BLOCK`).
+    LitBlockSolid,
+    LitBlockCutout,
+    LitBlockTranslucent,
     /// A beacon's beam, whose picture repeats up it (`RenderPipelines.BEACON_BEAM_OPAQUE`),
     /// and what is seen through around it (`BEACON_BEAM_TRANSLUCENT`: blended, its
     /// depth tested and not written).
@@ -347,7 +352,7 @@ impl PipelineId {
         PipelineId::Layer as usize,
     ];
 
-    pub const ALL: [PipelineId; 152] = [
+    pub const ALL: [PipelineId; 155] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -438,6 +443,9 @@ impl PipelineId {
         PipelineId::LitQuadCutout,
         PipelineId::LitQuadCutoutRepeat,
         PipelineId::LitQuadTranslucent,
+        PipelineId::LitBlockSolid,
+        PipelineId::LitBlockCutout,
+        PipelineId::LitBlockTranslucent,
         PipelineId::LitQuadBeam,
         PipelineId::LitQuadBeamGlow,
         PipelineId::Lightning,
@@ -1450,6 +1458,42 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestAndWrite,
                 cull_back: false,
+                cull_front: false,
+                vertex_spec0: None,
+            },
+            PipelineId::LitBlockSolid => GraphicsDesc {
+                name: "lit_block_solid",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_BLOCK_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Opaque,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: true,
+                cull_front: false,
+                vertex_spec0: None,
+            },
+            PipelineId::LitBlockCutout => GraphicsDesc {
+                name: "lit_block_cutout",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_BLOCK_CUTOUT_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Opaque,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: true,
+                cull_front: false,
+                vertex_spec0: None,
+            },
+            PipelineId::LitBlockTranslucent => GraphicsDesc {
+                name: "lit_block_translucent",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_BLOCK_TRANSLUCENT_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Alpha,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: true,
                 cull_front: false,
                 vertex_spec0: None,
             },

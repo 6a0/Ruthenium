@@ -67,6 +67,15 @@ pub static LIT_QUAD_VERT: Spirv = crate::spirv!("lit_quad.vert");
 /// `glsl/model.vert`
 pub static MODEL_VERT: Spirv = crate::spirv!("model.vert");
 
+/// `glsl/model_block.frag`
+pub static MODEL_BLOCK_FRAG: Spirv = crate::spirv!("model_block.frag");
+
+/// `glsl/model_block_cutout.frag`
+pub static MODEL_BLOCK_CUTOUT_FRAG: Spirv = crate::spirv!("model_block_cutout.frag");
+
+/// `glsl/model_block_translucent.frag`
+pub static MODEL_BLOCK_TRANSLUCENT_FRAG: Spirv = crate::spirv!("model_block_translucent.frag");
+
 /// `glsl/model_cutout.frag`
 pub static MODEL_CUTOUT_FRAG: Spirv = crate::spirv!("model_cutout.frag");
 
@@ -435,6 +444,9 @@ pub static ALL: &[&Spirv] = &[
     &LIGHTNING_VERT,
     &LIT_QUAD_VERT,
     &MODEL_VERT,
+    &MODEL_BLOCK_FRAG,
+    &MODEL_BLOCK_CUTOUT_FRAG,
+    &MODEL_BLOCK_TRANSLUCENT_FRAG,
     &MODEL_CUTOUT_FRAG,
     &MODEL_CUTOUT_FACES_FRAG,
     &MODEL_CUTOUT_GLINT_FRAG,

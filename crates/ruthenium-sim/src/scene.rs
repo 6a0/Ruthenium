@@ -940,6 +940,8 @@ pub struct Frame {
     /// The bells that swing and the decorated pots that wobble, by position.
     pub bells: Vec<crate::block_entity::BellRecord>,
     pub pot_wobbles: Vec<crate::block_entity::PotWobble>,
+    /// The blocks pistons move, by position.
+    pub pistons: Vec<crate::block_entity::PistonRecord>,
     /// The conduits, and the beacons that have a beam, by position.
     pub conduits: Vec<crate::block_entity::ConduitRecord>,
     pub beacons: Vec<crate::block_entity::BeaconRecord>,
@@ -1046,6 +1048,7 @@ impl Frame {
             enchant_tables: Vec::new(),
             bells: Vec::new(),
             pot_wobbles: Vec::new(),
+            pistons: Vec::new(),
             conduits: Vec::new(),
             beacons: Vec::new(),
             breaking: Vec::new(),

@@ -533,7 +533,10 @@ mod tests {
         }
     }
 
-    const MODEL_FRAGMENTS: [&shaders::Spirv; 4] = [
+    const MODEL_FRAGMENTS: [&shaders::Spirv; 7] = [
+        &shaders::MODEL_BLOCK_FRAG,
+        &shaders::MODEL_BLOCK_CUTOUT_FRAG,
+        &shaders::MODEL_BLOCK_TRANSLUCENT_FRAG,
         &shaders::MODEL_SOLID_FRAG,
         &shaders::MODEL_CUTOUT_FRAG,
         &shaders::MODEL_CUTOUT_FACES_FRAG,

@@ -65,6 +65,7 @@ pub mod lightning;
 mod maps;
 mod mob_anims;
 mod mobs;
+mod moving_blocks;
 mod outline;
 mod portal;
 mod room;
@@ -72,6 +73,7 @@ mod special_blocks;
 mod spit_bullet;
 mod vehicles;
 pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
+pub(crate) use moving_blocks::{BlockLook, Landed};
 pub(crate) use outline::OutlineRegion;
 pub(crate) use portal::{FAR_SQ, reaches_far};
 // (The game's numbers as it writes them, in the shapes its cases have.)
@@ -1979,15 +1981,20 @@ struct WaterMask {
 const LIT_SOLID: usize = 0;
 const LIT_CUTOUT: usize = 1;
 const LIT_CUTOUT_REPEAT: usize = 2;
-const LIT_TRANSLUCENT: usize = 3;
+/// Blocks out of their place, by their layer.
+const LIT_BLOCK_SOLID: usize = 3;
+const LIT_BLOCK_CUTOUT: usize = 4;
+const LIT_BLOCK_TRANSLUCENT: usize = 5;
 /// A beacon's beam, and after it what is seen through around it.
-const LIT_BEAM: usize = 4;
-const LIT_BEAM_GLOW: usize = 5;
-const LIT_PIPELINES: [PipelineId; 6] = [
+const LIT_BEAM: usize = 6;
+const LIT_BEAM_GLOW: usize = 7;
+const LIT_PIPELINES: [PipelineId; 8] = [
     PipelineId::LitQuadSolid,
     PipelineId::LitQuadCutout,
     PipelineId::LitQuadCutoutRepeat,
-    PipelineId::LitQuadTranslucent,
+    PipelineId::LitBlockSolid,
+    PipelineId::LitBlockCutout,
+    PipelineId::LitBlockTranslucent,
     PipelineId::LitQuadBeam,
     PipelineId::LitQuadBeamGlow,
 ];
@@ -4156,7 +4163,7 @@ pub(crate) struct BlockEntityRenderer {
     outlines: outline::Outlines,
     /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks,
     /// conduits' wind, beacons' beams).
-    lit_quads: [Vec<LitQuad>; 6],
+    lit_quads: [Vec<LitQuad>; LIT_PIPELINES.len()],
     /// Which way the camera looks, has to its right and has above it
     /// ([`Self::set_camera_axes`]).
     camera_axes: [[f32; 3]; 3],
@@ -14980,6 +14987,15 @@ impl BlockEntityRenderer {
             self.stats.overflowed += n as u64;
             return;
         };
+        // The blocks seen through from the back to the front (`RenderType.sortOnUpload`).
+        self.lit_quads[LIT_BLOCK_TRANSLUCENT].sort_by(|a, b| {
+            let away = |q: &LitQuad| -> f32 {
+                (0..3)
+                    .map(|i| (q.corners[0][i] + q.corners[2][i]).powi(2))
+                    .sum()
+            };
+            away(b).total_cmp(&away(a))
+        });
         for (bucket, pipeline) in LIT_PIPELINES.into_iter().enumerate() {
             let quads = &self.lit_quads[bucket];
             if quads.is_empty() {

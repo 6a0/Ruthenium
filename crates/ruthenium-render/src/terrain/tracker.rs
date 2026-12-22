@@ -486,6 +486,17 @@ impl<M> Tracker<M> {
         self.epoch
     }
 
+    /// Whether the section's mesh is made from the level as it is now.
+    pub fn is_current(&self, scene: &Scene, key: SectionKey) -> bool {
+        self.sections.get(&key).is_some_and(|e| {
+            e.dirty == 0
+                && !e.meshing
+                && e.stamp
+                    .as_ref()
+                    .is_some_and(|s| scene.is_current_where_loaded(s))
+        })
+    }
+
     /// Whether the section is of a loaded chunk.
     pub fn tracks(&self, key: SectionKey) -> bool {
         self.sections.contains_key(&key)

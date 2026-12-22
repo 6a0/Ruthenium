@@ -10,7 +10,6 @@ use ruthenium_assets::item::{ItemQuad, Run};
 use ruthenium_assets::model::{BakedQuad, Layer};
 use ruthenium_javamath::mth;
 use ruthenium_javamath::random::JavaRandom;
-use ruthenium_sim::blocks::offset as block_offset;
 use ruthenium_sim::entity::look::{
     DisplayState, DisplaySub, Look, Stand, Tip, argb_lerp, shared, stand, text_display,
 };
@@ -20,11 +19,11 @@ use ruthenium_sim::scene::EntityRecord;
 use super::display_block::display_light;
 #[cfg(test)]
 use super::display_block::display_models;
+use super::moving_blocks::{BlockLook, MovingBlock};
 use super::*;
 use crate::block_entity::model::{Moved, ORBS};
 use crate::terrain::BiomeTints;
 use crate::terrain::mesher::STEPS;
-use crate::terrain::smooth::{self, Cell, Face};
 use crate::terrain::table::{StateInfo, Tint as BlockTint};
 
 /// The pictures these entities need, by their path below `textures/entity`.
@@ -543,7 +542,7 @@ fn block_cardinal_shade(direction: usize, cardinal: CardinalLight) -> f32 {
 
 /// The shade a falling block's quad takes (`BlockModelLighter.getDirectionalBrightness`):
 /// that of the direction it overrides its shade with, or else of its own.
-fn falling_quad_shade(q: &BakedQuad, cardinal: CardinalLight) -> f32 {
+pub(super) fn falling_quad_shade(q: &BakedQuad, cardinal: CardinalLight) -> f32 {
     let direction = q.shade_direction.unwrap_or(q.direction);
     block_cardinal_shade(usize::from(direction.min(5)), cardinal)
 }
@@ -587,7 +586,7 @@ pub(super) fn item_frame_transform(base: Affine, direction: u8) -> Affine {
 }
 
 /// Multiplies a `0xRRGGBB` tint colour by a `0..=1` brightness into RGBA8.
-fn shaded_tint(rgb: u32, brightness: f32) -> u32 {
+pub(super) fn shaded_tint(rgb: u32, brightness: f32) -> u32 {
     let scale = |shift: u32| -> u32 {
         ((((rgb >> shift) & 0xFF) as f32) * brightness.clamp(0.0, 1.0))
             .round()
@@ -600,7 +599,7 @@ fn shaded_tint(rgb: u32, brightness: f32) -> u32 {
 }
 
 /// Resolves a block's tint layer at `pos` using `biomes` (`MovingBlockRenderState.getBlockTint`).
-fn world_block_tint(
+pub(super) fn world_block_tint(
     table: &BlockTable,
     biomes: &BiomeTints,
     biome: Option<u16>,
@@ -1801,11 +1800,10 @@ impl BlockEntityRenderer {
                     // Not where the level has that very block (as it starts to fall,
                     // and as it has landed).
                     let stands = e.position.map(|c| c.floor() as i32);
-                    let info = table.state(*state);
                     if probes
                         .probe(stands)
                         .is_some_and(|p| u32::from(p.block) == *state)
-                        || info.flags & StateInfo::DRAWN == 0
+                        || table.state(*state).flags & StateInfo::DRAWN == 0
                     {
                         continue;
                     }
@@ -1819,119 +1817,22 @@ impl BlockEntityRenderer {
                         (e.position[1] + f64::from(e.size[1])).floor() as i32,
                         e.position[2].floor() as i32,
                     ];
-                    let seed = ruthenium_sim::blocks::seed(start[0], start[1], start[2]);
-                    let mut block_parts = Vec::new();
-                    table.models.parts(*state, seed, &mut block_parts);
-                    if block_parts.is_empty() {
-                        continue;
-                    }
-                    let offset = table
-                        .offsets
-                        .get(usize::from(info.offset))
-                        .filter(|_| info.offset != 0)
-                        .map_or([0.0; 3], |o| {
-                            block_offset(pos, o.vertical, o.max_horizontal, o.max_vertical)
-                                .map(|c| c as f32)
-                        });
-                    let origin = [
-                        from[0] - 0.5 + offset[0],
-                        from[1] + offset[1],
-                        from[2] - 0.5 + offset[2],
-                    ];
-                    let biome = terrain.biome_at(pos);
-                    let cardinal = frame.environment.cardinal_light;
-                    let use_ao = smooth_lighting
-                        && info.light_emission == 0
-                        && block_parts[0].ambient_occlusion;
-                    let emissive = info.flags & StateInfo::EMISSIVE != 0;
-                    let collision_full = info.flags & StateInfo::COLLISION_FULL != 0;
-                    let self_flags = (if info.flags & StateInfo::DARK != 0 {
-                        Cell::DARK
-                    } else {
-                        0
-                    }) | (if info.flags & StateInfo::PERMEABLE != 0 {
-                        Cell::PERMEABLE
-                    } else {
-                        0
-                    }) | (if info.flags & StateInfo::SOLID_RENDER != 0 {
-                        Cell::SOLID
-                    } else {
-                        0
-                    });
-                    // `MovingBlockRenderState`: returns `this.blockState` at `pos` and
-                    // `Blocks.AIR` everywhere else, while reading the real world light.
-                    let cell = |d: [i32; 3]| -> Cell {
-                        let p = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
-                        let is_self = d == [0, 0, 0];
-                        let (block, sky) = if is_self && emissive {
-                            (15, 15)
-                        } else {
-                            let (b, s) = terrain
-                                .probe(p)
-                                .map_or((0, 15), |pr| (pr.block_light, pr.sky_light));
-                            if is_self {
-                                (b.max(info.light_emission), s)
-                            } else {
-                                (b, s)
-                            }
-                        };
-                        Cell {
-                            block,
-                            sky,
-                            flags: if is_self { self_flags } else { Cell::PERMEABLE },
-                        }
+                    let block = MovingBlock {
+                        state: *state,
+                        pos,
+                        seed_pos: *start,
+                        at: [from[0] - 0.5, from[1], from[2] - 0.5],
                     };
-                    for part in &block_parts {
-                        for q in part.all() {
-                            if let Some(i) = q.animated_sprite {
-                                self.active_block_animated |=
-                                    ruthenium_assets::anim_bit(usize::from(i));
-                            }
-                            let dir = usize::from(q.direction.min(5));
-                            let shade = falling_quad_shade(q, cardinal);
-                            let tint = world_block_tint(
-                                table,
-                                biomes,
-                                biome,
-                                info.tints,
-                                q.tint_index,
-                                pos,
-                            );
-                            let q_pos = q.positions();
-                            let (brightness, lights) = if use_ao {
-                                let face = Face::of(&q_pos, dir, collision_full);
-                                let lit = smooth::smooth(&face, dir, shade, cell);
-                                let ls = lit.light.map(|l| {
-                                    let [b, s] = smooth::with_emission(l, q.light_emission);
-                                    u16::from(b) | (u16::from(s) << 8)
-                                });
-                                (lit.grey.map(|g| f32::from(g) / 255.0), ls)
-                            } else {
-                                let face = Face::of(&q_pos, dir, collision_full);
-                                let at = if face.cubic { STEPS[dir] } else { [0; 3] };
-                                let c = cell(at);
-                                let [b, s] = smooth::with_emission(
-                                    [c.block << 4, c.sky << 4],
-                                    q.light_emission,
-                                );
-                                let packed = u16::from(b) | (u16::from(s) << 8);
-                                ([shade; 4], [packed; 4])
-                            };
-                            let bucket = match q.layer {
-                                Layer::Solid => LIT_SOLID,
-                                Layer::Cutout => LIT_CUTOUT,
-                                Layer::Translucent => LIT_TRANSLUCENT,
-                            };
-                            self.lit_quads[bucket].push(LitQuad {
-                                corners: q_pos.map(|p| {
-                                    [p[0] + origin[0], p[1] + origin[1], p[2] + origin[2]]
-                                }),
-                                uvs: q.uvs().map(|[u, v]| [u / atlas_size[0], v / atlas_size[1]]),
-                                colours: brightness.map(|b| shaded_tint(tint, b)),
-                                lights,
-                                texture: atlas_tex,
-                            });
-                        }
+                    let look = BlockLook {
+                        terrain,
+                        table,
+                        biomes,
+                        smooth_lighting,
+                        cardinal: frame.environment.cardinal_light,
+                        atlas: (atlas_tex, atlas_size),
+                    };
+                    if !self.add_moving_block(&block, &look) {
+                        continue;
                     }
                     shadow = Some(BLOCK_SHADOW);
                 }
