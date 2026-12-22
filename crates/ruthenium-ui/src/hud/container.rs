@@ -12,7 +12,7 @@ use ruthenium_protocol::nbt::{Compound, Tag};
 use ruthenium_protocol::text::Lang;
 use ruthenium_sim::item::{EquipmentSlot, Stack};
 use ruthenium_sim::menu::{self, Kind, Rule};
-use ruthenium_sim::session::ContainerView;
+use ruthenium_sim::session::{ContainerView, ItemTooltip};
 
 use super::text::{HudMemory, Wrap};
 use super::{
@@ -234,6 +234,18 @@ pub const BACKGROUNDS: &[&str] = &[
     super::advancements::ADVANCEMENT_PICTURES[4],
     super::advancements::ADVANCEMENT_PICTURES[5],
 ];
+
+/// The tooltip to draw over slot `h`, which the pointer is over in this frame. The game
+/// thread makes `tooltip` for the slot it last saw the pointer over (`seen`), and sees a
+/// move only after the frame that first draws it: until then the tooltip there was stays,
+/// rather than being gone for that frame and back in the next.
+fn tooltip_at(
+    tooltip: Option<&ItemTooltip>,
+    seen: Option<usize>,
+    h: usize,
+) -> Option<&ItemTooltip> {
+    tooltip.filter(|t| t.slot == h || seen != Some(h))
+}
 
 fn translated(key: &str) -> Arc<Tag> {
     let mut c = Compound::new();
@@ -722,7 +734,7 @@ impl HudLayout {
         let mut shown = false;
         if let Some(h) = hovered
             && !v.stacks[h].is_empty()
-            && let Some(tooltip) = v.tooltip.as_deref().filter(|t| t.slot == h)
+            && let Some(tooltip) = tooltip_at(v.tooltip.as_deref(), v.screen.hovered, h)
             && (carried.is_empty() || tooltip.bundle.is_some())
         {
             self.tooltip_item(sprites, font, lang, memory, d, stacks, tooltip);
@@ -768,5 +780,29 @@ impl HudLayout {
         self.over
             .blit(&s.tooltip_frame, sprites.texture, x0, y0, pw, ph, WHITE);
         self.styled(line, [0, 0], 1, x, y, WHITE, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tooltip_stays_until_the_game_has_seen_the_pointer_move() {
+        let of = |slot| ItemTooltip {
+            slot,
+            ..Default::default()
+        };
+        let at = |t: &Option<ItemTooltip>, seen, h| tooltip_at(t.as_ref(), seen, h).map(|t| t.slot);
+        let old = Some(of(3));
+        assert_eq!(at(&old, Some(3), 3), Some(3));
+        // The pointer is over the next slot, and the game does not know yet.
+        assert_eq!(at(&old, Some(3), 4), Some(3));
+        // It does: that slot's own, or none if it gives none.
+        assert_eq!(at(&Some(of(4)), Some(4), 4), Some(4));
+        assert_eq!(at(&None, Some(4), 4), None);
+        assert_eq!(at(&old, Some(4), 4), None);
+        // From a slot without one there is nothing to keep.
+        assert_eq!(at(&None, None, 4), None);
     }
 }
