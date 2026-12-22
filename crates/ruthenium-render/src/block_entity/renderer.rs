@@ -3779,8 +3779,9 @@ struct PersistentBlockPlan {
     active_this_frame: bool,
     split_textures: bool,
     all_sections_fully_visible: bool,
-    /// `(sec_origin, Arc::as_ptr(&CachedSection) as usize, all_visible)` captured on plan build.
-    sections: Vec<([i32; 3], usize, bool)>,
+    /// `(sec_origin, section, all_visible)` the plan was made of. The sections are kept, so
+    /// that a later one is never taken for one of them by lying where it lay.
+    sections: Vec<([i32; 3], Arc<CachedSection>, bool)>,
     cached_view: Option<View>,
     cached_camera: [f64; 3],
     /// Sections visited during this frame's `gather_cached` calls (cleared in `begin()`).
@@ -12989,9 +12990,7 @@ impl BlockEntityRenderer {
                 .sections
                 .iter()
                 .zip(self.block_plan.frame_sections.iter())
-                .all(|(&(o, ptr, av), &(fo, ref fc, fav))| {
-                    o == fo && ptr == Arc::as_ptr(fc) as usize && av == fav
-                });
+                .all(|((o, c, av), (fo, fc, fav))| o == fo && Arc::ptr_eq(c, fc) && av == fav);
         let mut vis_bits_computed = false;
         let sections_match = if ptrs_match {
             if self.block_plan.all_sections_fully_visible
@@ -13081,7 +13080,7 @@ impl BlockEntityRenderer {
             all_fully_visible &= all_visible;
             self.block_plan
                 .sections
-                .push((sec_origin, Arc::as_ptr(cached) as usize, all_visible));
+                .push((sec_origin, Arc::clone(cached), all_visible));
             let mut next_vis = |pos: [i32; 3]| -> bool {
                 if all_visible {
                     return true;

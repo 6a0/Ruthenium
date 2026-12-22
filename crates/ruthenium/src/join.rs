@@ -1598,6 +1598,32 @@ mod tests {
         }));
     }
 
+    /// The game's banners have flags of one part turned about one axis, which is what the
+    /// plan of the standing blocks draws them by.
+    #[test]
+    fn the_flags_of_the_games_banners_are_drawn_by_the_plan() {
+        let Some(game) = crate::language::test_game_dir() else {
+            eprintln!("RUTHENIUM_GAME_DIR is not set; skipped");
+            return;
+        };
+        let version = ruthenium_prepare::supported_version();
+        let Some(imported) = ruthenium_prepare::import::open(version, &game) else {
+            eprintln!("no imported game in {}; skipped", game.display());
+            return;
+        };
+        let file = ruthenium_prepare::exporters::exports_dir(&imported)
+            .join(ruthenium_prepare::exporters::MODEL_LAYERS);
+        let Ok(bytes) = std::fs::read(&file) else {
+            eprintln!("the game's exports are missing; skipped");
+            return;
+        };
+        let layers = ruthenium_prepare::exporters::read_model_layers(&bytes).unwrap();
+        let models = ModelSet::with_animations(&layers, Default::default()).unwrap();
+        for wall in [false, true] {
+            assert!(models.direct_banner_flag(wall).is_some(), "wall: {wall}");
+        }
+    }
+
     /// The language is read on a thread when chosen, and is then what server messages,
     /// the HUD and the menus read; the languages the game offers come with it.
     #[test]
