@@ -33,7 +33,7 @@ Ruthenium is a client of its own for ordinary Minecraft servers (currently versi
 
 ## Status
 
-**Pre-alpha.** The first release, 0.0.1, is out for Windows and Linux: [try it](#trying-it). As of December 2026 it can:
+**Pre-alpha.** There are releases for Windows and Linux: [try it](#trying-it). As of December 2026 it can:
 
 - sign in with Microsoft, and set itself up from the Minecraft you already have installed (or download the game's files from Mojang);
 - join Minecraft 26.3 servers: move, fight, build, chat, and use the inventory and containers;

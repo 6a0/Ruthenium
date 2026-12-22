@@ -339,7 +339,7 @@ checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
 
 [[package]]
 name = "ruthenium-assets"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "memmap2",
  "miniz_oxide 0.8.9",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-audio"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rtrb",
  "ruthenium-assets",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-data"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "ruthenium-fuzz"
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-javamath"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libm",
 ]
