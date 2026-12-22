@@ -171,13 +171,12 @@ impl FramedMaps {
         (h.from <= self.now).then_some(h.place)
     }
 
-    /// Whether there may be more pages. On the fixed texture table the last slots are kept
+    /// Whether there may be more pages. On a small texture table the last slots are kept
     /// for what cannot wait ([`KEPT_BACK`]): past the first page the maps there is no
     /// room for take the places of those out of sight.
     fn may_grow(&self, textures: &TextureTable) -> bool {
         let pages = self.pages.iter().flatten().count();
-        let kept_back = textures.path() == ruthenium_gpu::TextureTablePath::Fixed
-            && textures.spare() < KEPT_BACK;
+        let kept_back = textures.few_slots() && textures.spare() < KEPT_BACK;
         pages < MAX_PAGES && (pages == 0 || !kept_back)
     }
 

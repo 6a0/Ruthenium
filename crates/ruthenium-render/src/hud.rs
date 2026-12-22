@@ -1205,6 +1205,7 @@ struct HotbarAtlas {
     height: u32,
     lightmap_max: u32,
     skins_rev: u64,
+    pictures_rev: u64,
     glint_visible: bool,
     slots: [HotbarSlotState; HOTBAR_ATLAS_SLOTS],
     /// At least one cached slot changed and the atlas must be re-baked before sampling.
@@ -1466,6 +1467,7 @@ struct HudCacheKey {
     lang_ptr: usize,
     nick_rev: u64,
     skins_rev: u64,
+    pictures_rev: u64,
     lightmap_max: u32,
     glint_visible: bool,
     block_atlas_ready: bool,
@@ -1715,6 +1717,7 @@ struct DialogLayerSnapshot {
 struct DialogCacheKey {
     scale_bits: u32,
     skins_rev: u64,
+    pictures_rev: u64,
     lightmap_max: u32,
     glint_visible: bool,
     block_atlas_ready: bool,
@@ -2347,6 +2350,7 @@ impl Hud {
         }
         let scale_bits = scale.to_bits();
         let skins_rev = models.skins_revision();
+        let pictures_rev = models.pictures_revision();
         let glint_visible = models.glint_visible();
         let block_atlas_ready = textures.is_ready(block_atlas);
         let atlas_tex = self.atlas.as_ref().map(|(t, _)| t.index());
@@ -2354,6 +2358,7 @@ impl Hud {
         if let Some(cached) = &self.dialog_cache
             && cached.scale_bits == scale_bits
             && cached.skins_rev == skins_rev
+            && cached.pictures_rev == pictures_rev
             && cached.lightmap_max == lightmap_max
             && cached.glint_visible == glint_visible
             && cached.block_atlas_ready == block_atlas_ready
@@ -2434,6 +2439,7 @@ impl Hud {
             self.dialog_cache = Some(DialogCacheKey {
                 scale_bits,
                 skins_rev,
+                pictures_rev,
                 lightmap_max,
                 glint_visible,
                 block_atlas_ready,
@@ -2733,6 +2739,7 @@ impl Hud {
             height,
             lightmap_max: 0,
             skins_rev: 0,
+            pictures_rev: 0,
             glint_visible: false,
             slots: std::array::from_fn(|_| HotbarSlotState::Empty),
             dirty: false,
@@ -3313,6 +3320,7 @@ impl Hud {
         }
         let scale = GuiScale::new(size[0], size[1], params.gui_scale, params.force_unicode);
         let skins_rev = models.skins_revision();
+        let pictures_rev = models.pictures_revision();
         let glint_visible = models.glint_visible();
         let block_atlas_ready = textures.is_ready(block_atlas);
         let hotbar_atlas_tex = self
@@ -3369,6 +3377,7 @@ impl Hud {
             lang_ptr: std::ptr::from_ref(models.lang()) as usize,
             nick_rev: self.nick_rev,
             skins_rev,
+            pictures_rev,
             lightmap_max,
             glint_visible,
             block_atlas_ready,
@@ -3456,11 +3465,13 @@ impl Hud {
         {
             if atlas.lightmap_max != lightmap_max
                 || atlas.skins_rev != skins_rev
+                || atlas.pictures_rev != pictures_rev
                 || atlas.glint_visible != glint_visible
             {
                 atlas.invalidate_slots();
                 atlas.lightmap_max = lightmap_max;
                 atlas.skins_rev = skins_rev;
+                atlas.pictures_rev = pictures_rev;
                 atlas.glint_visible = glint_visible;
             }
             let tex_idx = atlas.target.index();

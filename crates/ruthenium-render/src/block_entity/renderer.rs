@@ -5046,6 +5046,7 @@ impl BlockEntityRenderer {
         self.section_cache.clear();
         self.patterns.clear();
         self.heads.clear();
+        self.item_heads.clear();
         self.signs.clear();
         self.sign_arena.clear();
         self.sign_rev = self.sign_rev.wrapping_add(1);

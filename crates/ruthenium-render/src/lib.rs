@@ -1631,6 +1631,9 @@ impl Renderer {
         if let Some(b) = &mut self.block_entities {
             gone += b.make_room(&mut self.textures);
         }
+        if let Some(h) = &mut self.hud {
+            gone += h.let_go_unused(&mut self.textures);
+        }
         gone
     }
 

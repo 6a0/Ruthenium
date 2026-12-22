@@ -45,6 +45,8 @@ pub(super) struct Room {
     held: u32,
     /// The pictures looked up during the watch.
     drawn: RefCell<HashSet<TextureId>>,
+    /// Raised when whoever remembers a picture's texture has to look it up again.
+    revision: u64,
 }
 
 impl Room {
@@ -65,6 +67,11 @@ impl Room {
         self.held > 0
     }
 
+    /// What is remembered of the pictures is to be looked up again.
+    fn look_again(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Once a frame, before anything is made or looked up in it.
     fn step(&mut self) -> Watch {
         self.held = self.held.saturating_sub(1);
@@ -81,12 +88,20 @@ impl Room {
             return Watch::Nothing;
         }
         self.drawn.get_mut().clear();
+        self.look_again();
         self.watching = UNWANTED;
         Watch::Begins
     }
 }
 
 impl BlockEntityRenderer {
+    /// Whoever keeps item models or their pictures' textures from frame to frame outside
+    /// of here (the HUD) gathers them again when this changes: a picture that goes unnoted
+    /// in a watch is let go of.
+    pub(crate) fn pictures_revision(&self) -> u64 {
+        self.room.revision
+    }
+
     /// A frame's step of the watch, before the frame makes any picture.
     pub(super) fn watch_pictures(&mut self, textures: &mut TextureTable) {
         match self.room.step() {
@@ -117,6 +132,7 @@ impl BlockEntityRenderer {
     pub(crate) fn make_room(&mut self, textures: &mut TextureTable) -> usize {
         let own = |id: Option<TextureId>, _| id.is_some_and(|id| !id.is_cell());
         let mut gone = self.skins.let_go(textures) + self.trims.let_go(own);
+        gone += self.maps.let_go_unused(textures);
         let trims = self.trims.take_gone();
         self.drop_trims(textures, trims);
         if self.few_slots {
@@ -161,6 +177,7 @@ impl BlockEntityRenderer {
         // (The caches that remember them are emptied as the frame's gathering begins.)
         self.banner_pictures = None;
         self.pending_texture_arrival = true;
+        self.room.look_again();
         gone.len()
     }
 }
@@ -188,8 +205,13 @@ mod tests {
             room.drawn.get_mut().is_empty(),
             "nothing is noted unwatched"
         );
+        let before = room.revision;
         room.want();
         assert_eq!(room.step(), Watch::Begins);
+        assert_ne!(
+            room.revision, before,
+            "what is remembered is looked up again"
+        );
         room.note(two);
         room.want();
         assert!(steps(&mut room, UNWANTED - 1).is_empty());
