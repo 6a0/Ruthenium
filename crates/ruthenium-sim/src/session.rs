@@ -8220,6 +8220,58 @@ mod tests {
     /// camera follows only an entity there is; a creeper seen from gives its effect,
     /// which F4 turns off and on; a respawn makes a new player, with none; and a glowing
     /// creeper's outline is its team's colour, or white.
+    /// What rides a display is where the display is, the player too: a display has no
+    /// size, which its passengers' place is not to be scaled by (a model of many displays
+    /// is one that the rest ride).
+    #[test]
+    fn a_displays_riders_are_where_it_is() {
+        use ruthenium_data::v26_3::registries::EntityType;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.frame(50);
+        let at = [8.25, 1.5, 9.75];
+        let me = r.frame(50).player.entity_id;
+        for (id, kind) in [
+            (900, EntityType::BlockDisplay),
+            (901, EntityType::ItemDisplay),
+            (902, EntityType::BlockDisplay),
+        ] {
+            r.packet(play::Clientbound::AddEntity(Box::new(play::AddEntity {
+                entity_id: id,
+                uuid: id as u128,
+                entity_type: kind.id() as i32,
+                position: at,
+                movement: [0.0; 3],
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            })));
+        }
+        r.packet(play::Clientbound::SetPassengers {
+            vehicle: 900,
+            passengers: vec![901, me],
+        });
+        r.packet(play::Clientbound::SetPassengers {
+            vehicle: 901,
+            passengers: vec![902],
+        });
+        r.frame(50);
+        let f = r.frame(50);
+        for id in [901, 902] {
+            let e = f
+                .entities
+                .iter()
+                .find(|e| e.id == id)
+                .expect("in the frame");
+            assert_eq!(e.position, at, "{id}");
+        }
+        assert!((f.player.position[0], f.player.position[2]) == (at[0], at[2]));
+        assert!(f.player.position[1].is_finite());
+    }
+
     /// Toggle Perspective's presses are read by the ticks (`handleKeybinds`): each cycles
     /// the view, and the frames say which, how far a detached camera would stand (the
     /// `camera_distance` attribute times the scale) and, out of the eyes, carry the local

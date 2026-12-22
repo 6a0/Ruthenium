@@ -3956,7 +3956,12 @@ impl Entities {
             RideKind::Camel => v.camel_passenger_point(index, self.game_time),
             _ => {
                 let points = &v.info.passenger_points;
-                let scale = f64::from(size.height / v.info.size.height);
+                // (Displays and markers have no size at all to scale.)
+                let scale = if v.info.size.height > 0.0 {
+                    f64::from(size.height / v.info.size.height)
+                } else {
+                    1.0
+                };
                 let p = points[index.min(points.len() - 1)].map(|c| c * scale);
                 let mut a = rotate_y(p, turn);
                 // `AbstractHorse`: lifted as it rears (a llama keeps the default).
