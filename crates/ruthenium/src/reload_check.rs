@@ -2,14 +2,17 @@
 //! made from vanilla's own assets, on the real renderer. The run fails if a texture
 //! outlives the load or reload it was made for, if clouds missing from one picture don't
 //! come with the next one that has them, if the items' vertices a reload retired are
-//! never taken back, or if a reload that finds the upload ring full puts anything in
-//! place, isn't put in place once there is room, or waits without end.
+//! never taken back, if items asked for when there is no room left for their vertices
+//! never get any though those before them are gone, or if a reload that finds the upload
+//! ring full puts anything in place, isn't put in place once there is room, or waits
+//! without end.
 //!
 //! The failures are made by spoiling what was built: a block atlas or a particle atlas
 //! too large for any GPU (`TextureTable::create` refuses it as a real failure would).
 //! The full ring is a reload's own, right after another one, or one filled on purpose
 //! with one-texel textures until it takes no more images for the frame.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -21,7 +24,14 @@ use ruthenium_render::{Renderer, WorldAssets};
 use crate::resource_reload::InstallRetry;
 
 /// Items asked for at once: enough to take a share of the items' vertex page.
-const ITEMS: u32 = 256;
+const ITEMS: Range<u32> = 0..256;
+/// The bytes the items' vertices are held to so that they run out, the items that use them
+/// up, those asked for after them, and the frames each of the two are given.
+const ITEM_BUDGET: u64 = 2 << 20;
+const CROWDING: Range<u32> = 0..1000;
+const LATECOMERS: Range<u32> = 1000..1200;
+const CROWDED: u32 = 2 * SETTLE;
+const MADE_ROOM: u32 = 6 * SETTLE;
 /// Frames between two steps: for the uploads of a load to be on their way, the items'
 /// vertices to be copied, or retired ones to be taken back.
 const SETTLE: u32 = 60;
@@ -136,6 +146,9 @@ impl ReloadCheck {
         }
         let (step, settling) = (self.frame / SETTLE, !self.frame.is_multiple_of(SETTLE));
         let result = match step {
+            11.. if self.waiting.is_none() => {
+                self.items_short_of_room(renderer, self.frame - 11 * SETTLE)
+            }
             _ if settling => {
                 self.try_again(renderer);
                 // The items' steps: their vertices are made and staged as in play.
@@ -164,11 +177,7 @@ impl ReloadCheck {
             )),
             8 => self.back_to_back(renderer),
             9 => self.held_full(renderer),
-            10 => self.full_for_good(renderer),
-            _ => {
-                self.done = true;
-                Ok(())
-            }
+            _ => self.full_for_good(renderer),
         };
         if let Err(e) = result {
             self.fail(e);
@@ -460,6 +469,33 @@ impl ReloadCheck {
             what: "a reload on a ring full for good",
         });
         self.try_again(renderer);
+        Ok(())
+    }
+
+    /// Items that use up the room for vertices, then others once those are gone from sight:
+    /// room is made for them. The last step; `frame` counts from its first.
+    fn items_short_of_room(&mut self, renderer: &mut Renderer, frame: u32) -> Result<(), String> {
+        if frame == 0 {
+            renderer.exercise_item_budget(ITEM_BUDGET);
+        }
+        if frame < CROWDED {
+            let (items, ready) = renderer.exercise_items(CROWDING);
+            if frame + 1 == CROWDED && ready == items {
+                return Err(format!("{items} items fit {ITEM_BUDGET} bytes"));
+            }
+            return Ok(());
+        }
+        let (items, ready) = renderer.exercise_items(LATECOMERS);
+        if ready == items {
+            let after = frame - CROWDED;
+            eprintln!("[reload-check] {items} items without room had it after {after} frames");
+            self.done = true;
+        } else if frame >= CROWDED + MADE_ROOM {
+            return Err(format!(
+                "{} of {items} items never had room, {MADE_ROOM} frames after the others went",
+                items - ready
+            ));
+        }
         Ok(())
     }
 

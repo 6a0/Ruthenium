@@ -72,8 +72,6 @@ const AS_BLOCK: u32 = 1 << 17;
 pub(super) const UNSHADED: u32 = 1 << 18;
 /// The numbers blocks' models are kept under among the items' models have this bit.
 const BLOCK_MESH: u32 = 1 << 31;
-/// Blocks' models kept at most.
-const KEPT_BLOCK_MESHES: usize = 1024;
 /// The seed primed TNT's model is picked by (`BlockModelResolver.MODEL_SEED`).
 const MODEL_SEED: i64 = 42;
 
@@ -3112,9 +3110,7 @@ impl BlockEntityRenderer {
         if info.flags & StateInfo::DRAWN == 0 {
             return;
         }
-        let Some((id, mesh)) = self.block_mesh(state, MODEL_SEED, table, atlas_size) else {
-            return;
-        };
+        let (id, mesh) = self.block_mesh(state, MODEL_SEED, table, atlas_size);
         let tints = info.tints;
         self.add_item(
             id,
@@ -3149,9 +3145,7 @@ impl BlockEntityRenderer {
         if info.flags & StateInfo::DRAWN == 0 {
             return;
         }
-        let Some((id, mesh)) = self.block_mesh(state, MODEL_SEED, table, atlas_size) else {
-            return;
-        };
+        let (id, mesh) = self.block_mesh(state, MODEL_SEED, table, atlas_size);
         let tints = info.tints;
         self.add_item(
             id,
@@ -3165,13 +3159,14 @@ impl BlockEntityRenderer {
         );
     }
 
+    /// A block state's model as an item's, and the number it is kept under.
     fn block_mesh(
         &mut self,
         state: u32,
         seed: i64,
         table: &BlockTable,
         atlas_size: [f32; 2],
-    ) -> Option<(u32, Arc<ItemMesh>)> {
+    ) -> (u32, Arc<ItemMesh>) {
         let mut parts = Vec::new();
         table.models.parts(state, seed, &mut parts);
         // Which parts they are says which model it is (FNV-1a over where they are).
@@ -3181,11 +3176,10 @@ impl BlockEntityRenderer {
                 key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
             }
         }
-        if let Some(id) = self.block_mesh_ids.get(&key) {
-            return self.block_meshes.get(id).map(|m| (*id, m.clone()));
-        }
-        if self.block_meshes.len() >= KEPT_BLOCK_MESHES {
-            return None;
+        if let Some(id) = self.block_mesh_ids.get(&key)
+            && let Some(mesh) = self.block_meshes.get(id)
+        {
+            return (*id, mesh.clone());
         }
         let mut block_animated = 0u128;
         let mut quads: Vec<(bool, bool, i32, ItemQuad)> = parts
@@ -3232,11 +3226,12 @@ impl BlockEntityRenderer {
             }
             mesh.quads.push(quad);
         }
-        let id = BLOCK_MESH | self.block_meshes.len() as u32;
+        let id = BLOCK_MESH | self.block_meshes_made;
+        self.block_meshes_made += 1;
         let mesh = Arc::new(mesh);
         self.block_mesh_ids.insert(key, id);
         self.block_meshes.insert(id, mesh.clone());
-        Some((id, mesh))
+        (id, mesh)
     }
 
     /// Adds a model's parts, posed by `moves`, as `drawn` says: the layer, the picture,

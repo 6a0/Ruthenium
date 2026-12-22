@@ -3017,13 +3017,24 @@ impl Renderer {
         }
     }
 
-    /// Asks for the vertices of the first `count` items' models and stages them, as a
+    /// Asks for the vertices of items' models by their numbers and stages them, as a
     /// frame with those items in it does (for `--exercise-reloads`, which draws no world:
-    /// call it before a frame's [`Self::render`]).
-    pub fn exercise_items(&mut self, count: u32) {
+    /// call it before a frame's [`Self::render`]). How many of them there are, and how
+    /// many have their vertices.
+    pub fn exercise_items(&mut self, meshes: std::ops::Range<u32>) -> (u32, u32) {
+        let Some(b) = &mut self.block_entities else {
+            return (0, 0);
+        };
+        b.note_ready(&self.uploads);
+        let there = b.want_items(meshes);
+        b.stage(&mut self.textures, &mut self.uploads);
+        there
+    }
+
+    /// The most bytes the items' vertices take (for `--exercise-reloads`).
+    pub fn exercise_item_budget(&mut self, bytes: u64) {
         if let Some(b) = &mut self.block_entities {
-            b.want_items(count);
-            b.stage(&mut self.textures, &mut self.uploads);
+            b.set_item_budget(bytes);
         }
     }
 

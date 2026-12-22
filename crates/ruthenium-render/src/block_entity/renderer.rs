@@ -319,6 +319,11 @@ const ITEM_PAGE: u64 = 1 << 20;
 /// The items' models at most: all of vanilla's are about 9.4 MiB. Pages are added only as
 /// items are first shown.
 const ITEM_BUDGET: u64 = 16 << 20;
+/// Frames an item's model has gone undrawn before it can make room for another, and frames
+/// between two looks for such models while something has no room.
+const ITEM_IDLE_FRAMES: u32 = 120;
+/// How much of the items' room is made at once when there is none left.
+const ITEM_ROOM: u64 = ITEM_BUDGET / 4;
 /// The picture of a trident's own model, below `textures/entity`.
 const TRIDENT: &str = "trident/trident";
 /// Model layers and textures for the remaining special item renderers.
@@ -457,9 +462,34 @@ enum ItemRange {
         handle: RangeHandle,
         buffer: vk::Buffer,
         base_vertex: i32,
+        /// When it was last drawn, by [`BlockEntityRenderer::items_clock`].
+        drawn: u32,
     },
-    /// There was no room for it.
-    Failed,
+    /// There was no room for it: asked for again once others have gone
+    /// ([`BlockEntityRenderer::make_item_room`]).
+    NoRoom,
+    /// It is larger than a page: it never fits.
+    TooLarge,
+}
+
+/// Which items' models go to make room for others: those not drawn for
+/// [`ITEM_IDLE_FRAMES`], the longest unseen first, until `enough` bytes are free. `held` is
+/// each one's number, when it was last drawn and its bytes; `now` is the same clock.
+fn items_to_let_go(held: impl Iterator<Item = (u32, u32, u64)>, now: u32, enough: u64) -> Vec<u32> {
+    let mut idle: Vec<(u32, u32, u64)> = held
+        .map(|(mesh, drawn, bytes)| (now.wrapping_sub(drawn), mesh, bytes))
+        .filter(|&(unseen, ..)| unseen >= ITEM_IDLE_FRAMES)
+        .collect();
+    idle.sort_unstable_by_key(|&(unseen, mesh, _)| (std::cmp::Reverse(unseen), mesh));
+    let mut freed = 0;
+    idle.into_iter()
+        .take_while(|&(.., bytes)| {
+            let more = freed < enough;
+            freed += bytes;
+            more
+        })
+        .map(|(_, mesh, _)| mesh)
+        .collect()
 }
 
 /// An item's model as vertices: four for a quad, as [`MODEL_VERTEX`] has them.
@@ -4053,11 +4083,18 @@ pub(crate) struct BlockEntityRenderer {
     item_ranges: FastMap<u32, ItemRange>,
     items_wanted: Vec<u32>,
     items_copied: Vec<u32>,
+    /// Frames staged so far: what says when an item's model was last drawn.
+    items_clock: u32,
+    /// Whether an item's model found no room, and when room was last looked for.
+    items_short: bool,
+    items_swept: u32,
     /// Blocks' models made into items' (primed TNT, falling blocks), by the number they
     /// are kept under among the items' models; and those numbers by the parts they are
-    /// made of.
+    /// made of. One is kept for as long as its vertices are, and no number is given twice:
+    /// what still names one that has gone draws nothing, not another block.
     block_meshes: FastMap<u32, Arc<ItemMesh>>,
     block_mesh_ids: FastMap<u64, u32>,
+    block_meshes_made: u32,
     shadow_picture: Option<TextureId>,
     show_shadows: bool,
     /// Whether enchanting tables' books are drawn (`--table-book`).
@@ -4629,6 +4666,10 @@ impl BlockEntityRenderer {
             items_copied: Vec::new(),
             block_meshes: FastMap::default(),
             block_mesh_ids: FastMap::default(),
+            block_meshes_made: 0,
+            items_clock: 0,
+            items_short: false,
+            items_swept: 0,
             shadow_picture,
             show_shadows: true,
             enchant_book_shown: true,
@@ -4910,11 +4951,12 @@ impl BlockEntityRenderer {
                 } => {
                     self.item_pool.retire(h, users.and(uploads.users_of(t)));
                 }
-                ItemRange::Wanted | ItemRange::Failed => {}
+                ItemRange::Wanted | ItemRange::NoRoom | ItemRange::TooLarge => {}
             }
         }
         self.items_wanted.clear();
         self.items_copied.clear();
+        self.items_short = false;
         self.block_meshes.clear();
         self.outlines.forget();
         self.block_mesh_ids.clear();
@@ -5072,19 +5114,35 @@ impl BlockEntityRenderer {
         self.item_pool.stats()
     }
 
-    /// Asks for the vertices of the first `count` items' models, as holding them does
-    /// (for `--exercise-reloads`, which holds no items).
-    pub fn want_items(&mut self, count: u32) {
+    /// Asks for the vertices of items' models by their numbers, as holding them does
+    /// (for `--exercise-reloads`, which holds no items), and says how many of them there
+    /// are and how many have theirs.
+    pub fn want_items(&mut self, meshes: std::ops::Range<u32>) -> (u32, u32) {
+        let (mut drawn, mut ready) = (0, 0);
         let Some(items) = &self.items else {
-            return;
+            return (drawn, ready);
         };
-        for mesh in 0..count {
-            let drawn = items.mesh(mesh).is_some_and(|m| !m.quads.is_empty());
-            if drawn && !self.item_ranges.contains_key(&mesh) {
-                self.item_ranges.insert(mesh, ItemRange::Wanted);
-                self.items_wanted.push(mesh);
+        for mesh in meshes {
+            if items.mesh(mesh).is_none_or(|m| m.quads.is_empty()) {
+                continue;
+            }
+            drawn += 1;
+            match self.item_ranges.get(&mesh) {
+                Some(ItemRange::Ready { .. }) => ready += 1,
+                Some(_) => {}
+                None => {
+                    self.item_ranges.insert(mesh, ItemRange::Wanted);
+                    self.items_wanted.push(mesh);
+                }
             }
         }
+        (drawn, ready)
+    }
+
+    /// The most bytes the items' vertices take (for `--exercise-reloads`, to run out of
+    /// them with the game's own items).
+    pub fn set_item_budget(&mut self, bytes: u64) {
+        self.item_pool.set_budget(bytes);
     }
 
     /// Asks for a picture of the core set (a chest's, a shulker box's, a head's, a
@@ -5176,6 +5234,10 @@ impl BlockEntityRenderer {
         // there is nothing to take back, and no page is to be made here.)
         if self.item_pool.reserved_bytes() > 0 {
             self.item_pool.maintain(&uploads.completed());
+        }
+        self.items_clock = self.items_clock.wrapping_add(1);
+        if self.items_short && self.items_clock.wrapping_sub(self.items_swept) >= ITEM_IDLE_FRAMES {
+            self.make_item_room(uploads);
         }
         self.pages.stage(textures, uploads);
         self.skins.stage(textures, uploads);
@@ -5365,22 +5427,33 @@ impl BlockEntityRenderer {
             // Pad by up to 16 bytes so the vertex start can be aligned to the 24-byte
             // `MODEL_VERTEX` stride (with 8-byte pool granule), letting all items on a
             // page share one vertex-buffer bind at offset 0 via `vertex_offset`.
-            let placed = match self.item_ranges.get(&mesh) {
-                Some(ItemRange::Placed(handle)) => Some(*handle),
+            let coming_back = self.item_pool.stats().retiring > 0;
+            let handle = match self.item_ranges.get(&mesh) {
+                Some(ItemRange::Placed(handle)) => *handle,
                 _ => match self.item_pool.alloc(bytes.len() as u64 + 16, 8) {
-                    Ok(handle) => Some(handle),
+                    Ok(handle) => handle,
                     // A page is on its way: a later frame tries again.
                     Err(ruthenium_gpu::PoolError::Growing) => {
                         self.items_wanted.push(mesh);
                         continue;
                     }
-                    Err(_) => None,
+                    // So is room that was let go, once the frames that used it are done.
+                    Err(ruthenium_gpu::PoolError::Full) if coming_back => {
+                        self.items_wanted.push(mesh);
+                        continue;
+                    }
+                    Err(e) => {
+                        let why = if e == ruthenium_gpu::PoolError::TooLarge {
+                            ItemRange::TooLarge
+                        } else {
+                            self.items_short = true;
+                            ItemRange::NoRoom
+                        };
+                        self.item_ranges.insert(mesh, why);
+                        self.stats.overflowed += 1;
+                        continue;
+                    }
                 },
-            };
-            let Some(handle) = placed else {
-                self.item_ranges.insert(mesh, ItemRange::Failed);
-                self.stats.overflowed += 1;
-                continue;
             };
             let copied = self.item_pool.resolve(handle).and_then(|r| {
                 let aligned = r.offset.next_multiple_of(VERTEX_BYTES as u64);
@@ -5419,6 +5492,41 @@ impl BlockEntityRenderer {
         }
     }
 
+    /// Lets go of the items' models that have not been drawn for a while, some at a time, so
+    /// that those with no room are asked for again; looked for again later if there are none.
+    fn make_item_room(&mut self, uploads: &UploadRing) {
+        self.items_swept = self.items_clock;
+        let held = self.item_ranges.iter().filter_map(|(&mesh, r)| match *r {
+            ItemRange::Ready { handle, drawn, .. } => {
+                Some((mesh, drawn, self.item_pool.resolve(handle)?.size))
+            }
+            _ => None,
+        });
+        let gone = items_to_let_go(held, self.items_clock, ITEM_ROOM);
+        if gone.is_empty() {
+            return;
+        }
+        // (The last frame recorded may still draw with them, as far as is known here.)
+        let users = ruthenium_gpu::Users::until_frame(
+            uploads.completed().frame + ruthenium_gpu::MAX_FRAMES_IN_FLIGHT as u64,
+        );
+        for mesh in gone {
+            if let Some(ItemRange::Ready { handle, .. }) = self.item_ranges.remove(&mesh) {
+                self.item_pool.retire(handle, users);
+            }
+        }
+        self.items_short = false;
+        self.item_ranges
+            .retain(|_, r| !matches!(r, ItemRange::NoRoom));
+        let ranges = &self.item_ranges;
+        self.block_meshes.retain(|id, _| ranges.contains_key(id));
+        let meshes = &self.block_meshes;
+        self.block_mesh_ids.retain(|_, id| meshes.contains_key(id));
+        self.outlines.forget();
+        // What was gathered with them, or without those that had no room, is gathered anew.
+        self.held_assets_rev = self.held_assets_rev.wrapping_add(1);
+    }
+
     /// Notes whether the models can be read: after the frame's `UploadRing::record`.
     pub fn note_ready(&mut self, uploads: &UploadRing) {
         if !self.ready {
@@ -5426,6 +5534,7 @@ impl BlockEntityRenderer {
         }
         if !self.items_copied.is_empty() {
             let ranges = &mut self.item_ranges;
+            let drawn = self.items_clock;
             self.items_copied.retain(|&mesh| {
                 let Some(range) = ranges.get_mut(&mesh) else {
                     return false;
@@ -5442,6 +5551,7 @@ impl BlockEntityRenderer {
                             handle,
                             buffer,
                             base_vertex,
+                            drawn,
                         };
                         self.held_assets_rev = self.held_assets_rev.wrapping_add(1);
                         return false;
@@ -11531,7 +11641,7 @@ impl BlockEntityRenderer {
         }
         match self.item_ranges.get(&mesh) {
             Some(ItemRange::Ready { .. }) => {}
-            Some(ItemRange::Failed) => return,
+            Some(ItemRange::NoRoom | ItemRange::TooLarge) => return,
             Some(_) => {
                 self.note_unsettled();
                 return;
@@ -14651,12 +14761,16 @@ impl BlockEntityRenderer {
                     }
                     let (vbuf, base_vertex) = match r.source.checked_sub(1) {
                         None => (vertices.0, model_base_vertex),
-                        Some(mesh) => match self.item_ranges.get(&mesh) {
-                            Some(&ItemRange::Ready {
+                        Some(mesh) => match self.item_ranges.get_mut(&mesh) {
+                            Some(ItemRange::Ready {
                                 buffer,
                                 base_vertex,
+                                drawn,
                                 ..
-                            }) => (buffer, base_vertex),
+                            }) => {
+                                *drawn = self.items_clock;
+                                (*buffer, *base_vertex)
+                            }
                             _ => continue,
                         },
                     };
@@ -17546,6 +17660,26 @@ mod tests {
         assert_eq!([0, 1, 2, 3, 4].map(float), [3.0, 4.0, 5.0, 0.75, 1.0]);
         // Facing down.
         assert_eq!(second[20..], [0, 0x81, 0, 0]);
+    }
+
+    /// Only what has not been drawn for a while goes, the longest unseen first, and no
+    /// more of it than is asked for. The clock may wrap around.
+    #[test]
+    fn items_long_unseen_make_room() {
+        let now = 50;
+        let ago = |frames: u32| 50u32.wrapping_sub(frames);
+        let held = [
+            (1, ago(0), 100),
+            (2, ago(ITEM_IDLE_FRAMES), 100),
+            (3, ago(9000), 100),
+            (4, ago(ITEM_IDLE_FRAMES - 1), 100),
+            (5, ago(500), 100),
+        ];
+        let gone = |enough| items_to_let_go(held.into_iter(), now, enough);
+        assert_eq!(gone(1000), [3, 5, 2]);
+        assert_eq!(gone(101), [3, 5]);
+        assert_eq!(gone(100), [3]);
+        assert!(items_to_let_go(held[..1].iter().copied(), now, 1000).is_empty());
     }
 
     #[test]
