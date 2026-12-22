@@ -1125,7 +1125,9 @@ impl<M> Tracker<M> {
             self.sync_columns = sync_columns;
         }
         if rescan && !keys.is_empty() {
-            // Drain keys that arrived alongside a rescan (e.g., URGENT flags).
+            // The sections the player changed among them are still to go first. The chunks
+            // have just been gone through as they are now.
+            keys.retain(|(key, _)| key[1] != WHOLE_COLUMN);
             let mut sync_columns = std::mem::take(&mut self.sync_columns);
             sync_columns.clear();
             scene.with_terrain(|t| {
@@ -1136,23 +1138,7 @@ impl<M> Tracker<M> {
             });
             let (lowest, count) = self.range;
             for (&(key, flags), col) in keys.iter().zip(sync_columns.iter()) {
-                let (x, z) = (key[0], key[2]);
-                if key[1] == WHOLE_COLUMN {
-                    let Some(col) = col.as_ref() else {
-                        self.remove_column(x, z, removed);
-                        continue;
-                    };
-                    let anew = flags & (dirty::LOADED | dirty::UNLOADED) != 0;
-                    self.refresh_column(
-                        scene,
-                        x,
-                        z,
-                        Some(col),
-                        flags & !dirty::UNLOADED,
-                        anew,
-                        removed,
-                    );
-                } else if (lowest..lowest + count).contains(&key[1])
+                if (lowest..lowest + count).contains(&key[1])
                     && (self.sections.contains_key(&key) || col.is_some())
                 {
                     if let Some(e) = self.sections.get_mut(&key) {
@@ -2420,6 +2406,37 @@ mod tests {
         assert!(t.dirty_keys.is_empty());
         t.mark([0, 0, 0], dirty::BLOCKS);
         assert_eq!(t.dirty_keys, vec![[0, 0, 0]]);
+    }
+
+    #[test]
+    fn a_rescan_tells_the_graph_of_each_chunk_once() {
+        let mut world = World::new(&surrounded());
+        world.set(3, 3, 3, testing::stone());
+        world.publish();
+        let mut c = Culled::new([0, 1, 0]);
+        // A level begins with a rescan, and with keys for the chunks loaded since.
+        c.t.sync(&world.scene, &mut c.removed);
+        assert_eq!(c.t.stats().rescans, 1);
+        let chunks = |events: &[Event]| {
+            let told = events.iter().filter(|e| matches!(e, Event::Chunk { .. }));
+            told.count()
+        };
+        assert_eq!(chunks(&c.t.events), 9);
+        c.tell();
+        assert_eq!(c.mesh_all(&world), vec![[0, 0, 0]]);
+        // With one asked for as chunks come and go: what left is gone, and the player's
+        // own change goes first.
+        world.load(1, 0);
+        world.level.forget_chunk(1, 1);
+        world.level.replace_block(5, 5, 5, testing::stone());
+        world.publish();
+        c.t.rescan_next();
+        c.t.sync(&world.scene, &mut c.removed);
+        assert_eq!(chunks(&c.t.events), 8);
+        assert_eq!(c.t.counts().0, 8 * 4);
+        c.tell();
+        let own = c.t.next_job(&world.scene, c.camera).unwrap();
+        assert_eq!((own.neighbourhood.section(), own.urgent), ([0, 0, 0], true));
     }
 
     #[test]
