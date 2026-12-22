@@ -14,6 +14,7 @@ use ruthenium_protocol::packets::{ChatVisibility, ParticleStatus};
 use ruthenium_protocol::text::Lang;
 use ruthenium_render::clouds::CloudMode;
 use ruthenium_render::weather;
+use ruthenium_sim::debug_screen::{DebugEntries, DebugEntryStatus, HITBOXES};
 use ruthenium_sim::input::MouseOptions;
 use ruthenium_sim::keybinds::{self, Action, Category, Key, KeyBinds};
 use ruthenium_ui::hud::{AttackIndicator, ChatOptions};
@@ -207,7 +208,7 @@ pub const FOV_MAX: u32 = 110;
 const FOV_NORMAL: u32 = 70;
 /// The largest GUI Scale offered (0: as large as fits; a scale that does not fit is not
 /// taken).
-const GUI_SCALE_MAX: u32 = 8;
+pub const GUI_SCALE_MAX: u32 = 8;
 /// Steps of the sensitivity slider over 0 to 1: one for each percent vanilla shows.
 const SENSITIVITY_STEPS: usize = 200;
 /// Vanilla's Glint Speed and Glint Strength until they are set, in percent
@@ -484,7 +485,10 @@ pub struct Settings {
     pub pause_on_lost_focus: bool,
     /// Entities' hitboxes are drawn (vanilla's `entity_hitboxes` debug entry, which
     /// F3 + B flips; kept in `debug-profile.json` there).
-    pub debug_hitboxes: bool,
+    pub debug_entries: DebugEntries,
+    /// The scale the debug screen is drawn at (`debugGuiScale`): -1 the GUI's, 0 half the
+    /// largest that fits, else a scale.
+    pub debug_gui_scale: i32,
     /// Attack and Use toggle instead of being held (vanilla's `toggleAttack`,
     /// `toggleUse`).
     pub toggle_attack: bool,
@@ -794,6 +798,20 @@ fn volume_label(s: SoundSource) -> (&'static str, &'static str) {
     }
 }
 
+/// The debug screen's entries as the file has them; a file from before there were any
+/// may say that the hitboxes are drawn.
+fn debug_entries(controls: Option<&toml::Table>) -> DebugEntries {
+    let get = |key: &str| controls.and_then(|t| t.get(key));
+    if let Some(saved) = get("debug_entries").and_then(toml::Value::as_str) {
+        return DebugEntries::load(saved);
+    }
+    let mut entries = DebugEntries::default();
+    if get("debug_hitboxes").and_then(toml::Value::as_bool) == Some(true) {
+        entries.set_status(HITBOXES, DebugEntryStatus::AlwaysOn);
+    }
+    entries
+}
+
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
@@ -823,7 +841,8 @@ impl Default for Settings {
             operator_items_tab: false,
             advanced_tooltips: false,
             pause_on_lost_focus: true,
-            debug_hitboxes: false,
+            debug_entries: DebugEntries::default(),
+            debug_gui_scale: 0,
             toggle_attack: false,
             toggle_use: false,
             sprint_window: SPRINT_WINDOW,
@@ -1713,7 +1732,12 @@ impl Settings {
             operator_items_tab: flag(controls, "operator_items_tab", d.operator_items_tab),
             advanced_tooltips: flag(controls, "advanced_tooltips", d.advanced_tooltips),
             pause_on_lost_focus: flag(controls, "pause_on_lost_focus", d.pause_on_lost_focus),
-            debug_hitboxes: flag(controls, "debug_hitboxes", d.debug_hitboxes),
+            debug_entries: debug_entries(controls),
+            debug_gui_scale: get(controls, "debug_gui_scale")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|v| (-1..=GUI_SCALE_MAX as i32).contains(v))
+                .unwrap_or(d.debug_gui_scale),
             toggle_attack: flag(controls, "toggle_attack", d.toggle_attack),
             toggle_use: flag(controls, "toggle_use", d.toggle_use),
             sprint_window,
@@ -1921,7 +1945,7 @@ impl Settings {
         let (label, detail, control) = match row {
             Row::FrameStats => (
                 "Frame Stats",
-                "Frame rate and frame times in a corner; F3 too",
+                "Frame rate and frame times in a corner",
                 Switch,
             ),
             Row::ReduceMotion => (
@@ -2942,8 +2966,10 @@ impl Settings {
              discrete_scroll = {}\n\
              # Whether the game pauses when the window is out of focus (F3 + P).\n\
              pause_on_lost_focus = {}\n\
-             # Whether entities' hitboxes are drawn (F3 + B).\n\
-             debug_hitboxes = {}\n",
+             # What the debug screen (F3) shows: \"default\", \"performance\", or each entry's\n\
+             # status (never, inOverlay, alwaysOn); and its scale (-1: the GUI's, 0: auto).\n\
+             debug_entries = \"{}\"\n\
+             debug_gui_scale = {}\n",
             self.toggle_attack,
             self.toggle_use,
             self.auto_jump,
@@ -2951,7 +2977,8 @@ impl Settings {
             self.wheel_sensitivity,
             self.discrete_scroll,
             self.pause_on_lost_focus,
-            self.debug_hitboxes,
+            self.debug_entries.saved(),
+            self.debug_gui_scale,
         )
     }
 
@@ -3739,7 +3766,8 @@ mod tests {
             operator_items_tab: true,
             advanced_tooltips: true,
             pause_on_lost_focus: false,
-            debug_hitboxes: true,
+            debug_entries: DebugEntries::load("entity_hitboxes=alwaysOn,fps=inOverlay"),
+            debug_gui_scale: 2,
             toggle_attack: true,
             toggle_use: true,
             sprint_window: 0,

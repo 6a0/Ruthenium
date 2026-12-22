@@ -2381,6 +2381,11 @@ impl WorldRenderer {
         }
     }
 
+    /// Whether one call issues several sections' draws.
+    pub fn multi_draws(&self) -> bool {
+        self.draws == TerrainDraws::Indirect
+    }
+
     /// Asks for the sections to be drawn this way; a GPU without multi-draw indirect
     /// draws them a page at a time instead. Returns the way they will be drawn.
     pub fn set_draws(&mut self, draws: TerrainDraws) -> TerrainDraws {

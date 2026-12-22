@@ -321,6 +321,10 @@ With no command, opens the game window. Options:
                          how fast the glint moves, 0 to 100, as vanilla's Glint Speed
                          (the setting's, unless given); at 0 it stands still, and two
                          clients' pictures of it can be held against each other
+  --debug-screen <entries>
+                         the debug screen (F3) up, with these entries for this run:
+                         default, performance, or each one's status
+                         (fps=alwaysOn,biome=inOverlay)
   --text-background <percent>
                          Text Background Opacity, 0 to 100, behind all text for this run
                          (Text Background: Everywhere), as the setting would have it

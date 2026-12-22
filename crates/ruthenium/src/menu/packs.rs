@@ -823,16 +823,10 @@ impl Menu {
         self.local_packs_changed(true);
     }
 
-    /// The debug key's F3 + T: the packs read again and the resources made again. The
-    /// frame stats the modifier's press flipped (`undo`) go back, as for F3 + H.
-    pub fn reload_resource_packs_key(&mut self, undo: bool) {
+    /// The debug key's F3 + T: the packs read again and the resources made again.
+    pub fn reload_resource_packs_key(&mut self) {
         eprintln!("[ruthenium] reloading resource packs (F3 + T)");
         self.reload_resource_packs();
-        use ruthenium_sim::keybinds::Action;
-        let binds = self.binds();
-        if undo && binds.get(Action::DebugOverlay) == binds.get(Action::DebugModifier) {
-            self.toggle_frame_stats();
-        }
     }
 
     /// A reload with the player's packs failed (`clearResourcePacksOnError`,

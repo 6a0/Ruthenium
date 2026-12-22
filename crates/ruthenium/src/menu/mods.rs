@@ -2443,7 +2443,7 @@ impl Menu {
             .map_or((None, false), |f| (f.hud.ping, f.hud.reduced_debug_info));
         let hud_hidden = !self.hud;
         let text_background = self.settings.settings.chat.background_opacity(0.25);
-        let debug_hitboxes = self.settings.settings.debug_hitboxes;
+        let debug_hitboxes = self.debug_hitboxes_shown(reduced_debug_info);
         let session_ptr = std::ptr::from_ref(session) as usize;
         let profile_rev = self.mods.profile.revision();
         let server_ptr = std::sync::Arc::as_ptr(&self.mods.server) as usize;
@@ -2512,7 +2512,8 @@ impl Menu {
                     crystal_colour: h.crystal_colour,
                     item_colour: h.item_colour,
                 })
-                .or_else(|| super::debug_keys::debug_hitboxes(debug_hitboxes, reduced_debug_info));
+                // (F3 + B's, as vanilla draws them.)
+                .or_else(|| debug_hitboxes.then(ruthenium_render::HitboxStyle::default));
             renderer.set_hitbox_style(hitbox_style);
             renderer.view_set_fluid_fov_share(
                 view_mods::fov_change(profile, &world_gate).map_or(1.0, |c| c.shares.fluid),

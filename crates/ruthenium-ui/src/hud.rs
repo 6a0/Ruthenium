@@ -19,6 +19,7 @@ mod chat_hits;
 mod chat_hits_golden;
 mod container;
 mod crosshair;
+pub mod debug_screen;
 pub mod dialog;
 mod extras;
 mod game_mode_switcher;

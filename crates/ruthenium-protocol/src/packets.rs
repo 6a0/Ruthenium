@@ -1606,6 +1606,11 @@ pub mod play {
             transaction_id: i32,
             tag: Option<crate::nbt::Tag>,
         },
+        /// `ClientboundDebugSamplePacket`: the times of a server tick, in nanoseconds, as
+        /// `TpsDebugDimensions` orders them (its one kind of sample, `TICK_TIME`).
+        DebugSample {
+            sample: Vec<i64>,
+        },
         /// `ClientboundPongResponsePacket`: the number a `ping_request` carried, echoed.
         PongResponse {
             time: i64,
@@ -2296,6 +2301,13 @@ pub mod play {
                     transaction_id: r.varint()?,
                     tag: r.nbt()?,
                 },
+                C::DebugSample => {
+                    let n = r.count(16)?;
+                    let sample = (0..n).map(|_| r.i64()).collect::<Result<_, _>>()?;
+                    // (`RemoteDebugSampleType`: only one.)
+                    r.varint()?;
+                    Clientbound::DebugSample { sample }
+                }
                 C::PongResponse => Clientbound::PongResponse { time: r.i64()? },
                 C::SetEntityMotion => Clientbound::SetEntityMotion {
                     entity_id: r.varint()?,
@@ -2850,6 +2862,17 @@ pub mod play {
 
     pub fn pong(id: i32) -> Vec<u8> {
         wire::packet(pl::Serverbound::Pong.id(), |o| wire::write_i32(o, id))
+    }
+
+    /// `ServerboundDebugSubscriptionRequestPacket`: what the client wants to be told for
+    /// its debug views, by the ids of the `debug_subscription` registry.
+    pub fn debug_subscription_request(ids: &[i32]) -> Vec<u8> {
+        wire::packet(pl::Serverbound::DebugSubscriptionRequest.id(), |o| {
+            wire::write_varint(o, ids.len() as i32);
+            for id in ids {
+                wire::write_varint(o, *id);
+            }
+        })
     }
 
     /// `ServerboundPingRequestPacket`: a number for the server to echo
@@ -4307,6 +4330,24 @@ mod tests {
             }
         );
         assert_eq!(pl::Clientbound::TagQuery.id(), 126);
+    }
+
+    #[test]
+    fn the_server_ticks_are_asked_for_and_read() {
+        let id = pl::Serverbound::DebugSubscriptionRequest.id() as u8;
+        assert_eq!(play::debug_subscription_request(&[0]), [id, 1, 0]);
+        assert_eq!(play::debug_subscription_request(&[]), [id, 0]);
+        let mut body = vec![4];
+        for v in [50_000_000i64, 3_000_000, 200_000, 46_000_000] {
+            body.extend(v.to_be_bytes());
+        }
+        body.push(0);
+        assert_eq!(
+            play::Clientbound::decode(pl::Clientbound::DebugSample.id(), &body).unwrap(),
+            play::Clientbound::DebugSample {
+                sample: vec![50_000_000, 3_000_000, 200_000, 46_000_000]
+            }
+        );
     }
 
     #[test]

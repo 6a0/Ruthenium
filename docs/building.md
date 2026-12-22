@@ -32,7 +32,7 @@ Some options that help while developing:
 
 | | |
 |---|---|
-| `--stats` | print frame-time statistics every second (F3 in the window shows the overlay) |
+| `--stats` | print frame-time statistics every second (Frame Stats in the options shows them in the window) |
 | `--no-vsync`, `--fps-cap 240` | uncapped, or with the frame limiter |
 | `--gpu <name>` | prefer a GPU whose name contains `<name>` |
 | `--data-dir <folder>` | a data folder other than the per-user one (accounts, servers, settings) |

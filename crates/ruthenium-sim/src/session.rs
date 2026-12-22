@@ -88,6 +88,7 @@ mod camera;
 mod containers;
 mod creative;
 mod debug_keys;
+mod debug_screen;
 mod dialogs;
 mod enchant_book;
 mod game_mode_switcher;
@@ -760,6 +761,7 @@ pub struct Session {
     /// The last wait for the camera's section that was answered
     /// ([`Session::camera_section_shown`]).
     section_shown: Arc<std::sync::atomic::AtomicU64>,
+    debug_screen: Arc<crate::debug_screen::DebugShared>,
 }
 
 /// Turns kept for [`Session::camera`] at most (the oldest go first).
@@ -870,6 +872,8 @@ impl Session {
         let game_frames = processed_frames.clone();
         let section_shown = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let game_section_shown = section_shown.clone();
+        let debug_screen = Arc::new(crate::debug_screen::DebugShared::default());
+        let game_debug_screen = debug_screen.clone();
         let blocks = physics.as_ref().map(|p| p.blocks.clone());
         let thread = std::thread::Builder::new()
             .name("game".into())
@@ -894,6 +898,7 @@ impl Session {
                 game.frames_counter = game_frames;
                 game.drawn = drawn;
                 game.section_shown = game_section_shown;
+                game.debug_screen.shared = game_debug_screen;
                 game.run(&game_handoff);
             })?;
         Ok(Session {
@@ -918,6 +923,7 @@ impl Session {
             advancements,
             ticks,
             section_shown,
+            debug_screen,
         })
     }
 
@@ -1487,6 +1493,11 @@ impl Session {
         lock(&self.input).hud_hidden = Some(hidden);
     }
 
+    /// What the debug screen reads of the game thread, and asks of it.
+    pub fn debug_screen(&self) -> &crate::debug_screen::DebugShared {
+        &self.debug_screen
+    }
+
     /// Whether the Precise Ping module is on: from the next tick on, each tick sends
     /// vanilla's ping request (as the debug screen's network charts do) unless the
     /// server's policy turns the module off, and the frames carry the round trips.
@@ -1711,6 +1722,8 @@ struct Game {
     /// `ClientAdvancements`, and where it is published for the screen.
     advancements: crate::advancements::ClientAdvancements,
     advancements_shared: advancements::SharedAdvancements,
+    /// What the debug screen reads, and what its charts ask of the server.
+    debug_screen: debug_screen::DebugScreenGame,
     view: Arc<Mutex<Option<Arc<PlayerView>>>>,
     view_sequence: Arc<std::sync::atomic::AtomicU64>,
     view_published: bool,
@@ -2110,6 +2123,7 @@ impl Game {
             held_bundle: VecDeque::new(),
             advancements: Default::default(),
             advancements_shared: Default::default(),
+            debug_screen: Default::default(),
             view: Arc::default(),
             view_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             view_published: false,
@@ -2498,6 +2512,8 @@ impl Game {
             let (n, level) = (self.ticks + i, self.world.is_some());
             self.connection.check(|c| c.begin_tick(n, level));
             self.tick();
+            self.debug_connection_tick();
+            self.debug_readings();
             self.connection.check(PacketChecker::end_tick);
             // `Minecraft.tick`: the music, then the sounds, with a level or without.
             self.music_tick();
@@ -3799,6 +3815,7 @@ impl Game {
     fn apply_tags(&mut self, tags: &[RegistryTags]) {
         self.suggest.set_tags(tags);
         self.apply_menu_tags(tags);
+        self.debug_screen.set_tags(tags);
         self.tooltip_tags(tags);
         self.containers.work.set_tags(tags);
         if let Some(items) = tags.iter().find(|t| t.registry == "minecraft:item") {
@@ -3870,7 +3887,8 @@ impl Game {
         }
         // `ClientPacketListener.tick`: `pingDebugMonitor.tick`, which vanilla runs while
         // the network charts show, for the Precise Ping module where the server allows it.
-        if self.precise_ping && self.server_policy.allows(crate::precise_ping::ID) {
+        let charted = self.debug_screen.shared.wants().ping;
+        if charted || self.precise_ping && self.server_policy.allows(crate::precise_ping::ID) {
             // `new ServerboundPingRequestPacket(Util.getMillis())` (PingDebugMonitor.java:18).
             let number = self.ping_clock.map_or(now, |ahead| now + ahead);
             self.ping_meter.sent(number, now_us);
@@ -4570,6 +4588,7 @@ impl Game {
                 self.camera_state.set_entity(None);
                 self.hardcore = login.hardcore;
                 self.reduced_debug_info = login.reduced_debug_info;
+                self.debug_screen.login();
                 self.online_mode = login.online_mode;
                 self.world = Some(world);
                 self.published_for_world = false;
@@ -4952,7 +4971,11 @@ impl Game {
                 let since = self.pong_read.take().map(|read| read.elapsed());
                 let at = self.micros() - since.map_or(0, |s| s.as_micros() as i64);
                 self.ping_meter.pong(time, at);
+                // (`Util.getMillis() - packet.time()`, by the clock the request carried.)
+                let read = at.div_euclid(1000) + self.ping_clock.unwrap_or(0);
+                self.debug_screen.pong(read - time);
             }
+            play::Clientbound::DebugSample { sample } => self.debug_screen.sample(&sample),
             play::Clientbound::TickingState { tick_rate, frozen } => {
                 // `handleTickingState` (ClientPacketListener.java:694-701).
                 if let Some(w) = &mut self.world {

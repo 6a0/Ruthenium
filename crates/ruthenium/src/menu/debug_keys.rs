@@ -12,6 +12,7 @@
 //! - F3 + P flips Pause on Lost Focus; F3 + S writes the atlases to
 //!   `screenshots/debug`; F3 + V says the client's version; F3 + Escape pauses (on a
 //!   server, the Game Menu shows).
+//! - F3 + 2, 3 and 4 and F3 + F6: the debug screen's ([`super::debug_screen`]).
 //! - F3 + L: there is no metrics recorder to start (`debugClientMetricsStart`), so the
 //!   ten seconds only count the client's ticks: the start line, then vanilla's
 //!   `commands.debug.stopped` with what was counted, and no profile file.
@@ -22,11 +23,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ruthenium_protocol::nbt::{Compound, Tag};
-use ruthenium_sim::keybinds::Action;
+use ruthenium_sim::debug_screen::HITBOXES;
 use ruthenium_sim::session::{
     DebugAction, debug_feedback, debug_translated, debug_translation, debug_warning, version_lines,
 };
 
+use super::debug_screen::Chart;
 use super::{Menu, Screen};
 use crate::tooltip_keys::{CrashStep, DebugKey, DebugState};
 
@@ -161,23 +163,25 @@ impl Menu {
     /// A debug key's action but the renderer's.
     fn debug_menu_key(&mut self, key: DebugKey, shift: bool) {
         match key {
-            DebugKey::AdvancedTooltips => self.tooltip_toggle_advanced(false),
+            DebugKey::AdvancedTooltips => self.tooltip_toggle_advanced(),
             DebugKey::ReloadResourcePacks => {
                 self.debug_say(debug_translated("debug.reload_resourcepacks.message"));
-                self.reload_resource_packs_key(false);
+                self.reload_resource_packs_key();
             }
             DebugKey::ReloadChunks => {
                 self.debug_say(debug_translated("debug.reload_chunks.message"))
             }
             DebugKey::ShowHitboxes => {
-                let on = !self.settings.settings.debug_hitboxes;
-                self.settings.settings.debug_hitboxes = on;
-                self.mark_settings_changed();
+                let on = self.debug_entries_mut().toggle_status(HITBOXES);
                 self.debug_say(on_off("debug.show_hitboxes", on));
             }
             DebugKey::ClearChat => self.debug_session(DebugAction::ClearChat),
-            DebugKey::ShowChunkBorders => self.debug_chunk_borders(false),
-            DebugKey::SwitchGameMode => self.game_mode_switcher_key(false),
+            DebugKey::ShowChunkBorders => self.debug_chunk_borders(),
+            DebugKey::SwitchGameMode => self.game_mode_switcher_key(),
+            DebugKey::DebugOptions => self.debug_options_key(),
+            DebugKey::FpsCharts => self.debug_toggle_chart(Chart::Fps),
+            DebugKey::NetworkCharts => self.debug_toggle_chart(Chart::Network),
+            DebugKey::Lightmap => self.debug_toggle_chart(Chart::Lightmap),
             DebugKey::CopyRecreateCommand => {
                 self.debug_session(DebugAction::CopyRecreateCommand { shift })
             }
@@ -202,16 +206,6 @@ impl Menu {
                     self.pause();
                 }
             }
-        }
-    }
-
-    /// The first debug key of the modifier's hold: the frame stats the modifier's press
-    /// flipped go back, when the debug screen's key is the modifier's (vanilla's screen
-    /// stays as it was when its key was held for another).
-    pub fn debug_undo(&mut self) {
-        let binds = self.binds();
-        if binds.get(Action::DebugOverlay) == binds.get(Action::DebugModifier) {
-            self.toggle_frame_stats();
         }
     }
 
@@ -344,15 +338,6 @@ impl Menu {
     }
 }
 
-/// F3 + B's hitboxes, as vanilla draws them, while they are on (`shown`) and debug info
-/// is not reduced (the `entity_hitboxes` entry is not allowed then).
-pub(super) fn debug_hitboxes(
-    shown: bool,
-    reduced_debug_info: bool,
-) -> Option<ruthenium_render::HitboxStyle> {
-    (shown && !reduced_debug_info).then(ruthenium_render::HitboxStyle::default)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,17 +394,15 @@ mod tests {
             crate::settings::SettingsFile::load(path.clone()),
         );
         assert!(m.settings().pause_on_lost_focus);
-        assert!(!m.settings().debug_hitboxes);
+        assert!(!m.debug_hitboxes_shown(false));
         m.debug_menu_key(DebugKey::FocusPause, false);
         m.debug_menu_key(DebugKey::ShowHitboxes, false);
         assert!(m.settings_changed.is_some());
         m.save_settings();
         let again = crate::settings::SettingsFile::load(path);
         assert!(!again.settings.pause_on_lost_focus);
-        assert!(again.settings.debug_hitboxes);
-        assert!(debug_hitboxes(true, false).is_some());
-        assert!(debug_hitboxes(true, true).is_none());
-        assert!(debug_hitboxes(false, false).is_none());
+        assert!(again.settings.debug_entries.enabled(HITBOXES, false));
+        assert!(m.debug_hitboxes_shown(false) && !m.debug_hitboxes_shown(true));
         // Out of focus over the world: no pause with the option off, a pause with it on.
         m.screen = Screen::Game;
         m.game.set_focus(false, None);

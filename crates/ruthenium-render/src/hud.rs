@@ -17,6 +17,7 @@ use ruthenium_sim::hud::OFF_HAND;
 use ruthenium_sim::item::Stack;
 use ruthenium_sim::scene::{Frame, Terrain};
 use ruthenium_sim::session::ContainerView;
+use ruthenium_ui::hud::debug_screen::{DebugCharts, DebugScreenView, debug_scale};
 use ruthenium_ui::hud::dialog::DialogLayers;
 use ruthenium_ui::hud::{
     ChatInput, ChatShown, ContainerDraw, HudExtras, HudHealth, HudItem, HudLayout, HudMemory,
@@ -1337,6 +1338,11 @@ struct PackedQuads {
 }
 
 impl PackedQuads {
+    /// Packs quads with every texture taken to have see-through parts.
+    fn pack_plain(&mut self, quads: &[Quad]) {
+        self.pack_inner(quads, true, |_, _| false);
+    }
+
     fn pack(&mut self, quads: &[Quad], is_binary_alpha_tex: impl Fn(u32, [f32; 4]) -> bool) {
         self.pack_inner(quads, true, is_binary_alpha_tex);
     }
@@ -1656,6 +1662,7 @@ pub(crate) struct Hud {
     map_pictures: bool,
     /// F3 + F4's game mode switcher, while it is open.
     game_mode_switcher: Option<ruthenium_ui::hud::GameModeSwitcherView>,
+    debug_screen: Option<Box<DebugScreen>>,
 }
 
 /// An item a menu shows over the world: the stack, the square it fills (pixels from the
@@ -1763,6 +1770,19 @@ struct Screen {
     front_over: Vec<Quad>,
     front_glyphs: u32,
     shown: bool,
+}
+
+/// The debug screen as last laid out, and what it was laid out from.
+#[derive(Debug, Default)]
+struct DebugScreen {
+    view: DebugScreenView,
+    lightmap: Option<Box<[u32; 256]>>,
+    size: [u32; 2],
+    scale: u32,
+    layout: HudLayout,
+    quads: Vec<Quad>,
+    packed: PackedQuads,
+    glyphs: u32,
 }
 
 /// The enchanting table screen's book: its box (GUI units) and how far it is open and
@@ -1956,6 +1976,7 @@ impl Hud {
             map_decorations: None,
             map_pictures: true,
             game_mode_switcher: None,
+            debug_screen: None,
         }
     }
 
@@ -1963,6 +1984,52 @@ impl Hud {
     /// `(epoch, ticks)`: false on sub-tick frames where `Vignette::update` discards `light`.
     pub fn vignette_needs_light(&self, epoch: u64, ticks: u64) -> bool {
         self.vignette.needs_light(epoch, ticks)
+    }
+
+    /// Lays out the debug screen's `view` for the frame just gathered (`None`: nothing of
+    /// it shows): anew when it, its size or the light map it shows changed.
+    pub fn gather_debug_screen(
+        &mut self,
+        view: Option<&DebugScreenView>,
+        size: [u32; 2],
+        params: &HudParams,
+        lightmap: &[u32; 256],
+        models: &mut BlockEntityRenderer,
+        textures: &TextureTable,
+    ) {
+        let Some(view) = view.filter(|_| self.scale != 0) else {
+            self.debug_screen = None;
+            return;
+        };
+        let fits = |max| GuiScale::new(size[0], size[1], max, params.force_unicode).scale;
+        let scale = debug_scale(view.scale, self.scale, fits);
+        let d = self.debug_screen.get_or_insert_default();
+        let light = (view.charts == DebugCharts::Lightmap).then_some(lightmap);
+        if d.scale == scale
+            && d.size == size
+            && d.glyphs != 0
+            && d.view == *view
+            && d.lightmap.as_deref() == light
+        {
+            return;
+        }
+        (d.scale, d.size) = (scale, size);
+        d.view.clone_from(view);
+        d.lightmap = light.map(|l| Box::new(*l));
+        // (`window.getWidth() / newScale`, or the GUI's own size.)
+        let of = |v: u32| {
+            if scale < self.scale {
+                v / scale
+            } else {
+                v.div_ceil(scale)
+            }
+        };
+        let gui = size.map(|v| of(v) as i32);
+        d.layout
+            .debug_screen(models.font(), models.lang(), view, gui, lightmap);
+        d.quads.clear();
+        d.glyphs = models.gui_over(&d.layout, textures, &mut d.quads);
+        d.packed.pack_plain(&d.quads);
     }
 
     /// F3 + F4's game mode switcher for this frame (`None`: it is not open).
@@ -3987,54 +4054,57 @@ impl Hud {
             }
             drawn += quads.len() as u32;
         };
-        let draw_packed =
-            |pass: &mut Pass<'_>, frame_data: &mut FrameData, packed: &PackedQuads| -> u32 {
-                if packed.count == 0 {
-                    return 0;
-                }
-                let Some((first, bytes)) = frame_data.alloc(packed.count, gui::QUAD_BYTES) else {
-                    return 0;
-                };
-                bytes.copy_from_slice(&packed.bytes);
-                for run in &packed.runs {
-                    match run.texture {
-                        None => {
-                            let mut push = [0u8; 16];
-                            push[0..4].copy_from_slice(&size[0].to_ne_bytes());
-                            push[4..8].copy_from_slice(&size[1].to_ne_bytes());
-                            push[8..12].copy_from_slice(&scale.to_ne_bytes());
-                            push[12..16].copy_from_slice(&(first + run.start).to_ne_bytes());
-                            let pipe = if run.opaque {
-                                PipelineId::WorldGuiFlatOpaque
-                            } else {
-                                PipelineId::WorldGuiFlat
-                            };
-                            // SAFETY: every quad in this run is untextured or a shape.
-                            unsafe {
-                                pass.draw(pipe.index(), &push, 6, run.count);
-                            };
-                        }
-                        Some(tex) => {
-                            let mut push = [0u8; 20];
-                            push[0..4].copy_from_slice(&size[0].to_ne_bytes());
-                            push[4..8].copy_from_slice(&size[1].to_ne_bytes());
-                            push[8..12].copy_from_slice(&scale.to_ne_bytes());
-                            push[12..16].copy_from_slice(&(first + run.start).to_ne_bytes());
-                            push[16..20].copy_from_slice(&tex.to_ne_bytes());
-                            let pipe = if run.opaque {
-                                PipelineId::WorldGuiUniformOpaque
-                            } else {
-                                PipelineId::WorldGuiUniform
-                            };
-                            // SAFETY: every quad in this run shares `tex` with NearestClamp.
-                            unsafe {
-                                pass.draw(pipe.index(), &push, 6, run.count);
-                            };
-                        }
+        let draw_packed = |pass: &mut Pass<'_>,
+                           frame_data: &mut FrameData,
+                           packed: &PackedQuads,
+                           scale: f32|
+         -> u32 {
+            if packed.count == 0 {
+                return 0;
+            }
+            let Some((first, bytes)) = frame_data.alloc(packed.count, gui::QUAD_BYTES) else {
+                return 0;
+            };
+            bytes.copy_from_slice(&packed.bytes);
+            for run in &packed.runs {
+                match run.texture {
+                    None => {
+                        let mut push = [0u8; 16];
+                        push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                        push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                        push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                        push[12..16].copy_from_slice(&(first + run.start).to_ne_bytes());
+                        let pipe = if run.opaque {
+                            PipelineId::WorldGuiFlatOpaque
+                        } else {
+                            PipelineId::WorldGuiFlat
+                        };
+                        // SAFETY: every quad in this run is untextured or a shape.
+                        unsafe {
+                            pass.draw(pipe.index(), &push, 6, run.count);
+                        };
+                    }
+                    Some(tex) => {
+                        let mut push = [0u8; 20];
+                        push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                        push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                        push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                        push[12..16].copy_from_slice(&(first + run.start).to_ne_bytes());
+                        push[16..20].copy_from_slice(&tex.to_ne_bytes());
+                        let pipe = if run.opaque {
+                            PipelineId::WorldGuiUniformOpaque
+                        } else {
+                            PipelineId::WorldGuiUniform
+                        };
+                        // SAFETY: every quad in this run shares `tex` with NearestClamp.
+                        unsafe {
+                            pass.draw(pipe.index(), &push, 6, run.count);
+                        };
                     }
                 }
-                packed.count
-            };
+            }
+            packed.count
+        };
         let mut packed_drawn = 0u32;
         let mut screen_glyphs = 0;
         if part != HudPart::Screen {
@@ -4150,14 +4220,14 @@ impl Hud {
                     );
                 }
             }
-            packed_drawn += draw_packed(pass, frame_data, &self.under_packed);
+            packed_drawn += draw_packed(pass, frame_data, &self.under_packed, scale);
             if self.hotbar_atlas_packed.count > 0
                 && self
                     .hotbar_atlas
                     .as_ref()
                     .is_some_and(|a| a.baked && !a.dirty)
             {
-                packed_drawn += draw_packed(pass, frame_data, &self.hotbar_atlas_packed);
+                packed_drawn += draw_packed(pass, frame_data, &self.hotbar_atlas_packed, scale);
             }
             if let Some((lightmap, indices)) = shared.filter(|_| !self.items.is_empty()) {
                 // Among themselves the items' faces hide each other; drawing in the
@@ -4168,7 +4238,7 @@ impl Hud {
                 // SAFETY: the caller's.
                 unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
             }
-            packed_drawn += draw_packed(pass, frame_data, &self.over_packed);
+            packed_drawn += draw_packed(pass, frame_data, &self.over_packed, scale);
             // The space look's cached slabs + words over all of the HUD (single premultiplied
             // blit over occupied cluster boxes), and its top layer (HUD editor) over them.
             if let Some(cache) = self
@@ -4307,7 +4377,7 @@ impl Hud {
             // A dialog's screen over all of that, layer by layer.
             let mut dialog_items_drawn = false;
             for piece in &mut self.dialog_drawn {
-                packed_drawn += draw_packed(pass, frame_data, &piece.under_packed);
+                packed_drawn += draw_packed(pass, frame_data, &piece.under_packed, scale);
                 if piece.has_items
                     && let Some((lightmap, indices)) = shared
                 {
@@ -4328,9 +4398,16 @@ impl Hud {
                     }
                     pass.reset_scissor();
                 }
-                packed_drawn += draw_packed(pass, frame_data, &piece.over_packed);
+                packed_drawn += draw_packed(pass, frame_data, &piece.over_packed, scale);
                 screen_glyphs += piece.glyphs;
             }
+        }
+        // The debug screen over everything, at its own scale.
+        if part != HudPart::UnderScreen
+            && let Some(d) = &self.debug_screen
+        {
+            packed_drawn += draw_packed(pass, frame_data, &d.packed, d.scale as f32);
+            screen_glyphs += d.glyphs;
         }
         let hud_glyphs = if part == HudPart::Screen {
             0

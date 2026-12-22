@@ -1173,6 +1173,7 @@ pub struct Renderer {
     overlay_fill_each_box: bool,
     /// F3 + F4's game mode switcher, while it is open over the world.
     game_mode_switcher: Option<ruthenium_ui::hud::GameModeSwitcherView>,
+    debug_screen: Option<ruthenium_ui::hud::debug_screen::DebugScreenView>,
     /// Whether the player's own hands are drawn, and how its view moves with it.
     show_hand: bool,
     /// Whether the hotbar's items that stay as they are get drawn once into a picture
@@ -1437,6 +1438,7 @@ impl Renderer {
             debug_crosshair: false,
             overlay_fill_each_box: false,
             game_mode_switcher: None,
+            debug_screen: None,
             show_hand: true,
             hotbar_picture,
             view_options: ViewOptions::default(),
@@ -2135,6 +2137,14 @@ impl Renderer {
         self.debug_crosshair = on;
     }
 
+    /// What the debug screen shows (`None`: nothing of it).
+    pub fn set_debug_screen(
+        &mut self,
+        view: Option<ruthenium_ui::hud::debug_screen::DebugScreenView>,
+    ) {
+        self.debug_screen = view;
+    }
+
     /// F3 + F4's game mode switcher, drawn over the HUD while it is open.
     pub fn set_game_mode_switcher(
         &mut self,
@@ -2358,6 +2368,12 @@ impl Renderer {
         if let Some(b) = &mut self.block_entities {
             b.skin_found(source, skin);
         }
+    }
+
+    /// Whether the terrain is drawn with multi-draw indirect
+    /// (`isChunkRenderingUsingMultiDrawIndirect`).
+    pub fn terrain_multi_draws(&self) -> bool {
+        self.world.as_ref().is_some_and(WorldRenderer::multi_draws)
     }
 
     /// How the terrain's texels are filtered (as vanilla's RGSS unless said otherwise).
@@ -3961,6 +3977,14 @@ impl Renderer {
                     self.container_screen
                         .as_ref()
                         .map(|(v, pointer)| (&**v, *pointer)),
+                );
+                hud.gather_debug_screen(
+                    self.debug_screen.as_ref(),
+                    [s.extent.width, s.extent.height],
+                    params,
+                    renderer.lightmap_rgb(),
+                    models,
+                    &self.textures,
                 );
                 // The nether portal's sprite, which a portal's swirl is drawn from.
                 let portal = ruthenium_data::v26_3::registries::Block::NetherPortal.default_state();

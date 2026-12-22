@@ -965,6 +965,27 @@ impl Level {
         Some(i32::from(h[((x & 15) | (z & 15) << 4) as usize]))
     }
 
+    /// The highest block of a column of blocks for which `counts` holds, the y under the
+    /// level where there is none; `None` where no chunk is.
+    pub fn highest(&self, x: i32, z: i32, counts: impl Fn(u32) -> bool) -> Option<i32> {
+        let c = self.chunks.get(&(x >> 4, z >> 4))?;
+        let mut y = self.min_y + self.height - 1;
+        while y >= self.min_y {
+            let s = &c.sections[((y - self.min_y) >> 4) as usize].blocks;
+            // A section of one state that doesn't count is skipped whole.
+            let skip = matches!(s, BlockPlane::Uniform(state) if !counts(u32::from(*state)));
+            if skip {
+                y = (((y - self.min_y) >> 4) << 4) + self.min_y - 1;
+                continue;
+            }
+            if counts(u32::from(s.get(x & 15, (y - self.min_y) & 15, z & 15))) {
+                break;
+            }
+            y -= 1;
+        }
+        Some(y)
+    }
+
     fn counts_in_heightmap(table: &[u64], state: u32) -> bool {
         table
             .get((state / 64) as usize)

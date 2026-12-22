@@ -326,6 +326,9 @@ pub struct Options {
     /// `--text-background`: Text Background Opacity, in percent, for everything (Text
     /// Background: Everywhere) for this run.
     pub text_background: Option<u32>,
+    /// `--debug-screen`: the debug screen up, with these entries (as the settings keep
+    /// them: a profile's name, or `fps=alwaysOn,...`).
+    pub debug_screen: Option<String>,
     /// Whether the frame's corners darken in the dark (the default).
     pub vignette: Option<bool>,
     /// Where sound goes: the device (the default), nowhere, or a WAV file.
@@ -483,6 +486,7 @@ impl Options {
             tooltip_details: None,
             gui_glint_speed: None,
             text_background: None,
+            debug_screen: None,
             vignette: None,
             sound: crate::sound::SoundMode::Device,
             game_menu: None,
@@ -977,6 +981,9 @@ impl Options {
                     o.gui_glint_speed =
                         Some(percent.ok_or(format!("--glint-speed: not 0 to 100: {v}"))?);
                 }
+                "--debug-screen" => {
+                    o.debug_screen = Some(value("profile or entries")?);
+                }
                 "--text-background" => {
                     let v = value("percent from 0 to 100")?;
                     let percent = v.parse::<u32>().ok().filter(|p| *p <= 100);
@@ -1414,6 +1421,11 @@ fn run_inner(
     }
     if opts.overlay {
         settings.settings.frame_stats = true;
+    }
+    if let Some(saved) = &opts.debug_screen {
+        let entries = &mut settings.settings.debug_entries;
+        *entries = ruthenium_sim::debug_screen::DebugEntries::load(saved);
+        entries.set_overlay(true);
     }
     if let Some(percent) = opts.text_background {
         settings.settings.chat.background_everywhere = true;
@@ -1930,10 +1942,8 @@ fn run_inner(
     let mut toggle_vsync = false;
     let mut toggle_overlay = false;
     let mut tooltip_keys = crate::tooltip_keys::TooltipKeys::default();
-    // The debug keys pressed this frame (F3 + H, F3 + T, ...), and whether one of them
-    // takes back the frame stats the modifier's press flipped.
+    // The debug keys pressed this frame (F3 + H, F3 + T, ...).
     let mut debug_pressed: Vec<crate::tooltip_keys::DebugKey> = Vec::new();
-    let mut debug_undo = false;
     let mut toggle_fullscreen = false;
     let mut fullscreen_event: Option<bool> = None;
     // Left mouse button changes (down, x, y, shift) and keys (scancode, down, repeat,
@@ -2042,7 +2052,7 @@ fn run_inner(
             Event::FilesDropped => menu.files_dropped(ruthenium_platform::take_dropped_files()),
             // The debug modifier and the debug keys (F3 + H, F3 + T, ...): a press that
             // is a debug action goes nowhere else; the modifier itself goes on to what
-            // else it does.
+            // else it does. The debug screen's key shows and hides it.
             Event::Key {
                 scancode,
                 down,
@@ -2056,16 +2066,14 @@ fn run_inner(
                     down,
                     &menu.debug_state(),
                 );
-                // (The crash keys' countdown uses the hold without taking the key.)
-                debug_undo |= tooltip_keys.undo();
+                toggle_overlay ^= tooltip_keys.overlay();
                 taken
             } =>
             {
                 debug_pressed.extend_from_slice(tooltip_keys.pressed());
             }
             // The fullscreen key works everywhere (`handleGlobalKeyPress`) but just after a
-            // key was bound, the debug screen's (the frame stats) except while a key is
-            // being bound.
+            // key was bound.
             Event::Key {
                 scancode,
                 down: true,
@@ -2080,16 +2088,6 @@ fn run_inner(
             ) =>
             {
                 toggle_fullscreen = true
-            }
-            Event::Key {
-                scancode,
-                down: true,
-                repeat: false,
-                ..
-            } if global(&menu, Key::scancode(scancode)) == Some(Binding::DebugOverlay)
-                && scancode != SCANCODE_ESCAPE =>
-            {
-                toggle_overlay = true
             }
             // In the world, buttons bound to them too.
             Event::MouseButton {
@@ -2142,15 +2140,18 @@ fn run_inner(
                 use crate::input_script::Step;
                 eprintln!("[ruthenium] --input: {step:?}");
                 match step {
-                    // (A scripted modifier never flipped the frame stats.)
                     Step::Key { scancode, down, .. }
-                        if tooltip_keys.key(
-                            menu.binds(),
-                            menu.capturing(),
-                            Key::scancode(scancode),
-                            down,
-                            &menu.debug_state(),
-                        ) =>
+                        if {
+                            let taken = tooltip_keys.key(
+                                menu.binds(),
+                                menu.capturing(),
+                                Key::scancode(scancode),
+                                down,
+                                &menu.debug_state(),
+                            );
+                            toggle_overlay ^= tooltip_keys.overlay();
+                            taken
+                        } =>
                     {
                         debug_pressed.extend_from_slice(tooltip_keys.pressed())
                     }
@@ -2366,10 +2367,7 @@ fn run_inner(
             }
         }
         if std::mem::take(&mut toggle_overlay) {
-            menu.toggle_frame_stats();
-        }
-        if std::mem::take(&mut debug_undo) {
-            menu.debug_undo();
+            menu.debug_toggle_overlay();
         }
         for key in debug_pressed.drain(..) {
             menu.debug_key(key, tooltip_keys.shift(), &mut renderer);
@@ -2655,6 +2653,7 @@ fn run_inner(
             if text_ready && text_shown.is_none() {
                 text_shown = Some(t_gui);
             }
+            menu.debug_set_refresh(refresh_hz);
             let gui = menu.frame_at(
                 &mut renderer,
                 window.pixel_size(),
@@ -2814,7 +2813,8 @@ fn run_inner(
 
         let presented = report.presented == Presented::Yes;
         let overlay_visible = renderer.overlay_mut().visible();
-        let need_live_stats = opts.stats || overlay_visible || menu.wants_fps();
+        let need_live_stats =
+            opts.stats || overlay_visible || menu.wants_fps() || menu.debug_wants_stats();
         let mut interval_ns = 0;
         if presented {
             if first_frame.is_none() {
@@ -2831,6 +2831,7 @@ fn run_inner(
                     interval.push(interval_ns);
                 }
                 renderer.overlay_mut().push_frame(interval_ns as f32 / 1e6);
+                menu.debug_frame_time(interval_ns as i64);
             }
             last_present = Some(now);
         }
@@ -2899,6 +2900,8 @@ fn run_inner(
                 }
                 if f.samples > 0 {
                     menu.set_fps(f.fps() as f32, f.low_1_percent_fps() as f32);
+                    let gpu_share = 100.0 * g.p50_ms / f.p50_ms.max(1e-3);
+                    menu.debug_set_stats(f.fps() as f32, gpu_share);
                 }
                 if overlay_visible && f.samples > 0 {
                     use std::fmt::Write as _;

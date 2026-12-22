@@ -9,6 +9,7 @@ pub mod accounts;
 pub mod bed;
 pub mod colour_picker;
 pub mod context_menu;
+pub mod debug_options;
 pub mod form;
 pub mod hub;
 pub mod hud_editor;
@@ -30,6 +31,7 @@ pub mod transition;
 pub use accounts::{AccountView, AccountsScreen};
 pub use bed::BedScreen;
 pub use colour_picker::{ColourPicker, PickerEvent, PickerKey};
+pub use debug_options::{DebugOptionsEvent, DebugOptionsKey, DebugOptionsScreen};
 pub use form::{Centre, Field, FormButton, FormScreen, FormSpec, TextField};
 pub use hub::{
     HubEvent, HubKey, HubScreen, HubSpec, HubTab, ModuleSpec, PreviewFill, PreviewImage,

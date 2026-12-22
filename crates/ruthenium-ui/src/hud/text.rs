@@ -166,7 +166,7 @@ pub struct TextLine {
 }
 
 impl TextLine {
-    fn new(chars: Vec<(char, Style)>, font: &Font) -> TextLine {
+    pub(super) fn new(chars: Vec<(char, Style)>, font: &Font) -> TextLine {
         let width: f32 = chars
             .iter()
             .map(|(c, s)| font_of(font, *s).glyph(*c).advance(s.bold))
@@ -204,7 +204,7 @@ pub(super) fn tail_by_width<'a>(s: &'a str, width: i32, font: &Font) -> &'a str 
 }
 
 /// A component's characters.
-fn characters(tag: &Tag, lang: &dyn Lang) -> Vec<(char, Style)> {
+pub(super) fn characters(tag: &Tag, lang: &dyn Lang) -> Vec<(char, Style)> {
     StyledText::from_nbt_in(tag, lang)
         .spans
         .iter()

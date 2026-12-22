@@ -68,6 +68,7 @@ mod chat_click;
 mod closing;
 mod container;
 mod debug_keys;
+mod debug_screen;
 mod dialog;
 mod game_mode_switcher;
 mod keys;
@@ -428,6 +429,8 @@ enum Screen {
     Hub,
     /// The Language screen, from MC Options ([`language`]).
     Language,
+    /// F3 + F6's debug options over the world ([`debug_screen`]).
+    DebugOptions,
     /// Respawn was pressed and the server answered: the level loads again under the
     /// death screen's veil as it goes, with nothing to click, until the player is in
     /// the world (vanilla's level loading screen, a split second).
@@ -594,9 +597,10 @@ pub struct Menu {
     transferred: bool,
     /// The death screen while the player is dead: its texts and buttons as shown.
     death: Option<DeathForm>,
-    /// F3 + G's chunk borders, shown or not, and the items F3 + F4's switcher shows
-    /// (made once the game's data is there).
-    chunk_borders: ruthenium_sim::chunk_borders::ChunkBorders,
+    /// The debug screen, and the one that chooses its entries while it is open.
+    debug_screen: debug_screen::DebugScreenState,
+    debug_options: Option<Box<ruthenium_ui::modern::DebugOptionsScreen>>,
+    /// The items F3 + F4's switcher shows (made once the game's data is there).
     game_mode_switcher_icons: Option<[ruthenium_sim::item::Stack; 4]>,
     /// The session's bed screen is up (from [`SessionEvent::InBed`] until the player is
     /// out of bed, dead, respawned or gone): the bed screen shows whenever no other does.
@@ -923,7 +927,8 @@ impl Menu {
             leaving: false,
             transferred: false,
             death: None,
-            chunk_borders: Default::default(),
+            debug_screen: Default::default(),
+            debug_options: None,
             game_mode_switcher_icons: None,
             bed: false,
             bed_button: None,
@@ -1230,21 +1235,13 @@ impl Menu {
         self.tooltip_details = on;
     }
 
-    /// The debug key's F3 + H: flips Advanced Tooltips, and the chat says so. The
-    /// frame stats the modifier's press flipped (`undo`: it was a real key's, and the
-    /// debug screen's key is the modifier's) go back to what they were, as vanilla's
-    /// debug screen stays as it is when its key was held for another.
-    pub fn tooltip_toggle_advanced(&mut self, undo: bool) {
+    /// The debug key's F3 + H: flips Advanced Tooltips, and the chat says so.
+    pub fn tooltip_toggle_advanced(&mut self) {
         let on = !self.settings.settings.advanced_tooltips;
         self.settings.settings.advanced_tooltips = on;
         self.mark_settings_changed();
         if let Some(s) = &self.session {
             s.tooltip_announce(on);
-        }
-        use ruthenium_sim::keybinds::Action;
-        let binds = self.binds();
-        if undo && binds.get(Action::DebugOverlay) == binds.get(Action::DebugModifier) {
-            self.toggle_frame_stats();
         }
     }
 
@@ -1809,6 +1806,7 @@ impl Menu {
         }
         self.options_gone();
         self.hub_gone();
+        self.debug_options = None;
         match (&self.screen, &mut self.pause) {
             // The Game Menu goes as it came.
             (Screen::Paused, Some(p)) => {
@@ -1836,6 +1834,7 @@ impl Menu {
                 !self.mods.hub_from_title
             }
             Screen::Settings | Screen::Language => self.settings_of != SettingsOf::Title,
+            Screen::DebugOptions => true,
             _ => false,
         }
     }
@@ -2447,7 +2446,8 @@ impl Menu {
         }
     }
 
-    /// F3: shows or hides the frame stats.
+    /// Shows or hides the frame stats.
+    #[cfg(test)]
     pub fn toggle_frame_stats(&mut self) {
         self.set_setting(
             Row::FrameStats,
@@ -2639,6 +2639,7 @@ impl Menu {
             || self.hud_editor_wants_text()
             || self.packs_wants_text()
             || self.language_wants_text()
+            || self.debug_options_wants_text()
     }
 
     /// Lays every live screen out for the window, if its size changed.
@@ -2688,6 +2689,9 @@ impl Menu {
         self.packs_layout(scale);
         if let Some(l) = &mut self.language_screen {
             l.layout(scale, &self.fonts);
+        }
+        if let Some(d) = &mut self.debug_options {
+            d.layout(scale, &self.fonts);
         }
         self.accounts_seen = None;
         self.sync_accounts();
@@ -3394,6 +3398,11 @@ impl Menu {
                 self.language_key(scancode, down, repeat, shift, shortcut, clipboard);
                 return None;
             }
+            Screen::DebugOptions => {
+                let mods = (shift, shortcut);
+                self.debug_options_screen_key(scancode, down, repeat, mods, clipboard);
+                return None;
+            }
             Screen::Paused if escape => return self.act(Action::Back, None, clipboard),
             // Ruthenium Options' key opens it over the title too.
             Screen::Title if down && !repeat && self.options_key(scancode) => {
@@ -3413,6 +3422,7 @@ impl Menu {
             | Screen::HudEditor
             | Screen::Hub
             | Screen::Language
+            | Screen::DebugOptions
             | Screen::Respawning
             | Screen::GameModeSwitcher(_) => None,
             Screen::Paused => {
@@ -3736,6 +3746,9 @@ impl Menu {
         if matches!(self.screen, Screen::Language) {
             self.language_text(text);
         }
+        if matches!(self.screen, Screen::DebugOptions) {
+            self.debug_options_text(text);
+        }
         if matches!(self.screen, Screen::HudEditor) {
             self.hud_editor_text(text);
         }
@@ -3783,6 +3796,7 @@ impl Menu {
             (Screen::HudEditor, ..) => self.hud_editor_wheel(notches),
             (Screen::Hub, ..) => self.hub_wheel(notches, raw.0),
             (Screen::Language, ..) => self.language_wheel(notches),
+            (Screen::DebugOptions, ..) => self.debug_options_wheel(notches),
             (Screen::Servers, Some(s), _) => s.screen.wheel(notches),
             (Screen::Accounts, _, Some(a)) => a.list.wheel(notches),
             (Screen::Settings, ..) => {
@@ -3898,6 +3912,10 @@ impl Menu {
             }
             Screen::Language => {
                 self.language_button(down, ux, uy);
+                None
+            }
+            Screen::DebugOptions => {
+                self.debug_options_button(down, ux, uy, shift);
                 None
             }
             Screen::Dialog | Screen::Book | Screen::Advancements => None,
@@ -4373,6 +4391,7 @@ impl Menu {
         let scene_frame = self.cached_scene_frame();
         let in_world = scene_frame.is_some() && !self.leaving;
         self.game_mode_switcher_frame(renderer, scene_frame.as_deref());
+        self.debug_screen_frame(renderer, scene_frame.as_deref(), pixel_size, window_size);
         self.dialog_frame(renderer, pixel_size);
         self.advancement_frame(renderer, pixel_size, now);
         self.mods_frame(renderer, pixel_size, window_size, scene_frame, now);
@@ -4484,7 +4503,7 @@ impl Menu {
         }
         let options = matches!(
             self.screen,
-            Screen::Settings | Screen::Hub | Screen::Language
+            Screen::Settings | Screen::Hub | Screen::Language | Screen::DebugOptions
         );
         if self.transition.shows() || self.game_menu_open() || self.death_veiled() {
             self.transition
@@ -4570,6 +4589,13 @@ impl Menu {
             }
             Screen::Language => {
                 if let Some(ui) = &mut self.language_screen {
+                    ui.pointer(pointer);
+                    ui.update(dt);
+                    ui.draw(&mut self.shapes, &mut self.text, atlas);
+                }
+            }
+            Screen::DebugOptions => {
+                if let Some(ui) = &mut self.debug_options {
                     ui.pointer(pointer);
                     ui.update(dt);
                     ui.draw(&mut self.shapes, &mut self.text, atlas);
@@ -5947,7 +5973,7 @@ mod tests {
         press(&mut m, SCANCODE_RIGHT, false, false, &clip);
         let after = m.layout((1600, 900));
         assert!(after.px > before.px, "{} -> {}", before.px, after.px);
-        // F3 from anywhere shows on the screen too.
+        // Turned on elsewhere, the frame stats show on the screen too.
         m.toggle_frame_stats();
         let s = m.settings_screen.as_ref().unwrap();
         let stats = rows_of(&GAME).iter().position(|r| *r == Row::FrameStats);
@@ -6030,7 +6056,7 @@ mod tests {
         // (The row moved shows it already; the event came from it.)
         let screen = m.settings_screen.as_ref().unwrap();
         assert_eq!(screen.value(both[0]), Some(30));
-        // F3's row is not one of these; F11's is.
+        // The frame stats' row is not one of these; F11's is.
         m.toggle_frame_stats();
         assert!(m.settings().frame_stats);
         m.toggle_fullscreen();

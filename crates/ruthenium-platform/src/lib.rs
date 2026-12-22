@@ -5,6 +5,7 @@
 //! Everything here must be used from the main thread: SDL's video subsystem requires it.
 
 mod clock;
+mod cpu;
 mod dialog;
 mod event;
 mod keyboard;
@@ -18,6 +19,7 @@ pub use clock::{
     ClockLocale, DateOrder, LocalDateTime, clock_locale, clock_locale_from_formats, local_now,
     nano_time,
 };
+pub use cpu::cpu_name;
 pub use dialog::{Chosen, take_chosen_folder};
 pub use event::{Event, take_dropped_files};
 pub use keyboard::key_name;
