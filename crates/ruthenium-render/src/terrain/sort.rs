@@ -11,6 +11,8 @@
 use ruthenium_javamath::mth;
 use ruthenium_sim::scene::SectionKey;
 
+use crate::terrain_vertex::position_code;
+
 /// Quads a section's translucent layer can have with 16-bit indices; more are drawn
 /// with 32-bit ones.
 pub(crate) const NARROW_QUADS: usize = 1 << 14;
@@ -83,12 +85,14 @@ pub(crate) fn single_plane_side(centres: &[[f32; 3]], sides: &[u8]) -> Option<u8
 /// Canonical world-space plane identifier for a section whose translucent quads all lie
 /// on a single axis-aligned fluid plane (`single_plane >= 2`). Disjoint sections sharing
 /// the exact same key lie on the same mathematical plane and never overlap on screen from
-/// any perspective camera.
+/// any perspective camera. The plane is the one that is drawn, by its position code: a
+/// merged surface's height is read back from its vertices, an unmerged one's is the
+/// fluid's own, which is not the same number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CoplanarKey {
     axis: u8,
     section: i32,
-    bits: u32,
+    code: u16,
 }
 
 /// Computes the canonical [`CoplanarKey`] for a section's translucent quads, if they all
@@ -107,14 +111,11 @@ pub(crate) fn coplanar_key(
         1 | 2 => 2,  // NORTH/SOUTH (Z)
         _ => 0,      // WEST/EAST (X)
     };
-    let coord = centres.first()?[axis];
-    if !coord.is_finite() {
-        return None;
-    }
+    let code = position_code(centres.first()?[axis])?;
     Some(CoplanarKey {
         axis: axis as u8,
         section: section[axis],
-        bits: coord.to_bits(),
+        code,
     })
 }
 
@@ -283,6 +284,7 @@ pub(crate) fn index_bytes(quads: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terrain_vertex::position_of;
 
     #[test]
     fn the_point_of_view_is_the_cameras_section_from_the_sections() {
@@ -434,6 +436,12 @@ mod tests {
         assert_eq!(key_a, key_b);
         assert_ne!(key_a, key_other_y);
         assert_ne!(key_a, key_low);
+        // The same surface merged: its height comes from its vertices.
+        let height = position_of(position_code(14.888_889).unwrap());
+        assert_ne!(height, 14.888_889);
+        let merged = [[2.0, height, 2.0], [6.0, height, 2.0]];
+        let single_merged = single_plane_side(&merged, &[up, up]);
+        assert_eq!(coplanar_key([1, 3, 0], single_merged, &merged), key_a);
         assert_eq!(coplanar_key([0, 3, 0], Some(SIDE_FRONT), &water_b), None);
         assert_eq!(coplanar_key([0, 3, 0], None, &water_b), None);
     }
