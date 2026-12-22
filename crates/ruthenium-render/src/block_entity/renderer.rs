@@ -3702,6 +3702,9 @@ struct CachedDroppedItem {
     highest: [f32; 3],
     places: [[f32; 3]; 5],
     place_count: u8,
+    /// The points of its model that can be its lowest as it tumbles
+    /// ([`BlockEntityRenderer::ground_outline`]).
+    outline: Box<[[f32; 3]]>,
     block_animated: u128,
     parts: Vec<CachedHeldPart>,
 }

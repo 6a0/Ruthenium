@@ -1512,7 +1512,7 @@ impl BlockEntityRenderer {
                                 tumble::Shape::Flat
                             };
                             let turn = self.item_physics_turn(e, *bob, shape, clock);
-                            let outline = self.ground_outline(shape);
+                            let outline = &self.cached_dropped_items[&e.id].outline;
                             item_tumbled(base, turn, (lowest, highest), outline, places_slice)
                         } else {
                             item_lying(base, age, *bob, lowest[1])
@@ -1542,12 +1542,12 @@ impl BlockEntityRenderer {
                             count += 1;
                         });
                         let places_slice = &places[..count];
+                        let shape = if depth > FLAT {
+                            tumble::Shape::Thick
+                        } else {
+                            tumble::Shape::Flat
+                        };
                         let lying = if self.item_physics {
-                            let shape = if depth > FLAT {
-                                tumble::Shape::Thick
-                            } else {
-                                tumble::Shape::Flat
-                            };
                             let turn = self.item_physics_turn(e, *bob, shape, clock);
                             let outline = self.ground_outline(shape);
                             item_tumbled(base, turn, (lowest, highest), outline, places_slice)
@@ -1636,6 +1636,7 @@ impl BlockEntityRenderer {
                                         highest,
                                         places,
                                         place_count: count as u8,
+                                        outline: self.ground_outline(shape).into(),
                                         block_animated,
                                         parts,
                                     },
