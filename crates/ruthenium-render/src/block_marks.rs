@@ -253,9 +253,9 @@ impl BlockMarks {
         pictures: &[SkyImage],
     ) -> Result<[Option<TextureId>; STAGES], ruthenium_gpu::Error> {
         let mut stages = [None; STAGES];
-        // On a table of few slots (the fixed one) the stages are one picture, one under
-        // the other, if they can be: nine slots less ([`sheet_v`]).
-        let few_slots = textures.path() == ruthenium_gpu::TextureTablePath::Fixed;
+        // On a table of few slots the stages are one picture, one under the other, if they
+        // can be: nine slots less ([`sheet_v`]).
+        let few_slots = textures.few_slots();
         let all: Vec<&SkyImage> = pictures.iter().collect();
         let sheet = (few_slots && all.len() == STAGES)
             .then(|| crate::sky::sheet_of(&all, 1, textures.max_dimension()))

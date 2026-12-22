@@ -4130,6 +4130,9 @@ pub(crate) struct BlockEntityRenderer {
     split_model_textures: bool,
     /// Whether the texture table is the fixed one (`TextureTablePath::Fixed`).
     fixed_table: bool,
+    /// Whether the texture table has few slots (`TextureTable::few_slots`): pictures are
+    /// made when they are first drawn.
+    few_slots: bool,
     /// The fixed table's last slots were kept back from a picture made on demand: said once.
     kept_back_said: bool,
     /// Low quality tier: skip second-pass back-faces on worn armour (`ModelCutoutBacks`).
@@ -4273,13 +4276,13 @@ pub(crate) struct Pictures {
     shadow: Option<TextureId>,
     glints: [Option<TextureId>; 2],
     banner_base_opaque: bool,
-    /// On the fixed texture table, whose slots are few: none of the pictures below
-    /// `textures/entity` was made. Each is made when it is first wanted, as a mob's is
+    /// On a texture table of few slots (`TextureTable::few_slots`): none of the pictures
+    /// below `textures/entity` was made. Each is made when it is first wanted, as a mob's is
     /// ([`BlockEntityRenderer::place_core_picture`]).
     on_demand: bool,
 }
 
-/// Slots of the fixed texture table that pictures made on demand leave free: a resource
+/// Slots of a small texture table that pictures made on demand leave free: a resource
 /// reload makes about seventeen textures before the old ones go, and a screen a few.
 pub(crate) const KEPT_BACK: u32 = 24;
 
@@ -4388,7 +4391,7 @@ fn model_texture_opaque(models: &ModelSet, model: Model, image: &SkyImage) -> bo
 /// A full upload ring or texture table is an error (see [`Made::picture`]), with the
 /// textures made so far in `made`.
 ///
-/// On the fixed texture table only the shadow's and the glints' are made here
+/// On a texture table of few slots only the shadow's and the glints' are made here
 /// ([`Pictures::on_demand`]): a world at rest took 116 of its 128 slots otherwise, most
 /// of them for chests, shulker boxes, heads and default skins that nothing showed.
 pub(crate) fn make_pictures(
@@ -4401,7 +4404,7 @@ pub(crate) fn make_pictures(
     let mut armour_alphas: FastMap<TextureId, ArmourTextureAlpha> = FastMap::default();
     let mut skin_alphas: FastMap<String, SkinAlpha> = FastMap::default();
     let mut images_by_path: FastMap<&str, &SkyImage> = FastMap::default();
-    let on_demand = textures.path() == ruthenium_gpu::TextureTablePath::Fixed;
+    let on_demand = textures.few_slots();
     let eager: &[(String, SkyImage)] = if on_demand { &[] } else { &assets.textures };
     for (path, i) in eager {
         if let Some(id) = made.picture(textures, uploads, Some(i))? {
@@ -4551,6 +4554,7 @@ impl BlockEntityRenderer {
         // On the fixed texture table a draw of mixed textures is drawn instance by
         // instance, so there too the textures are kept apart wherever they can be.
         let fixed_table = gpu.caps().texture_table == ruthenium_gpu::TextureTablePath::Fixed;
+        let few_slots = textures.few_slots();
         let split_model_textures =
             gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU || fixed_table;
         let mob_cache = mobs::MobLayerCache::new(&assets.models);
@@ -4584,7 +4588,7 @@ impl BlockEntityRenderer {
             item_heads: FastMap::default(),
             skins: {
                 let mut skins = Skins::new(p.default_skins);
-                if fixed_table {
+                if few_slots {
                     // A third of the table at most: a crowd's skins leave room for the
                     // rest (a lobby's world, HUD and menus took 44 of 128 slots).
                     skins.set_budget(gpu.caps().texture_slots as usize / 3);
@@ -4694,6 +4698,7 @@ impl BlockEntityRenderer {
             indirect,
             split_model_textures,
             fixed_table,
+            few_slots,
             kept_back_said: false,
             cull_model_backs: false,
             indirect_cmds: Vec::new(),
@@ -5143,7 +5148,7 @@ impl BlockEntityRenderer {
     /// banner's cloth) that the fixed texture table left unmade, and notes that what is
     /// gathered now is without it.
     fn want_core_picture(&self, path: &str) {
-        if self.fixed_table && self.queue_lazy_texture(path) {
+        if self.few_slots && self.queue_lazy_texture(path) {
             self.note_unsettled();
         }
     }
@@ -5153,7 +5158,7 @@ impl BlockEntityRenderer {
     /// made yet is asked for.
     fn chest_picture(&self, chest: Chest, row: usize, half: usize) -> Option<(TextureId, bool)> {
         let made = self.chests[chest_index(chest)][row][half];
-        if made.is_none() && self.fixed_table {
+        if made.is_none() && self.few_slots {
             self.want_core_picture(&chest_picture_path(chest, row, half));
         }
         made
@@ -5162,7 +5167,7 @@ impl BlockEntityRenderer {
     /// The picture of a shulker box (0: undyed, then by [`DYES`]), as [`Self::chest_picture`].
     fn shulker_picture(&self, i: usize) -> Option<(TextureId, bool)> {
         let made = self.shulkers[i];
-        if made.is_none() && self.fixed_table {
+        if made.is_none() && self.few_slots {
             self.want_core_picture(&shulker_picture_path(i));
         }
         made
@@ -5171,7 +5176,7 @@ impl BlockEntityRenderer {
     /// The picture of a head (by [`SKULLS`]), as [`Self::chest_picture`].
     fn skull_picture(&self, i: usize) -> Option<(TextureId, bool)> {
         let made = self.skulls[i];
-        if made.is_none() && self.fixed_table {
+        if made.is_none() && self.few_slots {
             self.want_core_picture(skull_texture(SKULLS[i]));
         }
         made
@@ -5237,7 +5242,7 @@ impl BlockEntityRenderer {
         self.skins.stage(textures, uploads);
         // On the fixed table a default skin is made when a player first wears it.
         let mut wanted_skins = self.skins.take_wanted_defaults();
-        while self.fixed_table && wanted_skins != 0 {
+        while self.few_slots && wanted_skins != 0 {
             let i = wanted_skins.trailing_zeros() as usize;
             wanted_skins &= wanted_skins - 1;
             self.queue_lazy_texture(&default_path(i));
@@ -5277,7 +5282,7 @@ impl BlockEntityRenderer {
             // menu's backdrop, a container's background or a world's new textures. The
             // default skins are not kept waiting: a player is drawn in one until its
             // own is there.
-            if self.fixed_table && textures.spare() < KEPT_BACK && !path.starts_with("player/") {
+            if self.few_slots && textures.spare() < KEPT_BACK && !path.starts_with("player/") {
                 if !std::mem::replace(&mut self.kept_back_said, true) {
                     eprintln!(
                         "[render] the texture table has {} slots left: pictures made on demand wait ({path})",
@@ -5314,7 +5319,7 @@ impl BlockEntityRenderer {
                         );
                     }
                     self.note_strip(&path, id, i.width, i.height);
-                    if self.fixed_table {
+                    if self.few_slots {
                         self.place_core_picture(&path, id, &i);
                     }
                     self.textures.insert(path, id);

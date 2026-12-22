@@ -789,14 +789,14 @@ impl SkyPictures {
         uploads: &mut UploadRing,
         images: &SkyImages,
     ) -> Result<SkyPictures, Error> {
-        let few_slots = textures.path() == ruthenium_gpu::TextureTablePath::Fixed;
+        let few_slots = textures.few_slots();
         let largest = textures.max_dimension();
         let mut picture =
             |image: &Option<SkyImage>| made.picture(textures, uploads, image.as_ref());
         let sun = picture(&images.sun)?;
         let mut moon = [None; 8];
-        // On a table of few slots (the fixed one) the phases are one picture, if they
-        // can be: eight slots less in every world, and in what a reload makes anew.
+        // On a table of few slots the phases are one picture, if they can be: eight slots
+        // less in every world, and in what a reload makes anew.
         let phases: Vec<&SkyImage> = images.moon.iter().flatten().collect();
         let sheet = (few_slots && phases.len() == moon.len())
             .then(|| sheet_of(&phases, MOON_SHEET[0], largest))

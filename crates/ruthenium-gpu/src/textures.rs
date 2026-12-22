@@ -68,6 +68,14 @@ const WRITE_BATCH: usize = 256;
 /// the post effects' chains).
 const MAX_HIDDEN_TARGETS: u32 = 64;
 
+/// A table of fewer slots than this is short of them ([`TextureTable::few_slots`]): a world
+/// that shares none takes about a hundred, and twice that while it is reloaded.
+const ROOMY: u32 = 512;
+
+fn few_slots(path: TextureTablePath, capacity: u32) -> bool {
+    path == TextureTablePath::Fixed || capacity < ROOMY
+}
+
 /// Side of the missing texture, in texels, and its two colours (RGBA8).
 const MISSING_SIZE: u32 = 16;
 const MISSING_COLORS: [[u8; 4]; 2] = [[0xF8, 0x00, 0xF8, 0xFF], [0x00, 0x00, 0x00, 0xFF]];
@@ -678,6 +686,12 @@ impl TextureTable {
     /// The kind of descriptor set the table is made of.
     pub fn path(&self) -> TextureTablePath {
         self.path
+    }
+
+    /// Whether the table's slots are few, whatever kind it is of: what can share a slot
+    /// does then, and pictures are made only when they are drawn.
+    pub fn few_slots(&self) -> bool {
+        few_slots(self.path, self.capacity())
     }
 
     /// How full the table is and has been.
@@ -1557,6 +1571,18 @@ fn missing_pixels() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Few slots are few whatever made the table so: a small table of update-after-bind
+    /// or ordinary sets shares them as the fixed one does.
+    #[test]
+    fn a_small_table_of_any_kind_has_few_slots() {
+        use TextureTablePath::{Fixed, Ordinary, UpdateAfterBind};
+        for path in [Fixed, Ordinary, UpdateAfterBind] {
+            assert!(few_slots(path, 128) && few_slots(path, 256), "{path:?}");
+        }
+        assert!(few_slots(Fixed, 1024));
+        assert!(!few_slots(Ordinary, 1024) && !few_slots(UpdateAfterBind, 1024));
+    }
 
     #[test]
     fn slots_skip_the_missing_texture_and_are_reused() {
