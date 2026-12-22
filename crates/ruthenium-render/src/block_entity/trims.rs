@@ -85,6 +85,8 @@ pub(crate) struct TrimCache<K, T> {
     kept_texels: usize,
     wanted: Vec<K>,
     uses: u64,
+    /// The uses there were when [`Self::watch`] was called.
+    watched: u64,
     gone: Vec<T>,
     /// Incremented whenever an entry is evicted or the cache is cleared so pointer-keyed
     /// callers can safely cache resolved `TextureId`s while under capacity.
@@ -98,6 +100,7 @@ impl<K, T> Default for TrimCache<K, T> {
             kept_texels: 0,
             wanted: Vec::new(),
             uses: 0,
+            watched: 0,
             gone: Vec::new(),
             revision: 0,
         }
@@ -184,6 +187,41 @@ impl<K: Clone + Eq + Hash, T: Copy> TrimCache<K, T> {
         }
     }
 
+    /// From now on it is noted which trims are drawn, for [`Self::let_go_unwatched`]:
+    /// whoever remembers a trim's texture has to ask for it again.
+    pub fn watch(&mut self) {
+        self.watched = self.uses;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Lets go of the trims not drawn since [`Self::watch`], and says how many.
+    pub fn let_go_unwatched(&mut self) -> usize {
+        let watched = self.watched;
+        self.let_go(|_, used| used <= watched)
+    }
+
+    /// Lets go of the trims that `goes` says by their texture and last use, and says how
+    /// many.
+    pub fn let_go(&mut self, goes: impl Fn(Option<T>, u64) -> bool) -> usize {
+        let before = self.kept.len();
+        let (gone, texels) = (&mut self.gone, &mut self.kept_texels);
+        self.kept.retain(|_, (texture, used, size)| {
+            if !goes(*texture, *used) {
+                return true;
+            }
+            gone.extend(texture.take());
+            *texels -= *size;
+            false
+        });
+        let let_go = before - self.kept.len();
+        if let_go > 0 {
+            let kept = &self.kept;
+            self.wanted.retain(|k| kept.contains_key(k));
+            self.revision = self.revision.wrapping_add(1);
+        }
+        let_go
+    }
+
     /// The textures let go of since the last call, to destroy.
     pub fn take_gone(&mut self) -> Vec<T> {
         std::mem::take(&mut self.gone)
@@ -237,6 +275,38 @@ mod tests {
         let make = c.take_wanted(|_| 1);
         c.clear();
         assert_eq!(c.made(&make[0], Some(7)), Some(7));
+    }
+
+    /// The trims not drawn while they are watched go, made or not.
+    #[test]
+    fn trims_nobody_draws_go_when_watched() {
+        let mut c: TrimCache<usize, u32> = TrimCache::default();
+        for k in 0..4 {
+            c.get(&k, 10);
+        }
+        for k in c.take_wanted(|_| 1) {
+            c.made(&k, Some(k as u32 + 100));
+        }
+        c.get(&4, 10);
+        c.get(&5, 10);
+        let before = c.revision();
+        c.watch();
+        assert_ne!(
+            c.revision(),
+            before,
+            "what is remembered is asked for again"
+        );
+        c.get(&1, 10);
+        c.get(&4, 10);
+        assert_eq!(c.let_go_unwatched(), 4);
+        let mut gone = c.take_gone();
+        gone.sort_unstable();
+        assert_eq!(gone, [100, 102, 103]);
+        assert_eq!(c.kept_texels, 20);
+        assert_eq!(c.take_wanted(|_| 1), [4]);
+        assert_eq!(c.get(&1, 10), Some(101));
+        assert_eq!(c.let_go(|texture, _| texture == Some(101)), 1);
+        assert_eq!((c.take_gone(), c.kept.len()), (vec![101], 1));
     }
 
     /// Pictures and palettes past the caps are not coloured.

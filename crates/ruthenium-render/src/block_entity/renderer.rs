@@ -47,7 +47,7 @@ use super::nametag;
 use super::place::{self, Chest, DYES, Kind};
 use super::shadow::{self, Ground, Piece};
 use super::sign::{self, GLYPH_WORDS, GlyphPages, SignText};
-use super::skins::{LoadedSkin, Look, SkinAlpha, Skins, default_path};
+use super::skins::{self, LoadedSkin, Look, SkinAlpha, Skins, default_path};
 use super::trims::{Colouring, TRIM_TEXELS_PER_FRAME, TrimCache, trim_allowed};
 use super::tumble;
 use crate::Made;
@@ -67,6 +67,7 @@ mod mob_anims;
 mod mobs;
 mod outline;
 mod portal;
+mod room;
 mod special_blocks;
 mod spit_bullet;
 mod vehicles;
@@ -4041,6 +4042,9 @@ pub(crate) struct BlockEntityRenderer {
     trims: TrimCache<TrimKey, TextureId>,
     /// A trim too large to colour in one frame, being coloured a share a frame.
     trim_colouring: Option<Colouring<TrimKey>>,
+    /// The trims put on the GPU by the last frame: a cell that is written again shows its
+    /// old picture in the frame that writes it, so they are drawn from the next one.
+    trims_put: Vec<(TrimKey, TextureId)>,
     /// Pre-analyzed per-piece/per-limb alpha summaries for armour and trim textures.
     armour_alphas: FastMap<TextureId, ArmourTextureAlpha>,
     /// The pictures of each equipment asset's layers, on the body and on the legs, once
@@ -4131,9 +4135,10 @@ pub(crate) struct BlockEntityRenderer {
     /// Whether the texture table is the fixed one (`TextureTablePath::Fixed`).
     fixed_table: bool,
     /// Whether the texture table has few slots (`TextureTable::few_slots`): pictures are
-    /// made when they are first drawn.
+    /// made when they are first drawn, and go again ([`room`]).
     few_slots: bool,
-    /// The fixed table's last slots were kept back from a picture made on demand: said once.
+    room: room::Room,
+    /// A small table's last slots were kept back from a picture made on demand: said once.
     kept_back_said: bool,
     /// Low quality tier: skip second-pass back-faces on worn armour (`ModelCutoutBacks`).
     cull_model_backs: bool,
@@ -4642,6 +4647,7 @@ impl BlockEntityRenderer {
                 .collect(),
             trims: TrimCache::default(),
             trim_colouring: None,
+            trims_put: Vec::new(),
             armour_alphas,
             worn_pictures: [FastMap::default(), FastMap::default()],
             worn_assets: FastMap::default(),
@@ -4699,6 +4705,7 @@ impl BlockEntityRenderer {
             split_model_textures,
             fixed_table,
             few_slots,
+            room: room::Room::default(),
             kept_back_said: false,
             cull_model_backs: false,
             indirect_cmds: Vec::new(),
@@ -4931,7 +4938,9 @@ impl BlockEntityRenderer {
         gone.extend(self.glint_pictures.iter_mut().filter_map(Option::take));
         gone.extend(self.item_atlas.take());
         gone.extend(self.painting_atlas.take());
-        gone.extend(self.trims.clear());
+        let mut trims = self.trims.clear();
+        trims.extend(self.trims_put.drain(..).map(|(_, id)| id));
+        self.drop_trims(textures, trims);
         self.trim_colouring = None;
         for worn in &mut self.worn_pictures {
             gone.extend(worn.drain().flat_map(|(_, layers)| layers).flatten());
@@ -4968,6 +4977,8 @@ impl BlockEntityRenderer {
         self.skins.forget_patched();
         self.textures = p.ids;
         self.armour_alphas = p.armour_alphas;
+        self.wind_frames.clear();
+        self.kept_back_said = false;
         self.banner_pictures = None;
         self.banner_base_opaque = p.banner_base_opaque;
         self.held_assets_rev = self.held_assets_rev.wrapping_add(1);
@@ -5073,25 +5084,19 @@ impl BlockEntityRenderer {
         self.runs.clear();
     }
 
-    /// Lets go of textures that are made again when next wanted (the skins and capes
-    /// that are textures of their own), to make room in a full texture table, and says
-    /// how many.
-    pub(crate) fn make_room(&mut self, textures: &mut TextureTable) -> usize {
-        self.skins.let_go(textures)
-    }
-
     /// Development: [`Skins::set_page_cells`].
     pub(crate) fn set_skin_page_cells(&mut self, cells: u32) {
         self.skins.set_page_cells(cells);
     }
 
     /// What the pictures made when first wanted are of, for a census of a full table:
-    /// their paths below `textures/entity`, and how many skins and capes share pages.
+    /// their paths below `textures/entity`, and how many skins, capes and trims share
+    /// pages.
     pub(crate) fn pictures_census(&self) -> String {
         let mut paths: Vec<&str> = self.textures.keys().map(String::as_str).collect();
         paths.sort_unstable();
         format!(
-            "{} skins and capes in {} pages; entity pictures: {}",
+            "{} skins, capes and trims in {} pages; entity pictures: {}",
             self.skins.cells_taken(),
             self.skins.pages(),
             paths.join(", ")
@@ -5145,8 +5150,8 @@ impl BlockEntityRenderer {
     }
 
     /// Asks for a picture of the core set (a chest's, a shulker box's, a head's, a
-    /// banner's cloth) that the fixed texture table left unmade, and notes that what is
-    /// gathered now is without it.
+    /// banner's cloth) that a texture table of few slots left unmade, and notes that what
+    /// is gathered now is without it.
     fn want_core_picture(&self, path: &str) {
         if self.few_slots && self.queue_lazy_texture(path) {
             self.note_unsettled();
@@ -5154,11 +5159,13 @@ impl BlockEntityRenderer {
     }
 
     /// The picture of a chest's half (by [`HALVES`]) in a row of [`ChestTextures`] (1:
-    /// Christmas), and whether it is opaque on its model. One the fixed table has not
-    /// made yet is asked for.
+    /// Christmas), and whether it is opaque on its model. One a small table has not made
+    /// yet is asked for.
     fn chest_picture(&self, chest: Chest, row: usize, half: usize) -> Option<(TextureId, bool)> {
         let made = self.chests[chest_index(chest)][row][half];
-        if made.is_none() && self.few_slots {
+        if let Some((id, _)) = made {
+            self.room.note(id);
+        } else {
             self.want_core_picture(&chest_picture_path(chest, row, half));
         }
         made
@@ -5167,7 +5174,9 @@ impl BlockEntityRenderer {
     /// The picture of a shulker box (0: undyed, then by [`DYES`]), as [`Self::chest_picture`].
     fn shulker_picture(&self, i: usize) -> Option<(TextureId, bool)> {
         let made = self.shulkers[i];
-        if made.is_none() && self.few_slots {
+        if let Some((id, _)) = made {
+            self.room.note(id);
+        } else {
             self.want_core_picture(&shulker_picture_path(i));
         }
         made
@@ -5176,10 +5185,19 @@ impl BlockEntityRenderer {
     /// The picture of a head (by [`SKULLS`]), as [`Self::chest_picture`].
     fn skull_picture(&self, i: usize) -> Option<(TextureId, bool)> {
         let made = self.skulls[i];
-        if made.is_none() && self.few_slots {
+        if let Some((id, _)) = made {
+            self.room.note(id);
+        } else {
             self.want_core_picture(skull_texture(SKULLS[i]));
         }
         made
+    }
+
+    /// The picture made for a path below `textures/entity`, if it is.
+    fn picture(&self, path: &str) -> Option<TextureId> {
+        let id = *self.textures.get(path)?;
+        self.room.note(id);
+        Some(id)
     }
 
     /// The two pictures of a banner's cloth, looked up once until a picture arrives.
@@ -5188,7 +5206,7 @@ impl BlockEntityRenderer {
             return found;
         }
         let found = ["banner/banner_base", "banner/base"].map(|path| {
-            let id = self.textures.get(path).copied();
+            let id = self.picture(path);
             if id.is_none() {
                 self.want_core_picture(path);
             }
@@ -5198,7 +5216,7 @@ impl BlockEntityRenderer {
         found
     }
 
-    /// Puts a picture the fixed table made when it was first wanted where
+    /// Puts a picture a small table made when it was first wanted where
     /// [`make_pictures`] puts it on the other tables: among the chests', the shulker
     /// boxes', the heads' or the default skins', with what is read from its texels there.
     /// (One picture can be several of them: a default skin is the player head's too.)
@@ -5217,11 +5235,46 @@ impl BlockEntityRenderer {
                 self.skulls[i] = Some((id, opaque));
             }
         }
-        if path.starts_with("player/") {
+        // (A default skin that goes in a cell has one: [`Self::stage_default_skin`].)
+        if path.starts_with("player/") && !skins::goes_in_a_cell(image.width, image.height) {
             let alpha = SkinAlpha::analyze(image);
             for i in (0..DEFAULT_SKINS).filter(|&i| default_path(i) == path) {
                 self.skins.set_default(i, id, alpha);
             }
+        }
+    }
+
+    /// Makes default skin `i` ([`default_path`]), as a cell of the skins' pages; one of
+    /// another size than the game's is made as a mob's picture is.
+    fn stage_default_skin(
+        &mut self,
+        i: usize,
+        textures: &mut TextureTable,
+        uploads: &mut UploadRing,
+    ) {
+        let path = default_path(i);
+        if !self.mob_textures_waiting.contains_key(&path)
+            && !self.mob_textures_missing.contains(&path)
+            && let Some(resources) = &self.resources
+            && let Some(image) =
+                entity_picture(resources, &path, self.gpu.caps().max_image_dimension_2d)
+        {
+            self.mob_textures_waiting.insert(path.clone(), image);
+        }
+        let put = self.mob_textures_waiting.get(&path).is_some_and(|image| {
+            image.rgba.len() == image.width as usize * image.height as usize * 4
+                && self.skins.put_default(textures, uploads, i, image)
+        });
+        if !put {
+            self.queue_lazy_texture(&path);
+        }
+    }
+
+    /// Destroys the textures of trims that were let go of, or gives their cells back.
+    fn drop_trims(&mut self, textures: &mut TextureTable, trims: Vec<TextureId>) {
+        for id in trims {
+            self.armour_alphas.remove(&id);
+            self.skins.let_go_picture(textures, id);
         }
     }
 
@@ -5238,18 +5291,21 @@ impl BlockEntityRenderer {
         if self.items_short && self.items_clock.wrapping_sub(self.items_swept) >= ITEM_IDLE_FRAMES {
             self.make_item_room(uploads);
         }
+        self.watch_pictures(textures);
         self.pages.stage(textures, uploads);
         self.skins.stage(textures, uploads);
-        // On the fixed table a default skin is made when a player first wears it.
+        if self.skins.waiting() && textures.spare() == 0 {
+            self.room.want();
+        }
+        // On a table of few slots a default skin is made when a player first wears it.
         let mut wanted_skins = self.skins.take_wanted_defaults();
-        while self.few_slots && wanted_skins != 0 {
+        while self.few_slots && !self.room.held() && wanted_skins != 0 {
             let i = wanted_skins.trailing_zeros() as usize;
             wanted_skins &= wanted_skins - 1;
-            self.queue_lazy_texture(&default_path(i));
+            self.stage_default_skin(i, textures, uploads);
         }
-        for id in self.trims.take_gone() {
-            textures.destroy(id);
-        }
+        let trims = self.trims.take_gone();
+        self.drop_trims(textures, trims);
         self.stage_trims(textures, uploads);
         // Lazy entity/equipment/pattern textures are decoded & uploaded on first sight,
         // capped per frame to avoid multi-ms `vkCreateImage` spikes during crowded spawns.
@@ -5265,7 +5321,32 @@ impl BlockEntityRenderer {
                 retry_mobs.push(path);
                 continue;
             }
-            let image = self.mob_textures_waiting.remove(&path).or_else(|| {
+            // On a small table the last slots are kept for what a screen or a reload
+            // cannot do without: a mob's picture waits (the mob undrawn), until those that
+            // nothing draws any more have gone, rather than a menu's backdrop, a
+            // container's background or a world's new textures. The default skins are not
+            // kept waiting: a player is drawn in one until its own is there.
+            let low = self.few_slots && textures.spare() < KEPT_BACK;
+            if self.room.held() || (low && !path.starts_with("player/")) {
+                if low {
+                    self.room.want();
+                    if !std::mem::replace(&mut self.kept_back_said, true) {
+                        eprintln!(
+                            "[render] the texture table has {} slots left: pictures made on demand wait ({path})",
+                            textures.spare()
+                        );
+                    }
+                }
+                retry_mobs.push(path);
+                continue;
+            }
+            // (On a small table the picture stays here too: its texture may go again.)
+            let image = if self.few_slots {
+                self.mob_textures_waiting.get(&path).cloned()
+            } else {
+                self.mob_textures_waiting.remove(&path)
+            };
+            let image = image.or_else(|| {
                 let resources = self.resources.as_ref()?;
                 entity_picture(resources, &path, self.gpu.caps().max_image_dimension_2d)
             });
@@ -5275,22 +5356,6 @@ impl BlockEntityRenderer {
             };
             if i.rgba.is_empty() || i.rgba.len() != i.width as usize * i.height as usize * 4 {
                 self.mob_textures_missing.insert(path);
-                continue;
-            }
-            // On the fixed table the last slots are kept for what a screen or a reload
-            // cannot do without: a mob's picture waits (the mob undrawn) rather than a
-            // menu's backdrop, a container's background or a world's new textures. The
-            // default skins are not kept waiting: a player is drawn in one until its
-            // own is there.
-            if self.few_slots && textures.spare() < KEPT_BACK && !path.starts_with("player/") {
-                if !std::mem::replace(&mut self.kept_back_said, true) {
-                    eprintln!(
-                        "[render] the texture table has {} slots left: pictures made on demand wait ({path})",
-                        textures.spare()
-                    );
-                }
-                self.mob_textures_waiting.insert(path.clone(), i);
-                retry_mobs.push(path);
                 continue;
             }
             match textures.create_with(
@@ -5337,6 +5402,9 @@ impl BlockEntityRenderer {
                     mobs_created += 1;
                 }
                 Err(e) if e.try_again() => {
+                    if textures.spare() == 0 {
+                        self.room.want();
+                    }
                     self.mob_textures_waiting.insert(path.clone(), i);
                     retry_mobs.push(path);
                 }
@@ -9273,7 +9341,7 @@ impl BlockEntityRenderer {
                         .iter()
                         .map(|l| {
                             let path = equipment::under(dir, &l.texture);
-                            let texture = self.textures.get(&path).copied();
+                            let texture = self.picture(&path);
                             if texture.is_none() {
                                 self.queue_lazy_texture(&path);
                             }
@@ -10731,7 +10799,7 @@ impl BlockEntityRenderer {
             self.banner_layers.extend_from_slice(&p.layers);
             return;
         }
-        let textures = &self.textures;
+        let (textures, room) = (&self.textures, &self.room);
         let waiting = &self.mob_textures_waiting;
         let missing = &self.mob_textures_missing;
         let has_res = self.resources.is_some();
@@ -10759,6 +10827,7 @@ impl BlockEntityRenderer {
                             }
                             return None;
                         };
+                        room.note(texture);
                         Some((texture, record_colour(DYE_COLOURS[usize::from(dye)])))
                     })
                     .collect()
@@ -11066,7 +11135,7 @@ impl BlockEntityRenderer {
                         .iter()
                         .map(|l| {
                             let path = equipment::under(dir, &l.texture);
-                            let texture = self.textures.get(&path).copied();
+                            let texture = self.picture(&path);
                             if texture.is_none() {
                                 self.queue_lazy_texture(&path);
                             }
@@ -12117,6 +12186,15 @@ impl BlockEntityRenderer {
     /// Colours the trims asked for, at most [`TRIM_TEXELS_PER_FRAME`] texels a frame (a
     /// larger one over several frames, the others waiting), and stages their textures.
     fn stage_trims(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {
+        let mut put = std::mem::take(&mut self.trims_put);
+        for (key, id) in put.drain(..) {
+            let gone = self.trims.made(&key, Some(id));
+            self.drop_trims(textures, Vec::from_iter(gone));
+        }
+        self.trims_put = put;
+        if self.room.held() {
+            return;
+        }
         // A large one under way goes on, and takes the frame's share.
         if let Some(c) = &mut self.trim_colouring {
             let done = match self.trim_bases.get(&c.key.0) {
@@ -12149,11 +12227,20 @@ impl BlockEntityRenderer {
                 return;
             }
             let Some((width, height, mapping)) = self.trim_source(&key) else {
-                if let Some(id) = self.trims.made(&key, None) {
-                    textures.destroy(id);
-                }
+                let gone = self.trims.made(&key, None);
+                self.drop_trims(textures, Vec::from_iter(gone));
                 continue;
             };
+            // One that needs a slot of its own leaves a small table's last ones, as a
+            // mob's picture does.
+            if self.few_slots
+                && textures.spare() < KEPT_BACK
+                && !skins::goes_in_a_cell(width, height)
+            {
+                self.room.want();
+                self.trims.again(&key);
+                continue;
+            }
             let mut c = Colouring::new(key, width, height, mapping);
             let Some((image, _)) = self.trim_bases.get(&c.key.0) else {
                 continue;
@@ -12188,17 +12275,18 @@ impl BlockEntityRenderer {
     ) {
         let alpha = (!rgba.is_empty())
             .then(|| ArmourTextureAlpha::analyze(&self.models, width, height, &rgba));
-        let desc = TextureDesc::rgba8(width, height);
         let made = if rgba.is_empty() {
             Ok(None)
         } else if rgba.len() <= TRIM_TEXELS_PER_FRAME * 4 {
-            textures
-                .create_with(uploads, desc, &[&rgba], Arrival::NextFrame)
-                .map(Some)
-                .map_err(|e| matches!(e, Error::Upload(u) if u.try_again()))
+            let image = SkyImage {
+                width,
+                height,
+                rgba,
+            };
+            self.skins.put_trim(textures, uploads, &image).map(Some)
         } else {
             // In tiles, from the coloured picture itself (no copy of it).
-            match textures.create(desc) {
+            match textures.create(TextureDesc::rgba8(width, height)) {
                 Ok(id) => match textures.stream(uploads, id, vec![rgba]) {
                     Ok(()) => Ok(Some(id)),
                     Err(e) => {
@@ -12206,25 +12294,23 @@ impl BlockEntityRenderer {
                         Err(e.try_again())
                     }
                 },
-                Err(e) => Err(matches!(e, Error::Upload(u) if u.try_again())),
+                Err(e) => Err(e.try_again()),
             }
         };
+        if made == Err(true) && textures.spare() == 0 {
+            self.room.want();
+        }
         match made {
-            Ok(texture) => {
-                if let (Some(tex), Some(a)) = (texture, alpha) {
-                    self.armour_alphas.insert(tex, a);
+            Ok(Some(id)) => {
+                if let Some(a) = alpha {
+                    self.armour_alphas.insert(id, a);
                 }
-                if let Some(id) = self.trims.made(key, texture) {
-                    self.armour_alphas.remove(&id);
-                    textures.destroy(id);
-                }
+                self.trims_put.push((key.clone(), id));
             }
             Err(true) => self.trims.again(key),
-            Err(false) => {
-                if let Some(id) = self.trims.made(key, None) {
-                    self.armour_alphas.remove(&id);
-                    textures.destroy(id);
-                }
+            Ok(None) | Err(false) => {
+                let gone = self.trims.made(key, None);
+                self.drop_trims(textures, Vec::from_iter(gone));
             }
         }
     }

@@ -2294,7 +2294,7 @@ impl BlockEntityRenderer {
     /// Looks up a lazy entity/mob/equipment/pattern texture, queueing a GPU upload on
     /// first sight so unused textures consume zero `TextureTable` slots and VRAM.
     pub(super) fn mob_texture(&self, path: &str, textures: &TextureTable) -> Option<TextureId> {
-        if let Some(&id) = self.textures.get(path) {
+        if let Some(id) = self.picture(path) {
             let ready = textures.is_ready(id);
             if !ready {
                 self.note_unsettled();
@@ -4024,7 +4024,7 @@ impl BlockEntityRenderer {
                 .iter()
                 .map(|l| {
                     let path = equipment::under(dir, &l.texture);
-                    let id = self.textures.get(&path).copied();
+                    let id = self.picture(&path);
                     if id.is_none() {
                         self.queue_lazy_texture(&path);
                     }

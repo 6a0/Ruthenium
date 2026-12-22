@@ -1584,13 +1584,11 @@ impl Renderer {
                 // a second world's. What is made again when wanted makes room, and the
                 // next frames try again. (Whatever is on its way out already: a slot or
                 // two being freed are not the room of a world.)
-                if let ruthenium_gpu::Error::TextureTableFull { .. } = error
-                    && let Some(b) = &mut self.block_entities
-                {
-                    let gone = b.make_room(&mut self.textures);
+                if let ruthenium_gpu::Error::TextureTableFull { .. } = error {
+                    let gone = self.make_room();
                     if gone > 0 {
                         eprintln!(
-                            "[render] the texture table is full: {gone} skin textures let go of to make room for the world's new ones"
+                            "[render] the texture table is full: {gone} textures let go of to make room for the world's new ones"
                         );
                     }
                 }
@@ -1623,6 +1621,17 @@ impl Renderer {
             self.replace_rest(fresh, assets);
         }
         Ok(())
+    }
+
+    /// Lets go of textures that are made again when they are next drawn, to make room in a
+    /// full texture table, and says how many. Each cache that has such textures has a line
+    /// here.
+    fn make_room(&mut self) -> usize {
+        let mut gone = 0;
+        if let Some(b) = &mut self.block_entities {
+            gone += b.make_room(&mut self.textures);
+        }
+        gone
     }
 
     /// Makes every texture of a world's assets, the block atlas last (its levels are taken

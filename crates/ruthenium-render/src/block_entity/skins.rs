@@ -660,6 +660,11 @@ impl Skins {
         self.cells.pages.iter().map(|p| p.taken.count_ones()).sum()
     }
 
+    /// Whether something found waits to be put on the GPU.
+    pub fn waiting(&self) -> bool {
+        self.found
+    }
+
     #[inline]
     pub fn revision(&self) -> u64 {
         self.rev
@@ -696,6 +701,71 @@ impl Skins {
         self.old
             .extend(old.map(|(id, _)| id).filter(|id| id.is_cell()));
         self.invalidate_ptr_cache();
+    }
+
+    /// Puts a default skin's picture in a cell of a page, where it takes no slot of its
+    /// own. `false`: it is no picture for a cell, and has to be a texture
+    /// ([`Self::set_default`]). One there is no cell for now is wanted again by the next
+    /// look at it.
+    pub fn put_default(
+        &mut self,
+        textures: &mut TextureTable,
+        uploads: &mut UploadRing,
+        index: usize,
+        image: &SkyImage,
+    ) -> bool {
+        match self.put_picture(textures, uploads, image) {
+            None | Some(Err(Refused::Never)) => return false,
+            Some(Ok(id)) => self.set_default(index, id, SkinAlpha::analyze(image)),
+            Some(Err(_)) => {}
+        }
+        true
+    }
+
+    /// Default skins whose textures are destroyed: made again when next worn.
+    pub fn forget_defaults(&mut self, gone: &std::collections::HashSet<TextureId>) {
+        for d in &mut self.defaults {
+            if d.is_some_and(|(id, _)| gone.contains(&id)) {
+                *d = None;
+            }
+        }
+        self.invalidate_ptr_cache();
+    }
+
+    /// Puts another picture drawn on a model (a trim) in a cell of the pages, if it is of
+    /// a size that goes in one. Its owner lets go of it with [`Self::let_go_picture`].
+    fn put_picture(
+        &mut self,
+        textures: &mut TextureTable,
+        uploads: &mut UploadRing,
+        image: &SkyImage,
+    ) -> Option<Result<TextureId, Refused>> {
+        let half = Cells::fits(image)?;
+        let mut table = OnGpu { textures, uploads };
+        Some(self.cells.put(&mut table, image, half, self.frame))
+    }
+
+    /// Puts a trim's picture on the GPU, in a cell if it goes in one. `Err(true)`: not
+    /// now, a later frame may; `Err(false)`: never.
+    pub fn put_trim(
+        &mut self,
+        textures: &mut TextureTable,
+        uploads: &mut UploadRing,
+        image: &SkyImage,
+    ) -> Result<TextureId, bool> {
+        self.put_picture(textures, uploads, image)
+            .unwrap_or_else(|| {
+                let mut table = OnGpu { textures, uploads };
+                let (w, h) = (image.width, image.height);
+                Ok(table.make(w, h, &image.rgba, Arrival::NextFrame)?)
+            })
+            .map_err(|e| e != Refused::Never)
+    }
+
+    /// Lets go of a picture that [`Self::put_trim`] put on the GPU.
+    pub fn let_go_picture(&mut self, textures: &mut TextureTable, id: TextureId) {
+        self.cells
+            .release(id, self.frame, |id| textures.destroy(id));
     }
 
     /// The default skins that looks were asked with since the last call and that are
@@ -1487,7 +1557,7 @@ mod tests {
             frame(&mut s, &mut t, &small);
         }
         assert_eq!(frame(&mut s, &mut t, &small).0, small);
-        assert!(s.found, "the large ones wait for a slot");
+        assert!(s.waiting(), "the large ones wait for a slot");
         // The ones too large for the GPU are done with: shown as their default.
         let too_large = &s.entries[&Wanted(source(210))];
         assert!(matches!(too_large.state, State::Kept { body: None, .. }));
