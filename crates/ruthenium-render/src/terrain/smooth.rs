@@ -7,6 +7,9 @@
 //! it, for a face on the block's boundary), the two beside it that meet at the corner, and
 //! the one diagonally between those. A quad that covers only part of the face weighs the
 //! four corners' values by where its own corners lie.
+//!
+//! One rule is ours: what a place without light counts as at a corner ([`blend`]). The
+//! game's makes neighbouring faces disagree about the corner they share.
 
 use super::mesher::STEPS;
 
@@ -170,19 +173,31 @@ pub(crate) struct Lit {
     pub light: [[u8; 2]; 4],
 }
 
-/// `LightCoordsUtil.smoothBlend`: the mean of three places' light and the centre's, in
-/// sixteenths. Where the centre is lit over 2, a dark place counts as the centre, and
-/// one without sky light takes the centre's.
+/// The mean of the light of the four places at a corner, in sixteenths. Where one of them
+/// is lit over 2, a dark place (the inside of a block, mostly) counts as the dimmest lit
+/// one, and one without sky light takes the least sky light there is.
+///
+/// Not the game's rule: `LightCoordsUtil.smoothBlend` has the dark place count as the
+/// centre, which is another place for each of the faces that meet at the corner. Where a
+/// server sends light that jumps between neighbours (Hypixel's lobbies: 15 beside 6), the
+/// faces beside a solid block then get hard edges. Here the four places count alike, so
+/// all the faces at a corner give it the same light.
 fn blend(around: [Cell; 3], centre: Cell) -> [u8; 2] {
-    let lit = centre.sky > 2 || centre.block > 2;
-    let (mut block, mut sky) = (u32::from(centre.block), u32::from(centre.sky));
-    for c in around {
+    let places = [around[0], around[1], around[2], centre];
+    let lit = places.iter().any(|c| c.sky > 2 || c.block > 2);
+    let least = |of: fn(&Cell) -> u8, counts: fn(&Cell) -> bool| {
+        places.iter().filter(|c| counts(c)).map(of).min()
+    };
+    let least_block = least(|c| c.block, |c| c.block > 0 || c.sky > 0).unwrap_or(0);
+    let least_sky = least(|c| c.sky, |c| c.sky > 0).unwrap_or(0);
+    let (mut block, mut sky) = (0, 0);
+    for c in places {
         let (mut b, mut s) = (c.block, c.sky);
         if lit && s == 0 {
             if b == 0 {
-                b = centre.block;
+                b = least_block;
             }
-            s = centre.sky;
+            s = least_sky;
         }
         block += u32::from(b);
         sky += u32::from(s);
@@ -215,8 +230,21 @@ impl FaceLight {
     pub(crate) fn compute(
         cubic: bool,
         direction: usize,
+        cell: impl FnMut([i32; 3]) -> Cell,
+        is_permeable: impl FnMut([i32; 3]) -> bool,
+    ) -> FaceLight {
+        FaceLight::compute_with(cubic, direction, cell, is_permeable, blend)
+    }
+
+    /// [`FaceLight::compute`] with the rule that blends a corner's light: the tests put
+    /// the game's there to compare the rest with it.
+    #[inline]
+    fn compute_with(
+        cubic: bool,
+        direction: usize,
         mut cell: impl FnMut([i32; 3]) -> Cell,
         mut is_permeable: impl FnMut([i32; 3]) -> bool,
+        blend: impl Fn([Cell; 3], Cell) -> [u8; 2],
     ) -> FaceLight {
         let add = |a: [i32; 3], b: [i32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
         let ahead = STEPS[direction];
@@ -356,6 +384,26 @@ mod tests {
         [0.9, 0.9, 0.8, 0.8, 0.6, 0.6],
     ];
 
+    /// The game's own rule for a corner's light (`LightCoordsUtil.smoothBlend`), which
+    /// [`blend`] departs from: where the centre is lit over 2, a dark place counts as the
+    /// centre, and one without sky light takes the centre's.
+    fn game_blend(around: [Cell; 3], centre: Cell) -> [u8; 2] {
+        let lit = centre.sky > 2 || centre.block > 2;
+        let (mut block, mut sky) = (u32::from(centre.block), u32::from(centre.sky));
+        for c in around {
+            let (mut b, mut s) = (c.block, c.sky);
+            if lit && s == 0 {
+                if b == 0 {
+                    b = centre.block;
+                }
+                s = centre.sky;
+            }
+            block += u32::from(b);
+            sky += u32::from(s);
+        }
+        [(block * 4) as u8, (sky * 4) as u8]
+    }
+
     /// One made-up case: blocks and light in the 5 x 5 x 5 around a block, and a quad of
     /// it; what the vertices get.
     fn case(rng: &mut Rng) -> [u8; 12] {
@@ -441,29 +489,36 @@ mod tests {
             }
         }
         let face = Face::of(&p, direction, PALETTE[kinds[62]].0 & 16 != 0);
-        let lit = smooth(
+        let cell = |o: [i32; 3]| {
+            assert!(o.iter().all(|c| c.abs() <= 2), "read at {o:?}");
+            let i = (o[0] + 2 + 5 * (o[1] + 2) + 25 * (o[2] + 2)) as usize;
+            let (flags, emits) = PALETTE[kinds[i]];
+            let (block, sky) = light[i];
+            if flags & 8 != 0 {
+                Cell {
+                    block: 15,
+                    sky: 15,
+                    flags: flags & 7,
+                }
+            } else {
+                Cell {
+                    block: block.max(emits),
+                    sky,
+                    flags: flags & 7,
+                }
+            }
+        };
+        let lit = FaceLight::compute_with(
+            face.cubic,
+            direction,
+            cell,
+            |o| cell(o).flags & Cell::PERMEABLE != 0,
+            game_blend,
+        )
+        .apply(
             &face,
             direction,
             SHADES[usize::from(nether)][shade_direction],
-            |o| {
-                assert!(o.iter().all(|c| c.abs() <= 2), "read at {o:?}");
-                let i = (o[0] + 2 + 5 * (o[1] + 2) + 25 * (o[2] + 2)) as usize;
-                let (flags, emits) = PALETTE[kinds[i]];
-                let (block, sky) = light[i];
-                if flags & 8 != 0 {
-                    Cell {
-                        block: 15,
-                        sky: 15,
-                        flags: flags & 7,
-                    }
-                } else {
-                    Cell {
-                        block: block.max(emits),
-                        sky,
-                        flags: flags & 7,
-                    }
-                }
-            },
         );
         let mut out = [0; 12];
         for v in 0..4 {
@@ -473,6 +528,8 @@ mod tests {
         out
     }
 
+    /// With the game's rule for a corner's light in place of ours: the places read, the
+    /// shade, the weights and the vertices.
     #[test]
     fn corners_are_lit_as_the_game_lights_them() {
         let mut rng = Rng(0x5275_7468_656e_6975);
@@ -531,8 +588,102 @@ mod tests {
         assert_eq!([lit.grey[0], lit.grey[1]], [255; 2]);
         assert!(lit.grey[2] < 255 && lit.grey[3] < 255);
         assert_eq!(lit.light[0], [0, 240]);
-        // The dark places count as the centre where it is lit: no light is lost.
+        // The dark places count as the lit ones beside them: no light is lost.
         assert_eq!(lit.light[2], [0, 240]);
+    }
+
+    /// The light the faces of a floor give the corners they share: for each corner, what
+    /// each open square around it says. `at` is the light over a square, none for a log
+    /// standing there.
+    fn floor_corners(
+        at: impl Fn(i32, i32) -> Option<(u8, u8)>,
+        blend: fn([Cell; 3], Cell) -> [u8; 2],
+    ) -> Vec<Vec<[u8; 2]>> {
+        const SIZE: i32 = 8;
+        let mut corners = vec![Vec::new(); ((SIZE + 1) * (SIZE + 1)) as usize];
+        for x in 0..SIZE {
+            for z in 0..SIZE {
+                if at(x, z).is_none() {
+                    continue;
+                }
+                let cell = |o: [i32; 3]| {
+                    let open = |(block, sky)| Cell {
+                        block,
+                        sky,
+                        flags: Cell::PERMEABLE,
+                    };
+                    let solid = Cell {
+                        block: 0,
+                        sky: 0,
+                        flags: Cell::DARK | Cell::SOLID,
+                    };
+                    match o[1] {
+                        ..=0 => solid,
+                        1 => at(x + o[0], z + o[2]).map_or(solid, open),
+                        _ => open((0, 15)),
+                    }
+                };
+                let light = FaceLight::compute_with(
+                    true,
+                    1,
+                    cell,
+                    |o| cell(o).flags & Cell::PERMEABLE != 0,
+                    blend,
+                )
+                .apply_full(1, 1.0)
+                .light;
+                for (l, (dx, dz)) in light.iter().zip([(0, 0), (0, 1), (1, 1), (1, 0)]) {
+                    corners[((x + dx) + (z + dz) * (SIZE + 1)) as usize].push(*l);
+                }
+            }
+        }
+        corners
+    }
+
+    fn agree(corners: &[Vec<[u8; 2]>]) -> bool {
+        corners.iter().all(|c| c.windows(2).all(|p| p[0] == p[1]))
+    }
+
+    /// The light a server sends can jump between neighbours: the squares around a tree in
+    /// Hypixel's SkyWars lobby are lit 6 or so beside one lit 15, and the game's rule
+    /// draws that one as a bright square with hard edges.
+    #[test]
+    fn faces_that_meet_at_a_corner_give_it_the_same_light() {
+        let lobby = |x: i32, z: i32| match (x, z) {
+            (3, 4) | (4, 3) | (2, 4) | (3, 5) => None,
+            (3, 3) | (1, 3) => Some((0, 15)),
+            _ => Some((0, 6)),
+        };
+        assert!(!agree(&floor_corners(lobby, game_blend)));
+        assert!(agree(&floor_corners(lobby, blend)));
+        let mut rng = Rng(0x534e_4f57);
+        for _ in 0..500 {
+            let places: Vec<Option<(u8, u8)>> = (0..100)
+                .map(|_| match rng.below(4) {
+                    0 => None,
+                    1 => Some((rng.below(16) as u8, 0)),
+                    _ => Some((rng.below(16) as u8, rng.below(16) as u8)),
+                })
+                .collect();
+            let at = |x: i32, z: i32| places[((x + 1) + (z + 1) * 10) as usize];
+            assert!(agree(&floor_corners(at, blend)), "{places:?}");
+        }
+    }
+
+    #[test]
+    fn a_dark_place_counts_as_the_dimmest_lit_one() {
+        let c = |block, sky| Cell {
+            block,
+            sky,
+            flags: 0,
+        };
+        let dark = c(0, 0);
+        assert_eq!(blend([dark, c(0, 6), c(0, 15)], c(0, 6)), [0, 4 * 33]);
+        assert_eq!(blend([dark, dark, dark], c(0, 15)), [0, 240]);
+        // A lamp is lit without sky light: it keeps its own and takes the least there is.
+        assert_eq!(blend([c(15, 0), dark, c(4, 9)], c(2, 12)), [92, 4 * 39]);
+        // Nothing lit over 2: the dark stays dark.
+        assert_eq!(blend([dark, dark, c(0, 1)], c(0, 2)), [0, 12]);
     }
 
     #[test]
