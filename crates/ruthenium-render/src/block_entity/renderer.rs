@@ -10109,9 +10109,8 @@ impl BlockEntityRenderer {
                 block_atlas,
             ));
         }
-        let Some(look) = self.skins.look(&r.skin, textures) else {
-            return;
-        };
+        // (Only an arm needs it: what is held is drawn without.)
+        let look = self.skins.look(&r.skin, textures);
         let atlases = Atlases {
             items: self.item_atlas.filter(|t| textures.is_ready(*t)),
             blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
@@ -10151,7 +10150,9 @@ impl BlockEntityRenderer {
             match hands.hand_with_shield_offset(m, off_hand, swap_scale, shield_offset) {
                 Shown::Nothing => {}
                 Shown::Arm(at) => {
-                    self.add_arm(at, hands.is_right(off_hand), &look, r.parts, light);
+                    if let Some(look) = &look {
+                        self.add_arm(at, hands.is_right(off_hand), look, r.parts, light);
+                    }
                 }
                 Shown::Item(at) => {
                     let how = HeldHow {
