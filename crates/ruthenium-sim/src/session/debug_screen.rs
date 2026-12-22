@@ -9,7 +9,7 @@ use ruthenium_protocol::packets::play;
 
 use super::Game;
 use crate::block::state;
-use crate::debug_screen::{DebugReadings, DebugWants, LookedAt, TickSample};
+use crate::debug_screen::{DebugReadings, LookedAt, TickSample};
 use crate::fluid::{Fluid, FluidState};
 use crate::inventory::Hand;
 use crate::pick::{self, FluidMode};
@@ -70,6 +70,18 @@ impl DebugScreenGame {
         self.subscribed = false;
     }
 
+    /// The subscription to the server's tick times, asked for while the fps charts are up:
+    /// the packet when that has changed (`ClientDebugSubscriber.tick`, in the tick of the
+    /// connection, before anything the player does).
+    pub(super) fn subscription(&mut self) -> Option<Vec<u8>> {
+        let ticks = self.shared.wants().ticks;
+        if std::mem::replace(&mut self.subscribed, ticks) == ticks {
+            return None;
+        }
+        let ids: &[i32] = if ticks { &[TICK_TIME] } else { &[] };
+        Some(play::debug_subscription_request(ids))
+    }
+
     /// `handleDebugSample`.
     pub(super) fn sample(&self, sample: &[i64]) {
         if let Ok(s) = TickSample::try_from(sample) {
@@ -103,8 +115,7 @@ fn fluid(f: FluidState) -> (&'static str, Vec<(&'static str, String)>) {
 
 impl Game {
     /// The connection's tick for the debug screen: the packets a second
-    /// (`Connection.tickSecond`), the bytes this tick brought, and the subscription to the
-    /// server's tick times while the fps charts are up (`ClientDebugSubscriber.tick`).
+    /// (`Connection.tickSecond`) and the bytes this tick brought.
     pub(super) fn debug_connection_tick(&mut self) {
         let d = &mut self.debug_screen;
         let traffic = self.connection.traffic();
@@ -118,12 +129,6 @@ impl Game {
             };
             step(&mut d.sent, traffic.sent.swap(0, Ordering::Relaxed));
             step(&mut d.received, traffic.received.swap(0, Ordering::Relaxed));
-        }
-        let DebugWants { ticks, .. } = d.shared.wants();
-        if self.world.is_some() && ticks != d.subscribed {
-            d.subscribed = ticks;
-            let ids: &[i32] = if ticks { &[TICK_TIME] } else { &[] };
-            self.connection.send(play::debug_subscription_request(ids));
         }
     }
 

@@ -638,3 +638,43 @@ fn a_frozen_level_animates_nothing() {
     assert!(f.particles.sequence > before);
     assert!(!f.particles.records.is_empty());
 }
+
+/// The fps charts' subscription to the server's tick times goes out as the connection
+/// ticks, right behind the ping request and before the tick's end; once when the charts
+/// come up and once when they go.
+#[test]
+fn the_tick_times_are_asked_for_before_the_ticks_end() {
+    use crate::debug_screen::DebugWants;
+    use ruthenium_data::v26_3::packets::play as pl;
+    let mut r = start(None);
+    r.frame(50);
+    let mut tick = |charts| {
+        r.game.debug_screen.shared.set_wants(DebugWants {
+            ticks: charts,
+            ping: charts,
+            ..DebugWants::default()
+        });
+        r.remote.sent();
+        r.frame(50);
+        let sent: Vec<Vec<u8>> = (r.remote.sent().into_iter())
+            .filter_map(|s| match s {
+                Sent::Packet(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let at = |id: pl::Serverbound| sent.iter().position(|p| p[0] == id.id() as u8);
+        let asked = at(pl::Serverbound::DebugSubscriptionRequest);
+        if let Some(i) = asked {
+            assert!(Some(i) < at(pl::Serverbound::ClientTickEnd));
+            if charts {
+                assert_eq!(at(pl::Serverbound::PingRequest), Some(i - 1));
+            }
+        }
+        asked.map(|i| sent[i].clone())
+    };
+    assert_eq!(tick(false), None);
+    assert_eq!(tick(true), Some(play::debug_subscription_request(&[0])));
+    assert_eq!(tick(true), None);
+    assert_eq!(tick(false), Some(play::debug_subscription_request(&[])));
+    assert_eq!(tick(false), None);
+}

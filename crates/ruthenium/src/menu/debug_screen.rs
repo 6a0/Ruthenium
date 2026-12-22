@@ -81,6 +81,13 @@ fn gpu_kind(kind: vk::PhysicalDeviceType) -> &'static str {
     }
 }
 
+/// `part` of `whole` in percent, rounded. (The game cuts the fraction off, of a heap of a
+/// few GiB; of all the machine's memory that would often read 0%.)
+fn percent(part: u64, whole: u64) -> u64 {
+    let whole = whole.max(1);
+    (part * 100 + whole / 2) / whole
+}
+
 /// `Mth.wrapDegrees`.
 fn wrap_degrees(angle: f32) -> f32 {
     (angle + 180.0).rem_euclid(360.0) - 180.0
@@ -254,7 +261,7 @@ fn display(id: &str, out: &mut DebugDisplay, frame: &Frame, s: &Sources<'_>) {
                 [
                     format!(
                         "Mem: {:2}% {:03}/{:03}MiB",
-                        resident * 100 / system.max(1),
+                        percent(resident, system),
                         resident / MIB,
                         system / MIB
                     ),
@@ -830,6 +837,14 @@ mod tests {
         assert!(facing(44.0).starts_with("Facing: south"));
         assert!(facing(46.0).starts_with("Facing: west"));
         assert!(facing(-46.0).starts_with("Facing: east"));
+    }
+
+    #[test]
+    fn a_share_of_the_memory_is_rounded() {
+        assert_eq!(percent(474, 63_389), 1);
+        assert_eq!(percent(300, 63_389), 0);
+        assert_eq!(percent(1736, 4096), 42);
+        assert_eq!(percent(1, 0), 100);
     }
 
     #[test]

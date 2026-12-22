@@ -3894,6 +3894,10 @@ impl Game {
             self.ping_meter.sent(number, now_us);
             self.connection.send(play::ping_request(number));
         }
+        // Then `debugSubscriber.tick`.
+        if let Some(packet) = self.debug_screen.subscription() {
+            self.connection.send(packet);
+        }
         // `LocalPlayer.tick` once loaded: the drop throttle.
         if w.loaded {
             self.creative.state.tick();

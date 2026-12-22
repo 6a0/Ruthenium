@@ -3859,7 +3859,9 @@ impl Renderer {
                     h.gui_scale,
                     h.force_unicode,
                 );
-                (forward, scale.scale)
+                // (`render3dHud`: in the hands' view, which neither sways with the steps
+                // nor widens with the Field of View option.)
+                (forward, scale.scale, &seen.hand)
             });
             marks.debug_crosshair_set(crosshair);
             let spent = started.elapsed().as_nanos() as u64;
