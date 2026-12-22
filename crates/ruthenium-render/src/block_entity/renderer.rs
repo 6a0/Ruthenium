@@ -236,6 +236,8 @@ const MAX_PATTERNS: usize = 16;
 const KEPT_PATTERNS: usize = 4096;
 const KEPT_SIGNS: usize = 4096;
 const KEPT_HEADS: usize = 4096;
+/// Heads that are items whose skins' sources are kept.
+const KEPT_ITEM_HEADS: usize = 512;
 const KEPT_NAMES: usize = 4096;
 /// Text displays whose laid-out text is kept: once there are as many, all are forgotten.
 const KEPT_DISPLAY_TEXTS: usize = 4096;
@@ -3971,6 +3973,9 @@ pub(crate) struct BlockEntityRenderer {
     sign_rev: u64,
     sign_glyph_buf: CachedGlyphBuf,
     heads: FastMap<[i32; 3], Head>,
+    /// The skins' sources of the profiles of heads that are items, by where the profile
+    /// is (kept, so that no other takes its place): one source for as long as it is drawn.
+    item_heads: FastMap<usize, (Arc<ResolvableProfile>, Arc<SkinSource>)>,
     skins: Skins,
     names: FastMap<i32, u32>,
     named_arena: Vec<Named>,
@@ -4576,6 +4581,7 @@ impl BlockEntityRenderer {
             sign_rev: 1,
             sign_glyph_buf: CachedGlyphBuf::default(),
             heads: FastMap::default(),
+            item_heads: FastMap::default(),
             skins: {
                 let mut skins = Skins::new(p.default_skins);
                 if fixed_table {
@@ -11254,7 +11260,7 @@ impl BlockEntityRenderer {
             let (layer, texture, nearer) = if skull == Skull::Player
                 && let Some(profile) = &stack.c.profile
             {
-                let source = Arc::new(SkinSource::Profile((**profile).clone()));
+                let source = self.item_head_source(profile);
                 let Some(look) = self.item_head_look(&source, textures) else {
                     return;
                 };
@@ -11774,7 +11780,7 @@ impl BlockEntityRenderer {
             // `entityTranslucent` (`PlayerSkinRenderCache.DEFAULT_PLAYER_SKIN_RENDER_TYPE`).
             Special::PlayerHead => {
                 let (layer, t) = if let Some(profile) = &c.profile {
-                    let source = Arc::new(SkinSource::Profile((**profile).clone()));
+                    let source = self.item_head_source(profile);
                     let Some(look) = self.item_head_look(&source, textures) else {
                         return;
                     };
@@ -11957,6 +11963,22 @@ impl BlockEntityRenderer {
             }
             self.sort(first, layer);
         }
+    }
+
+    /// Whose skin a head that is an item shows: the same source for the same profile, so
+    /// that its look is found by it.
+    fn item_head_source(&mut self, profile: &Arc<ResolvableProfile>) -> Arc<SkinSource> {
+        if self.item_heads.len() >= KEPT_ITEM_HEADS {
+            self.item_heads.clear();
+        }
+        let (_, source) = self
+            .item_heads
+            .entry(Arc::as_ptr(profile) as usize)
+            .or_insert_with(|| {
+                let source = Arc::new(SkinSource::Profile((**profile).clone()));
+                (Arc::clone(profile), source)
+            });
+        Arc::clone(source)
     }
 
     /// The look of a head that is an item; one whose skin is still on its way is noted
