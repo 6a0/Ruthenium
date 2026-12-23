@@ -11,6 +11,8 @@ workflows:
         - 'actions/upload-artifact@v4.6.2'
         - 'dtolnay/rust-toolchain@stable'
         - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/dependencies.yml':
+        - 'actions/checkout@v4.4.0'
     '.github/workflows/release.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/download-artifact@v4.3.0'

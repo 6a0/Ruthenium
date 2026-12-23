@@ -1,0 +1,29 @@
+# Pull requests for newer dependencies, few and together (docs/dependencies.md). A version
+# has to have been out for a week: a bad one is mostly found and taken back by then. What
+# mends a known vulnerability comes at once, outside of all this.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    # One for everything that should just work. The others come one by one.
+    groups:
+      crates:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+    ignore:
+      # Pinned to a commit of its repository, for extensions no release has yet.
+      - dependency-name: ash

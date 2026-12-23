@@ -107,6 +107,7 @@ Ruthenium is published by **6a0**. Contact: [sixazero@outlook.com](mailto:sixaze
 | [docs/golden-traces.md](docs/golden-traces.md) | The recorded traces of the vanilla client that behaviour is checked against |
 | [docs/baseline.md](docs/baseline.md), [world-baseline.md](docs/world-baseline.md), [menu-baseline.md](docs/menu-baseline.md) | Measurements: vanilla, Ruthenium's world renderer, and its window and menus |
 | [docs/releasing.md](docs/releasing.md) | How a release is made and signed |
+| [docs/dependencies.md](docs/dependencies.md) | How crates and actions are pinned, checked and updated |
 
 ## Licence
 
