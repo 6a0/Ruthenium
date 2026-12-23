@@ -113,7 +113,7 @@ use ruthenium_gpu::{
 };
 use ruthenium_platform::{Platform, Window};
 use ruthenium_sim::avatar::SkinSource;
-use ruthenium_sim::scene::{Frame, Scene};
+use ruthenium_sim::scene::{Frame, OthersTick, Scene};
 
 use atmosphere::{Atmosphere, Look, WaterOverlay};
 use block_entity::affine::Affine;
@@ -345,6 +345,8 @@ pub struct WorldFrame<'a> {
     /// The same going on for a little past 1 while the next tick is late
     /// ([`Frame::motion_tick_unfrozen`]): where what moves is, and how it is turned.
     pub motion_tick: f32,
+    /// Where the other entities are drawn ([`Frame::others_tick`]).
+    pub others_tick: OthersTick,
     /// The HUD over it, unless it is hidden.
     pub hud: Option<HudParams>,
     /// A screen stands for the world until it has loaded (the level loading screen):
@@ -3827,6 +3829,7 @@ impl Renderer {
                 marks.set_extra_lines(|out| {
                     hitboxes::gather(
                         w.frame,
+                        w.others_tick,
                         w.motion_tick,
                         w.camera.position,
                         block_marks::line_width(seen.size[0]),
@@ -3935,6 +3938,7 @@ impl Renderer {
                 entity_distance: self.entity_distance,
                 partial: w.unfrozen_partial_tick,
                 motion: w.motion_tick,
+                others: w.others_tick,
                 sky_darken: look.sky_darken,
                 screen: seen.size,
             };

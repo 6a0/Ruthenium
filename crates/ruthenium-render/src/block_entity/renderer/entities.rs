@@ -703,8 +703,13 @@ fn fishing_hand_pos(
             eye[2] + p[2],
         ]);
     }
-    let owner_e =
-        (frame.entities.iter().chain(&frame.own)).find(|e| e.id == owner && e.avatar.is_some())?;
+    let owner_e = (frame.others(seen.others).iter().chain(&frame.own))
+        .find(|e| e.id == owner && e.avatar.is_some())?;
+    let partial = if frame.frozen {
+        partial
+    } else {
+        seen.times(frame, owner, owner_e.vehicle).1
+    };
     let r = owner_e.avatar.as_deref()?;
     let rod_in_main = r.held[0].c.name == "minecraft:fishing_rod";
     let right_arm = rod_in_main != r.left_handed;
@@ -835,7 +840,10 @@ impl BlockEntityRenderer {
         self.name_basis = super::nametag::basis(axes, self.nametag_style.scale);
         // Item Physics: the game's clock its tumbles go by (they stand while the game is
         // frozen), and the mark of the tumbles of the items still there.
-        let clock = (!frame.frozen).then(|| frame.ticks as f64 + f64::from(seen.partial));
+        let behind = i64::from(seen.others.before);
+        let clock = (!frame.frozen)
+            .then(|| (frame.ticks as i64 - behind) as f64 + f64::from(seen.others.partial));
+        let entities = frame.others(seen.others);
         self.tumble_mark = self.tumble_mark.wrapping_add(1);
         // The particles' partial tick: 1 while the level is frozen.
         let world_partial = if frame.frozen { 1.0 } else { seen.partial };
@@ -879,8 +887,7 @@ impl BlockEntityRenderer {
         let terrain_epoch = terrain.epoch();
         let terrain_stamp = terrain.stamp();
         let mut last_shown_sec: Option<([i32; 3], bool)> = None;
-        let use_partition =
-            self.non_avatar_slice == (frame.entities.as_ptr() as usize, frame.entities.len());
+        let use_partition = self.non_avatar_slice == (entities.as_ptr() as usize, entities.len());
         self.non_avatar_slice = (0, 0);
         let non_avatars = if use_partition {
             std::mem::take(&mut self.non_avatar_entities)
@@ -895,8 +902,8 @@ impl BlockEntityRenderer {
         let text_bg_bits = self.text_background.to_bits();
         let mut entity_tick = std::mem::take(&mut self.entity_tick);
         let tick_hit = !frame.frozen
-            && std::sync::Weak::as_ptr(&entity_tick.entities) == Arc::as_ptr(&frame.entities)
-            && entity_tick.entities_len == frame.entities.len()
+            && std::sync::Weak::as_ptr(&entity_tick.entities) == Arc::as_ptr(entities)
+            && entity_tick.entities_len == entities.len()
             && entity_tick.camera_hidden == camera_hidden
             && entity_tick.display_rev == self.display_rev
             && entity_tick.text_background_bits == text_bg_bits;
@@ -1047,13 +1054,13 @@ impl BlockEntityRenderer {
                     let idx = idx as usize;
                     push_entity(
                         idx,
-                        &frame.entities[idx],
+                        &entities[idx],
                         &mut entity_tick.items,
                         &mut entity_tick.text_displays,
                     );
                 }
             } else {
-                for (idx, e) in frame.entities.iter().enumerate() {
+                for (idx, e) in entities.iter().enumerate() {
                     push_entity(
                         idx,
                         e,
@@ -1063,8 +1070,8 @@ impl BlockEntityRenderer {
                 }
             }
             if !frame.frozen {
-                entity_tick.entities = Arc::downgrade(&frame.entities);
-                entity_tick.entities_len = frame.entities.len();
+                entity_tick.entities = Arc::downgrade(entities);
+                entity_tick.entities_len = entities.len();
                 entity_tick.camera_hidden = camera_hidden;
                 entity_tick.display_rev = self.display_rev;
                 entity_tick.text_background_bits = text_bg_bits;
@@ -1080,12 +1087,11 @@ impl BlockEntityRenderer {
             f64::from(view.block[1]),
             f64::from(view.block[2]),
         ];
-        let frozen = frame.frozen;
         let view_scale_sq = view_scale * view_scale;
         for iter_idx in 0..total {
             // Ultra-fast settled scale-1 CENTER `TextDisplay` path (400 holograms in `crowd`):
             // zero `Arc<DisplayState>` derefs, zero `display_laid_arena` chases, and zero
-            // `frame.entities[idx]` touches when stationary.
+            // `entities[idx]` touches when stationary.
             if iter_idx < cached_len {
                 let te = &entity_tick.items[iter_idx];
                 if te.text_idx != u32::MAX && te.display_settled {
@@ -1097,15 +1103,11 @@ impl BlockEntityRenderer {
                     if away.is_nan() || away >= td.reach_sq_base * view_scale_sq {
                         continue;
                     }
-                    let here = if te.pos_stationary {
+                    let here = if te.pos_stationary && !frame.riders.contains(&td.entity_id) {
                         td.pos
                     } else {
-                        let motion = if frozen && frame.tick_entity_frozen(td.entity_id) {
-                            1.0
-                        } else {
-                            seen.motion
-                        };
-                        avatar::position(&frame.entities[te.idx as usize], motion)
+                        let e = frame.as_drawn(&entities[te.idx as usize], seen.others);
+                        avatar::position(e, seen.times(frame, e.id, e.vehicle).1)
                     };
                     if !td.no_cull {
                         let min = [
@@ -1211,7 +1213,7 @@ impl BlockEntityRenderer {
             }
             let (e, te_idx) = if iter_idx < cached_len {
                 let idx = entity_tick.items[iter_idx].idx as usize;
-                (&frame.entities[idx], Some(iter_idx))
+                (frame.as_drawn(&entities[idx], seen.others), Some(iter_idx))
             } else {
                 let e = &flying[iter_idx - cached_len];
                 if e.avatar.is_some() || frame.camera_hides(e.id) {
@@ -1231,13 +1233,7 @@ impl BlockEntityRenderer {
             {
                 t.seen = self.tumble_mark;
             }
-            // What is not a player, nor carries one, stands still while the game is frozen
-            // (`isEntityFrozen`, LevelExtractor.java:267).
-            let (partial, motion) = if frozen && frame.tick_entity_frozen(e.id) {
-                (1.0, 1.0)
-            } else {
-                (seen.partial, seen.motion)
-            };
+            let (partial, motion) = seen.times(frame, e.id, e.vehicle);
             let dx = e.position[0] - camera[0];
             let dy = e.position[1] - camera[1];
             let dz = e.position[2] - camera[2];
@@ -1245,7 +1241,8 @@ impl BlockEntityRenderer {
             if away.is_nan() || !in_reach(e, look, away, view_scale) {
                 continue;
             }
-            let pos_stationary = te_idx.is_some_and(|i| entity_tick.items[i].pos_stationary);
+            let pos_stationary = te_idx.is_some_and(|i| entity_tick.items[i].pos_stationary)
+                && !frame.riders.contains(&e.id);
             let here = if pos_stationary {
                 e.position
             } else {
@@ -1760,7 +1757,8 @@ impl BlockEntityRenderer {
                 Look::ArmorStand(s) => {
                     let s: &Stand = s;
                     let (y, _) = turned(e, motion);
-                    let since_hit = frame.game_time.saturating_sub(s.last_hit) as f32 + partial;
+                    let since_hit =
+                        (frame.game_time - behind).saturating_sub(s.last_hit) as f32 + partial;
                     let at = stand_at(base, y, since_hit);
                     let seen_stand = e.flags & shared::INVISIBLE == 0;
                     self.add_armour_stand_cached(
@@ -1836,7 +1834,14 @@ impl BlockEntityRenderer {
                     shadow = Some(BLOCK_SHADOW);
                 }
                 Look::FishingHook { owner, .. } => {
-                    let Some(hand_pos) = fishing_hand_pos(*owner, frame, seen, motion) else {
+                    // (Frozen, the line ends where its owner's tick did; the player's own
+                    // hand is where the camera is.)
+                    let owner_at = if frame.tick_entity_frozen(e.id) {
+                        motion
+                    } else {
+                        seen.motion
+                    };
+                    let Some(hand_pos) = fishing_hand_pos(*owner, frame, seen, owner_at) else {
                         continue;
                     };
                     if let Some(texture) = usable(self, FISHING_HOOK) {
@@ -3513,6 +3518,7 @@ pub(super) mod tests {
                 entity_distance: 1.0,
                 partial,
                 motion: partial,
+                others: OthersTick::at(partial),
                 sky_darken: 0,
                 screen: [1600.0, 900.0],
             };
@@ -3542,6 +3548,7 @@ pub(super) mod tests {
             entity_distance: 1.0,
             partial,
             motion: partial,
+            others: OthersTick::at(partial),
             sky_darken: 0,
             screen: [1600.0, 900.0],
         };

@@ -874,8 +874,33 @@ pub struct ClockSample {
 
 /// How much of a tick motion goes on for while the next tick's frame is late (7.5 ms at
 /// 20 ticks a second): longer than a tick takes, and short enough that what stops
-/// suddenly is hardly drawn past where it stopped.
+/// suddenly is hardly drawn past where it stopped. Only the player and what carries them
+/// go by it.
 pub const OVERDUE: f32 = 0.15;
+
+/// How far behind the player the other entities are drawn, in milliseconds (at most
+/// [`OVERDUE`] of a tick): as long as a tick's frame may be late. They are always between
+/// two ticks the client has, so what turns or stops is never drawn past it and back.
+pub const OTHERS_BEHIND_MS: f32 = 7.5;
+
+/// Where the entities other than the player are drawn ([`Frame::others_tick`]): which of
+/// the frame's lists ([`Frame::others`]), and how far through its tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OthersTick {
+    /// The tick before's list.
+    pub before: bool,
+    pub partial: f32,
+}
+
+impl OthersTick {
+    /// So far through the frame's own tick.
+    pub fn at(partial: f32) -> OthersTick {
+        OthersTick {
+            before: false,
+            partial,
+        }
+    }
+}
 
 /// One frame of the game thread, as its last tick left things.
 #[derive(Debug, Clone)]
@@ -954,6 +979,12 @@ pub struct Frame {
     /// 0 to 9.
     pub breaking: Vec<([i32; 3], u8)>,
     pub entities: Arc<Vec<EntityRecord>>,
+    /// The entities as they last were in the tick before this one, for what is drawn a
+    /// little behind ([`Frame::others_tick`]). None after a new level or skipped ticks.
+    pub entities_before: Option<Arc<Vec<EntityRecord>>>,
+    /// What rides the player at any depth, players aside (what a server hangs on them): it
+    /// is drawn where they are, not behind with the others.
+    pub riders: Vec<i32>,
     /// The post effects asked for over the world, in order (`GameRenderer.update`'s
     /// list, without the end of frame's): the player's, then a spectated entity's.
     pub post_effects: Vec<String>,
@@ -1058,6 +1089,8 @@ impl Frame {
             beacons: Vec::new(),
             breaking: Vec::new(),
             entities: Arc::new(Vec::new()),
+            entities_before: None,
+            riders: Vec::new(),
             post_effects: Vec::new(),
             camera_entity: None,
             camera_type: crate::perspective::CameraType::FirstPerson,
@@ -1106,6 +1139,61 @@ impl Frame {
     pub fn motion_tick_unfrozen(&self, now: Instant) -> f32 {
         let ms = now.saturating_duration_since(self.tick_start).as_secs_f32() * 1000.0;
         (ms / self.ms_per_tick).clamp(0.0, 1.0 + OVERDUE)
+    }
+
+    /// Where the other entities are drawn at `now`: [`OTHERS_BEHIND_MS`] ago, so at first
+    /// still in the tick before. A tick's frame that comes within that time is never
+    /// missed: they neither halt until it is there nor go on past what is known. What the
+    /// player rides moves with the camera, and nothing is behind while they ride.
+    pub fn others_tick(&self, now: Instant) -> OthersTick {
+        let ms = now.saturating_duration_since(self.tick_start).as_secs_f32() * 1000.0;
+        let behind = match self.carrier() {
+            Some(_) => 0.0,
+            None => OTHERS_BEHIND_MS.min(OVERDUE * self.ms_per_tick),
+        };
+        let partial = (ms - behind) / self.ms_per_tick;
+        if partial < 0.0 && self.entities_before.is_some() {
+            OthersTick {
+                before: true,
+                partial: 1.0 + partial,
+            }
+        } else {
+            OthersTick::at(partial.clamp(0.0, 1.0))
+        }
+    }
+
+    /// The list `at` is about.
+    pub fn others(&self, at: OthersTick) -> &Arc<Vec<EntityRecord>> {
+        match &self.entities_before {
+            Some(before) if at.before => before,
+            _ => &self.entities,
+        }
+    }
+
+    /// The record `e` of the list `at` is about, as it is to be drawn: the tick's own for
+    /// what rides the player.
+    pub fn as_drawn<'a>(&'a self, e: &'a EntityRecord, at: OthersTick) -> &'a EntityRecord {
+        if at.before && self.riders.contains(&e.id) {
+            (self.entities.iter().find(|n| n.id == e.id)).unwrap_or(e)
+        } else {
+            e
+        }
+    }
+
+    /// Whether `id`, which rides `vehicle`, moves with the player and so with the camera:
+    /// the player, what carries them, who else rides that, and what rides the player.
+    pub fn moves_with_player(&self, id: i32, vehicle: Option<i32>) -> bool {
+        id == self.player.entity_id
+            || self
+                .carrier()
+                .is_some_and(|c| id == c || vehicle == Some(c))
+            || self.riders.contains(&id)
+    }
+
+    /// What the player rides, while the camera is theirs: it is drawn with the camera's
+    /// own motion ([`Frame::motion_tick_unfrozen`]), and so is who else rides it.
+    pub fn carrier(&self) -> Option<i32> {
+        self.player.vehicle.filter(|_| self.camera_entity.is_none())
     }
 
     /// `TickRateManager.isEntityFrozen` as of the frame: the level doesn't run normally
@@ -1471,10 +1559,10 @@ impl ScenePublisher {
         // Sole owner either way: just made, or counted above with no other handle
         // able to appear (the spare list is this thread's own).
         if let Some(f) = Arc::get_mut(&mut frame) {
+            f.epoch = self.epoch;
             fill(f);
             self.sequence += 1;
             f.sequence = self.sequence;
-            f.epoch = self.epoch;
         }
         self.stats.frames += 1;
         let old = lock(&self.scene.shared.frame).replace(frame);
@@ -1523,6 +1611,32 @@ mod tests {
         let map: HashMap<_, _> = out.into_iter().collect();
         assert_eq!(map.len(), n, "a key was queued twice");
         (map, d)
+    }
+
+    fn some_entity() -> EntityRecord {
+        EntityRecord {
+            id: 0,
+            uuid: 0,
+            entity_type: 0,
+            position: [0.0; 3],
+            old_position: [0.0; 3],
+            y_rot: 0.0,
+            x_rot: 0.0,
+            old_rot: (0.0, 0.0),
+            on_ground: false,
+            pose: 0,
+            baby: false,
+            age: 0,
+            size: [0.0; 2],
+            eye_height: 0.0,
+            flags: 0,
+            vehicle: None,
+            look: None,
+            mob: None,
+            avatar: None,
+            name: None,
+            outline: None,
+        }
     }
 
     const GRID: [(i32, i32); 9] = [
@@ -2037,26 +2151,7 @@ mod tests {
                     entities_mut.clear();
                     entities_mut.extend((0..entities).map(|i| EntityRecord {
                         id: i as i32,
-                        uuid: 0,
-                        entity_type: 0,
-                        position: [0.0; 3],
-                        old_position: [0.0; 3],
-                        y_rot: 0.0,
-                        x_rot: 0.0,
-                        old_rot: (0.0, 0.0),
-                        on_ground: false,
-                        pose: 0,
-                        baby: false,
-                        age: 0,
-                        size: [0.0; 2],
-                        eye_height: 0.0,
-                        flags: 0,
-                        vehicle: None,
-                        look: None,
-                        mob: None,
-                        avatar: None,
-                        name: None,
-                        outline: None,
+                        ..some_entity()
                     }));
                 },
             );
@@ -2104,6 +2199,48 @@ mod tests {
         assert_eq!(f.motion_tick_unfrozen(at(25)), 0.5);
         assert!((f.motion_tick_unfrozen(at(55)) - 1.1).abs() < 1e-6);
         assert_eq!(f.motion_tick_unfrozen(at(500)), 1.0 + OVERDUE);
+        // The others are 7.5 ms behind: without a tick before, they start this one late.
+        assert_eq!(f.others_tick(at(5)), OthersTick::at(0.0));
+        assert_eq!(f.others_tick(at(500)), OthersTick::at(1.0));
+        let close = |a: OthersTick, before, partial: f32| {
+            assert_eq!(a.before, before, "{a:?}");
+            assert!((a.partial - partial).abs() < 1e-6, "{a:?}, not {partial}");
+        };
+        close(f.others_tick(at(25)), false, 0.35);
+        f.entities_before = Some(Arc::new(Vec::new()));
+        close(f.others_tick(at(0)), true, 0.85);
+        close(f.others_tick(at(5)), true, 0.95);
+        close(f.others_tick(at(10)), false, 0.05);
+        assert!(Arc::ptr_eq(
+            f.others(f.others_tick(at(5))),
+            f.entities_before.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(f.others(f.others_tick(at(10))), &f.entities));
+        // What rides the player is drawn as its own tick has it, not the one before's.
+        let entity = |id, x| EntityRecord {
+            id,
+            position: [x, 0.0, 0.0],
+            ..some_entity()
+        };
+        f.entities = Arc::new(vec![entity(8, 2.0), entity(9, 2.0)]);
+        f.entities_before = Some(Arc::new(vec![entity(8, 1.0), entity(9, 1.0)]));
+        f.riders = vec![9];
+        let x = |f: &Frame, ms| {
+            let tick = f.others_tick(at(ms));
+            let list = f.others(tick);
+            [0, 1].map(|i| f.as_drawn(&list[i], tick).position[0])
+        };
+        assert_eq!((x(&f, 5), x(&f, 10)), ([1.0, 2.0], [2.0, 2.0]));
+        assert!(f.moves_with_player(9, None) && !f.moves_with_player(8, None));
+        // Short ticks: no more than their share.
+        f.ms_per_tick = 10.0;
+        close(f.others_tick(at(1)), true, 0.95);
+        f.ms_per_tick = 50.0;
+        // Nothing is behind for who rides, unless they look out of another's eyes.
+        f.player.vehicle = Some(3);
+        close(f.others_tick(at(5)), false, 0.1);
+        f.camera_entity = Some(4);
+        close(f.others_tick(at(5)), true, 0.95);
         f.frozen = true;
         assert_eq!(f.partial_tick(t0), 1.0);
     }

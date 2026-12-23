@@ -29,7 +29,7 @@ use ruthenium_sim::avatar::{AvatarRecord, DEFAULT_SKINS, SkinSource};
 use ruthenium_sim::entity::look::DisplayState;
 use ruthenium_sim::environment::CardinalLight;
 use ruthenium_sim::item::{Components, DYE_COLOURS, EquipmentSlot, Stack, Trim};
-use ruthenium_sim::scene::{EntityRecord, Frame, SectionKey, Terrain};
+use ruthenium_sim::scene::{EntityRecord, Frame, OthersTick, SectionKey, Terrain};
 use ruthenium_sim::scoreboard::{NameRecord, NameText};
 use ruthenium_ui::NO_TEXTURE;
 use ruthenium_ui::Quad;
@@ -2305,6 +2305,9 @@ pub(crate) struct PlayerView<'a> {
     /// The same for where things are and how they are turned: it goes on for a little
     /// past 1 while the next tick is late ([`Frame::motion_tick_unfrozen`]).
     pub motion: f32,
+    /// The two above are the player's own, and what carries them; the other entities are
+    /// here ([`Frame::others_tick`]).
+    pub others: OthersTick,
     /// What the sky's light lacks to its full strength now (`getSkyDarken`).
     pub sky_darken: i32,
     /// Target viewport size in pixels.
@@ -2332,6 +2335,7 @@ mod view_scale_tests {
                 entity_distance,
                 partial: 0.0,
                 motion: 0.0,
+                others: super::OthersTick::at(0.0),
                 sky_darken: 0,
                 screen: [1.0; 2],
             }
@@ -2347,6 +2351,20 @@ mod view_scale_tests {
 }
 
 impl PlayerView<'_> {
+    /// How far the entity `id`, which rides `vehicle`, is through its tick: for what
+    /// animates, and for where it is and how it is turned.
+    pub(crate) fn times(&self, frame: &Frame, id: i32, vehicle: Option<i32>) -> (f32, f32) {
+        // (What is not a player, nor carries one, stands still while the game is frozen:
+        // `isEntityFrozen`, LevelExtractor.java:267.)
+        if frame.tick_entity_frozen(id) {
+            (1.0, 1.0)
+        } else if frame.moves_with_player(id, vehicle) {
+            (self.partial, self.motion)
+        } else {
+            (self.others.partial, self.others.partial)
+        }
+    }
+
     /// `Entity.getViewScale` as `LevelExtractor` sets it: the render distance over 8
     /// (1 to 2.5), times the Entity Distance option.
     pub(crate) fn view_scale(&self) -> f64 {
@@ -3349,6 +3367,114 @@ struct PlayerAppearanceKey {
     worn_rev: u64,
     /// `0` when empty or not plan-eligible, else `entry.held_rev[hand]` (`>= 1`).
     held_rev: [u64; 2],
+}
+
+/// Brings `entry`'s pose up to how its player stands at `motion`, for one that
+/// `can_fast_pose` holds for. The pose is as old as the last call: `gather_players` draws
+/// those the plan has without one, so whoever reads it for another reason asks first.
+#[allow(clippy::too_many_arguments)]
+fn settle_pose(
+    entry: &mut PlayerCacheEntry,
+    models: &ModelSet,
+    rev_gen: &mut u64,
+    e: &EntityRecord,
+    r: &AvatarRecord,
+    slim: bool,
+    motion: f32,
+    pitch: Option<f32>,
+) {
+    let leg_sc = 0.005_f32.sin_cos();
+    let crouching = e.pose == ruthenium_sim::entity::pose::CROUCHING;
+    let (body, y_rot, x_rot, walk_pos, walk_speed) = Figure::standing_angles(e, r, motion, pitch);
+    let pose_key = PlayerPoseKey {
+        slim,
+        crouching,
+        passenger: e.vehicle.is_some(),
+        spectator: r.spectator,
+        left_handed: r.left_handed,
+        left_arm: r.left_arm as u8,
+        right_arm: r.right_arm as u8,
+        scale: r.scale.to_bits(),
+        body: body.to_bits(),
+        x_rot: x_rot.to_bits(),
+        y_rot: y_rot.to_bits(),
+        walk_pos: walk_pos.to_bits(),
+        walk_speed: walk_speed.to_bits(),
+    };
+    if entry.pose.as_ref().is_none_or(|p| p.key != pose_key) {
+        use ruthenium_sim::avatar::ArmPose;
+        let walk_only_updated = if let Some(pose) = entry.pose.as_mut()
+            && !pose_key.passenger
+            && matches!(r.left_arm, ArmPose::Empty | ArmPose::Item)
+            && matches!(r.right_arm, ArmPose::Empty | ArmPose::Item)
+            && pose.key.slim == pose_key.slim
+            && pose.key.crouching == pose_key.crouching
+            && pose.key.passenger == pose_key.passenger
+            && pose.key.spectator == pose_key.spectator
+            && pose.key.left_handed == pose_key.left_handed
+            && pose.key.left_arm == pose_key.left_arm
+            && pose.key.right_arm == pose_key.right_arm
+            && pose.key.scale == pose_key.scale
+            && pose.key.body == pose_key.body
+            && pose.key.x_rot == pose_key.x_rot
+            && pose.key.y_rot == pose_key.y_rot
+            && let Some(leg_base) = pose.leg_base
+        {
+            let stride = walk_pos * 0.6662;
+            let c0 = ruthenium_javamath::mth::cos(f64::from(stride));
+            let c1 = ruthenium_javamath::mth::cos(f64::from(stride + std::f32::consts::PI));
+            let r_leg_x = c0 * 1.4 * walk_speed;
+            let l_leg_x = c1 * 1.4 * walk_speed;
+            let mut r_arm_x = c1 * 2.0 * walk_speed * 0.5;
+            let mut l_arm_x = c0 * 2.0 * walk_speed * 0.5;
+            if r.right_arm == ArmPose::Item {
+                r_arm_x = r_arm_x * 0.5 - 0.314_159_27;
+            }
+            if r.left_arm == ArmPose::Item {
+                l_arm_x = l_arm_x * 0.5 - 0.314_159_27;
+            }
+            if crouching {
+                r_arm_x += 0.4;
+                l_arm_x += 0.4;
+            }
+            pose.key.walk_pos = pose_key.walk_pos;
+            pose.key.walk_speed = pose_key.walk_speed;
+            pose.non_arm_limbs[2] = if r_leg_x != 0.0 {
+                leg_base[0].rotate_x(r_leg_x)
+            } else {
+                leg_base[0]
+            };
+            pose.non_arm_limbs[3] = if l_leg_x != 0.0 {
+                leg_base[1].rotate_x(l_leg_x)
+            } else {
+                leg_base[1]
+            };
+            pose.arm_base_turn = [[r_arm_x, 0.0, 0.0], [l_arm_x, 0.0, 0.0]];
+            *rev_gen = rev_gen.wrapping_add(1);
+            entry.pose_rev = *rev_gen;
+            true
+        } else {
+            false
+        };
+        if !walk_only_updated {
+            let (local_stand, limbs) =
+                Figure::build_standing_unbobbed(e, r, body, y_rot, x_rot, walk_pos, walk_speed);
+            let (non_arm_limbs, leg_base) =
+                models.pose_player_non_arm_limbs(slim, local_stand, leg_sc, |limb, m| {
+                    limbs.place_limb(limb, m)
+                });
+            *rev_gen = rev_gen.wrapping_add(1);
+            entry.pose_rev = *rev_gen;
+            entry.pose = Some(CachedPlayerPose {
+                key: pose_key,
+                local_stand,
+                non_arm_limbs,
+                leg_base,
+                arm_base_turn: limbs.arm_base_turns(),
+                arm_add_y: if crouching { 3.2 } else { 0.0 },
+            });
+        }
+    }
 }
 
 /// Persistent settled nametag summary stored on [`PlayerCacheEntry`] so `sim_tick` frames
@@ -4821,10 +4947,10 @@ impl BlockEntityRenderer {
     }
 
     /// Returns `Some(has_non_avatars)` when [`Self::gather_players`] has already
-    /// partitioned `frame.entities` for this frame, letting callers avoid re-scanning
-    /// all avatar records in `frame.entities`.
-    pub(crate) fn non_avatar_partition(&self, frame: &Frame) -> Option<bool> {
-        (self.non_avatar_slice == (frame.entities.as_ptr() as usize, frame.entities.len()))
+    /// partitioned `entities` for this frame, letting callers avoid re-scanning all avatar
+    /// records in them.
+    pub(crate) fn non_avatar_partition(&self, entities: &[EntityRecord]) -> Option<bool> {
+        (self.non_avatar_slice == (entities.as_ptr() as usize, entities.len()))
             .then_some(!self.non_avatar_entities.is_empty())
     }
 
@@ -6616,7 +6742,8 @@ impl BlockEntityRenderer {
         block_atlas: TextureId,
         mut shown: impl FnMut([i32; 3]) -> bool,
     ) {
-        let (view, partial, camera) = (seen.view, seen.partial, seen.camera.position);
+        let (view, camera) = (seen.view, seen.camera.position);
+        let entities = frame.others(seen.others);
         let atlases = Atlases {
             items: self.item_atlas.filter(|t| textures.is_ready(*t)),
             blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
@@ -6634,7 +6761,7 @@ impl BlockEntityRenderer {
         // front-to-back for Early-Z rejection of occluded players behind nearer ones.
         // Partition non-avatar entities in the same scan so `gather_entities` skips all
         // avatar records without touching their cache lines again.
-        let own_idx = frame.entities.len();
+        let own_idx = entities.len();
         let skins_under_cap = self.skins.is_under_cap();
         let skins_rev = self.skins.revision();
         let trims_rev = self.trims.revision();
@@ -6658,7 +6785,7 @@ impl BlockEntityRenderer {
         let mut player_cache_by_id = std::mem::take(&mut self.player_cache_by_id);
         let mut player_tick = std::mem::take(&mut self.player_tick);
         let tick_hit = !frame.frozen
-            && std::sync::Weak::as_ptr(&player_tick.entities) == Arc::as_ptr(&frame.entities)
+            && std::sync::Weak::as_ptr(&player_tick.entities) == Arc::as_ptr(entities)
             && player_tick.entities_len == own_idx
             && player_tick.camera_hidden == camera_hidden
             && player_tick.own_entity_id == frame.player.entity_id
@@ -6692,7 +6819,7 @@ impl BlockEntityRenderer {
             player_tick.avatars.clear();
             let mut prev_cursor = 0usize;
             let prev_len = player_tick.prev_cull.len();
-            for (idx, e) in frame.entities.iter().enumerate() {
+            for (idx, e) in entities.iter().enumerate() {
                 if camera_hidden == Some(e.id) {
                     continue;
                 }
@@ -7034,7 +7161,7 @@ impl BlockEntityRenderer {
                     .sort_unstable_by(|a, b| a.away_sq.total_cmp(&b.away_sq));
             }
             if !frame.frozen {
-                player_tick.entities = Arc::downgrade(&frame.entities);
+                player_tick.entities = Arc::downgrade(entities);
                 player_tick.entities_len = own_idx;
                 player_tick.camera_hidden = camera_hidden;
                 player_tick.own_entity_id = frame.player.entity_id;
@@ -7056,14 +7183,15 @@ impl BlockEntityRenderer {
                 player_tick.entities_len = 0;
             }
         }
-        self.non_avatar_slice = (frame.entities.as_ptr() as usize, own_idx);
+        self.non_avatar_slice = (entities.as_ptr() as usize, own_idx);
         let mut last_shown_sec: Option<([i32; 3], bool)> = None;
         let vb = [
             f64::from(view.block[0]),
             f64::from(view.block[1]),
             f64::from(view.block[2]),
         ];
-        let frozen = frame.frozen;
+        // (Only one that rides what the player does needs its record for its time.)
+        let carried = frame.carrier().is_some();
         // Pass 1: stream compact `player_tick.cull` sequentially in pre-sorted nearest-first order
         // (zero `Box<AvatarRecord>` chases, zero indirect gathers).
         for tc in &player_tick.cull {
@@ -7077,15 +7205,16 @@ impl BlockEntityRenderer {
             if away >= reach * reach || away.is_nan() {
                 continue;
             }
-            let (e_partial, motion) = if frozen && frame.tick_entity_frozen(tc.entity_id) {
-                (1.0, 1.0)
+            let vehicle = if carried {
+                entities[tc.idx as usize].vehicle
             } else {
-                (partial, seen.motion)
+                None
             };
+            let (e_partial, motion) = seen.times(frame, tc.entity_id, vehicle);
             let here = if tc.pos_stationary {
                 tc.pos
             } else {
-                avatar::position(&frame.entities[tc.idx as usize], motion)
+                avatar::position(&entities[tc.idx as usize], motion)
             };
             let half_w = f64::from(tc.half_w);
             let height = f64::from(tc.height);
@@ -7128,11 +7257,7 @@ impl BlockEntityRenderer {
             && !frame.camera_hides(e.id)
             && let Some(r) = e.avatar.as_deref()
         {
-            let (e_partial, motion) = if frame.tick_entity_frozen(e.id) {
-                (1.0, 1.0)
-            } else {
-                (partial, seen.motion)
-            };
+            let (e_partial, motion) = seen.times(frame, e.id, e.vehicle);
             let here = avatar::position(e, motion);
             let [width, height] = r.size.map(f64::from);
             let reach = (width + height + width) / 3.0 * 640.0 * scale;
@@ -7271,7 +7396,7 @@ impl BlockEntityRenderer {
                 here,
                 tick_slot,
             } = visible[vis_idx as usize];
-            // Ultra-fast settled sub-tick path: skips `frame.entities[idx]` and `Box<AvatarRecord>`
+            // Ultra-fast settled sub-tick path: skips `entities[idx]` and `Box<AvatarRecord>`
             // heap dereferences completely across ALL standing, turning, and walking settled
             // players (with or without held items) in `crowd`!
             if tick_slot != u32::MAX && plan_ok {
@@ -7706,7 +7831,7 @@ impl BlockEntityRenderer {
             }
             let idx = idx as usize;
             let e = if idx < own_idx {
-                &frame.entities[idx]
+                &entities[idx]
             } else {
                 frame.own.as_ref().expect("own index present")
             };
@@ -7813,102 +7938,16 @@ impl BlockEntityRenderer {
                     .as_ref()
                     .is_some_and(|ta| ta.pose_settled && entry.pose.is_some());
                 if !pose_settled {
-                    let (body, y_rot, x_rot, walk_pos, walk_speed) =
-                        Figure::standing_angles(e, r, motion, pitch);
-                    let pose_key = PlayerPoseKey {
-                        slim: look.slim,
-                        crouching,
-                        passenger: e.vehicle.is_some(),
-                        spectator: r.spectator,
-                        left_handed: r.left_handed,
-                        left_arm: r.left_arm as u8,
-                        right_arm: r.right_arm as u8,
-                        scale: r.scale.to_bits(),
-                        body: body.to_bits(),
-                        x_rot: x_rot.to_bits(),
-                        y_rot: y_rot.to_bits(),
-                        walk_pos: walk_pos.to_bits(),
-                        walk_speed: walk_speed.to_bits(),
-                    };
-                    if entry.pose.as_ref().is_none_or(|p| p.key != pose_key) {
-                        use ruthenium_sim::avatar::ArmPose;
-                        let walk_only_updated = if let Some(pose) = entry.pose.as_mut()
-                            && !pose_key.passenger
-                            && matches!(r.left_arm, ArmPose::Empty | ArmPose::Item)
-                            && matches!(r.right_arm, ArmPose::Empty | ArmPose::Item)
-                            && pose.key.slim == pose_key.slim
-                            && pose.key.crouching == pose_key.crouching
-                            && pose.key.passenger == pose_key.passenger
-                            && pose.key.spectator == pose_key.spectator
-                            && pose.key.left_handed == pose_key.left_handed
-                            && pose.key.left_arm == pose_key.left_arm
-                            && pose.key.right_arm == pose_key.right_arm
-                            && pose.key.scale == pose_key.scale
-                            && pose.key.body == pose_key.body
-                            && pose.key.x_rot == pose_key.x_rot
-                            && pose.key.y_rot == pose_key.y_rot
-                            && let Some(leg_base) = pose.leg_base
-                        {
-                            let stride = walk_pos * 0.6662;
-                            let c0 = ruthenium_javamath::mth::cos(f64::from(stride));
-                            let c1 = ruthenium_javamath::mth::cos(f64::from(
-                                stride + std::f32::consts::PI,
-                            ));
-                            let r_leg_x = c0 * 1.4 * walk_speed;
-                            let l_leg_x = c1 * 1.4 * walk_speed;
-                            let mut r_arm_x = c1 * 2.0 * walk_speed * 0.5;
-                            let mut l_arm_x = c0 * 2.0 * walk_speed * 0.5;
-                            if r.right_arm == ArmPose::Item {
-                                r_arm_x = r_arm_x * 0.5 - 0.314_159_27;
-                            }
-                            if r.left_arm == ArmPose::Item {
-                                l_arm_x = l_arm_x * 0.5 - 0.314_159_27;
-                            }
-                            if crouching {
-                                r_arm_x += 0.4;
-                                l_arm_x += 0.4;
-                            }
-                            pose.key.walk_pos = pose_key.walk_pos;
-                            pose.key.walk_speed = pose_key.walk_speed;
-                            pose.non_arm_limbs[2] = if r_leg_x != 0.0 {
-                                leg_base[0].rotate_x(r_leg_x)
-                            } else {
-                                leg_base[0]
-                            };
-                            pose.non_arm_limbs[3] = if l_leg_x != 0.0 {
-                                leg_base[1].rotate_x(l_leg_x)
-                            } else {
-                                leg_base[1]
-                            };
-                            pose.arm_base_turn = [[r_arm_x, 0.0, 0.0], [l_arm_x, 0.0, 0.0]];
-                            self.player_rev_gen = self.player_rev_gen.wrapping_add(1);
-                            entry.pose_rev = self.player_rev_gen;
-                            true
-                        } else {
-                            false
-                        };
-                        if !walk_only_updated {
-                            let (local_stand, limbs) = Figure::build_standing_unbobbed(
-                                e, r, body, y_rot, x_rot, walk_pos, walk_speed,
-                            );
-                            let (non_arm_limbs, leg_base) = self.models.pose_player_non_arm_limbs(
-                                look.slim,
-                                local_stand,
-                                leg_sc,
-                                |limb, m| limbs.place_limb(limb, m),
-                            );
-                            self.player_rev_gen = self.player_rev_gen.wrapping_add(1);
-                            entry.pose_rev = self.player_rev_gen;
-                            entry.pose = Some(CachedPlayerPose {
-                                key: pose_key,
-                                local_stand,
-                                non_arm_limbs,
-                                leg_base,
-                                arm_base_turn: limbs.arm_base_turns(),
-                                arm_add_y: if crouching { 3.2 } else { 0.0 },
-                            });
-                        }
-                    }
+                    settle_pose(
+                        entry,
+                        &self.models,
+                        &mut self.player_rev_gen,
+                        e,
+                        r,
+                        look.slim,
+                        motion,
+                        pitch,
+                    );
                     if let Some(ta) = ta_opt
                         && ta.angles_stationary
                     {
@@ -8495,10 +8534,11 @@ impl BlockEntityRenderer {
             self.rebuild_player_plan_or_emit(
                 &order,
                 &visible,
-                &player_cache_arena,
+                &mut player_cache_arena,
                 &player_cache_by_id,
                 &player_tick.avatars,
                 frame,
+                entities,
                 own_idx,
                 camera,
                 skins_rev,
@@ -8525,10 +8565,11 @@ impl BlockEntityRenderer {
         &mut self,
         order: &[(f32, u32)],
         visible: &[VisiblePlayer],
-        player_cache_arena: &[PlayerCacheEntry],
+        player_cache_arena: &mut [PlayerCacheEntry],
         player_cache_by_id: &FastMap<i32, u32>,
         tick_avatars: &[TickAvatar],
         frame: &Frame,
+        entities: &[EntityRecord],
         own_idx: usize,
         camera: [f64; 3],
         skins_rev: u64,
@@ -8571,13 +8612,14 @@ impl BlockEntityRenderer {
             let VisiblePlayer {
                 idx,
                 partial,
+                motion,
                 here,
                 tick_slot,
                 ..
             } = visible[vis_idx as usize];
             let idx = idx as usize;
             let e = if idx < own_idx {
-                &frame.entities[idx]
+                &entities[idx]
             } else {
                 frame.own.as_ref().expect("own index present")
             };
@@ -8586,19 +8628,16 @@ impl BlockEntityRenderer {
             }
             let r = e.avatar.as_deref().expect("avatar checked");
             let entry = if tick_slot != u32::MAX {
-                &player_cache_arena[tick_avatars[tick_slot as usize].cache_idx as usize]
+                &mut player_cache_arena[tick_avatars[tick_slot as usize].cache_idx as usize]
             } else if let Some(&ci) = player_cache_by_id.get(&e.id) {
-                &player_cache_arena[ci as usize]
+                &mut player_cache_arena[ci as usize]
             } else {
                 continue;
             };
             let Some(app_key) = entry.appearance_key else {
                 continue;
             };
-            let Some(cached_pose) = entry.pose.as_ref() else {
-                continue;
-            };
-            if r.invisible || r.hidden {
+            if entry.pose.is_none() || r.invisible || r.hidden {
                 continue;
             }
             let any_worn = !r.spectator && r.worn.iter().any(|s| !s.is_empty());
@@ -8634,6 +8673,24 @@ impl BlockEntityRenderer {
             if !can_fast_pose || is_blended || (any_worn && !worn_valid) {
                 continue;
             }
+            // The plan had most of them this frame, which leaves their pose as it was: they
+            // would face where they did some time ago, until the next frame. (The player's
+            // own is never drawn from the plan alone, and its pitch is the camera's.)
+            if tick_slot != u32::MAX {
+                settle_pose(
+                    entry,
+                    &self.models,
+                    &mut self.player_rev_gen,
+                    e,
+                    r,
+                    app_key.slim,
+                    motion,
+                    None,
+                );
+            }
+            let Some(cached_pose) = entry.pose.as_ref() else {
+                continue;
+            };
             let from: [f32; 3] = std::array::from_fn(|i| (here[i] - camera[i]) as f32);
             let levels = entry.light_cache.map_or((0, 15), |(_, _, _, lv)| lv);
             let light = record_light(if r.on_fire { 15 } else { levels.0 }, levels.1);
@@ -18821,6 +18878,36 @@ mod tests {
             ),
             (1.0, 0.9, 0.0, 1.0)
         );
+    }
+
+    /// Those the plan has are drawn without their entry's pose, which then is as old as
+    /// the last time it was asked for. (A plan made anew from such poses had everyone
+    /// face where they once did, for a frame.)
+    #[test]
+    fn a_pose_left_alone_is_brought_to_this_frame() {
+        use crate::block_entity::avatar::tests::{cape_model, entity, record};
+        let models = cape_model();
+        let (e, mut r) = (entity(), record());
+        let mut revs = 0;
+        let fresh = |r: &AvatarRecord, motion: f32| {
+            let (body, y_rot, x_rot, at, speed) = Figure::standing_angles(&e, r, motion, None);
+            Figure::build_standing_unbobbed(&e, r, body, y_rot, x_rot, at, speed).0
+        };
+        let mut entry = PlayerCacheEntry::default();
+        settle_pose(&mut entry, &models, &mut revs, &e, &r, false, 1.0, None);
+        assert_eq!(entry.pose_rev, 1);
+        let first = entry.pose.as_ref().unwrap().local_stand;
+        assert!(affine_bits_eq(&first, &fresh(&r, 1.0)));
+        // Turned since, while the plan drew it.
+        r.body_rot = (80.0, 100.0);
+        r.head_rot = (80.0, 100.0);
+        for (motion, rev) in [(0.25, 2), (0.75, 3), (0.75, 3)] {
+            settle_pose(&mut entry, &models, &mut revs, &e, &r, false, motion, None);
+            let now = entry.pose.as_ref().unwrap().local_stand;
+            assert!(affine_bits_eq(&now, &fresh(&r, motion)), "at {motion}");
+            assert!(!affine_bits_eq(&now, &first));
+            assert_eq!(entry.pose_rev, rev, "a new one only when it moved");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use ruthenium_data::v26_3::registries::EntityType;
 use ruthenium_javamath::mth;
-use ruthenium_sim::scene::Frame;
+use ruthenium_sim::scene::{Frame, OthersTick};
 
 /// Red (`0xFFFF_0000` ARGB -> `0xFF00_00FF` ABGR) for living entity eye-height rings.
 const EYE_LINE_ABGR: u32 = 0xFF00_00FF;
@@ -133,12 +133,14 @@ fn push_ring(out: &mut Vec<ExtraLine>, x: [f32; 2], y: f32, z: [f32; 2], width: 
     }
 }
 
-/// Gathers depth-tested entity hitbox line segments for `frame` at `partial` tick into `out`
-/// (the partial tick that goes on while the level is frozen: a frozen entity's box
+/// Gathers depth-tested entity hitbox line segments for `frame` into `out`: the player's
+/// own, and what carries them, at `motion` and the rest at `others`, as they are drawn
+/// (partial ticks that go on while the level is frozen: a frozen entity's box
 /// stands where its last tick left it, `EntityHitboxDebugRenderer.java:41`).
 pub fn gather(
     frame: &Frame,
-    partial: f32,
+    others: OthersTick,
+    motion: f32,
     camera: [f64; 3],
     base_width: f32,
     style: &HitboxStyle,
@@ -146,21 +148,23 @@ pub fn gather(
 ) {
     out.clear();
     let width = base_width * style.width;
-    let unfrozen = partial;
     // The local player's own box only from a detached camera (F5), as
     // `EntityHitboxDebugRenderer` draws the camera entity's out of the first person.
     let entities = frame
-        .entities
+        .others(others)
         .iter()
         .filter(|e| e.id != frame.player.entity_id);
     for e in entities.chain(&frame.own) {
+        let e = frame.as_drawn(e, others);
         if e.size[0] <= 0.0 || e.size[1] <= 0.0 {
             continue;
         }
         let partial = if frame.tick_entity_frozen(e.id) {
             1.0
+        } else if frame.moves_with_player(e.id, e.vehicle) {
+            motion
         } else {
-            unfrozen
+            others.partial
         };
         let at = ruthenium_sim::scene::place_at(e.old_position, e.position, e.on_ground, partial);
         let rel: [f32; 3] = std::array::from_fn(|i| (at[i] - camera[i]) as f32);
@@ -355,7 +359,15 @@ mod tests {
 
         let mut out = Vec::new();
         let style = HitboxStyle::default();
-        gather(&frame, 1.0, [0.0; 3], 2.5, &style, &mut out);
+        gather(
+            &frame,
+            OthersTick::at(1.0),
+            1.0,
+            [0.0; 3],
+            2.5,
+            &style,
+            &mut out,
+        );
         assert_eq!(out.len(), 17);
         assert!(
             out[..12]
@@ -369,7 +381,15 @@ mod tests {
         let mut mob = base_entity(3, EntityType::Zombie);
         mob.mob = Some(dummy_mob());
         frame.entities = std::sync::Arc::new(vec![mob]);
-        gather(&frame, 1.0, [0.0; 3], 2.5, &style, &mut out);
+        gather(
+            &frame,
+            OthersTick::at(1.0),
+            1.0,
+            [0.0; 3],
+            2.5,
+            &style,
+            &mut out,
+        );
         assert_eq!(out.len(), 17);
 
         // Non-living entities (dropped item, end crystal) emit only the 12 AABB edges.
@@ -380,7 +400,15 @@ mod tests {
         crystal.size = [2.0, 2.0];
         crystal.eye_height = 0.0;
         frame.entities = std::sync::Arc::new(vec![item, crystal]);
-        gather(&frame, 1.0, [0.0; 3], 2.5, &style, &mut out);
+        gather(
+            &frame,
+            OthersTick::at(1.0),
+            1.0,
+            [0.0; 3],
+            2.5,
+            &style,
+            &mut out,
+        );
         assert_eq!(out.len(), 24);
         assert!(out.iter().all(|l| l.abgr == 0xFFFF_FFFF));
 
@@ -394,7 +422,15 @@ mod tests {
             width: 2.0,
             ..style
         };
-        gather(&frame, 1.0, [0.0; 3], 2.5, &box_only, &mut out);
+        gather(
+            &frame,
+            OthersTick::at(1.0),
+            1.0,
+            [0.0; 3],
+            2.5,
+            &box_only,
+            &mut out,
+        );
         assert_eq!(out.len(), 12);
         assert!(out.iter().all(|l| l.width == 5.0));
 
@@ -404,11 +440,27 @@ mod tests {
             eye_line: false,
             ..style
         };
-        gather(&frame, 1.0, [0.0; 3], 2.5, &vector_only, &mut out);
+        gather(
+            &frame,
+            OthersTick::at(1.0),
+            1.0,
+            [0.0; 3],
+            2.5,
+            &vector_only,
+            &mut out,
+        );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].abgr, LOOK_VECTOR_ABGR);
         frame.entities = std::sync::Arc::new(vec![base_entity(4, EntityType::Item)]);
-        gather(&frame, 1.0, [0.0; 3], 2.5, &vector_only, &mut out);
+        gather(
+            &frame,
+            OthersTick::at(1.0),
+            1.0,
+            [0.0; 3],
+            2.5,
+            &vector_only,
+            &mut out,
+        );
         assert!(out.is_empty());
     }
 
@@ -433,6 +485,7 @@ mod tests {
         let mut out = Vec::new();
         gather(
             &frame,
+            OthersTick::at(0.5),
             0.5,
             [0.0; 3],
             2.5,
@@ -463,6 +516,7 @@ mod tests {
         let mut out = Vec::new();
         gather(
             &frame,
+            OthersTick::at(0.5),
             0.5,
             [0.0; 3],
             2.5,
@@ -486,6 +540,7 @@ mod tests {
         let mut out = Vec::new();
         gather(
             &frame,
+            OthersTick::at(0.5),
             0.5,
             [10.0, 64.0, -4.0],
             2.5,
@@ -531,7 +586,15 @@ mod tests {
         }
 
         let mut out = Vec::new();
-        gather(&frame, 1.0, [0.0; 3], 2.5, &style, &mut out);
+        gather(
+            &frame,
+            OthersTick::at(1.0),
+            1.0,
+            [0.0; 3],
+            2.5,
+            &style,
+            &mut out,
+        );
         assert_eq!(out.len(), cases.len() * 12);
         for (idx, &(_, kind, expected_argb)) in cases.iter().enumerate() {
             let expected_abgr = argb_to_abgr(expected_argb);
@@ -556,6 +619,7 @@ mod tests {
         let mut out = Vec::new();
         gather(
             &frame,
+            OthersTick::at(1.0),
             1.0,
             [0.0; 3],
             2.5,
@@ -568,6 +632,7 @@ mod tests {
         frame.own = Some(local);
         gather(
             &frame,
+            OthersTick::at(1.0),
             1.0,
             [0.0; 3],
             2.5,

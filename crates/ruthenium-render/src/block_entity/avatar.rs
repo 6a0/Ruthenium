@@ -903,7 +903,7 @@ fn cape_pose(r: &AvatarRecord, here: [f64; 3], body_rot: f32, partial: f32) -> C
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::model::{Model, ModelSet};
     use super::super::player_golden::{BATCH, CASES, LIMBS, SKINS, STANDS};
     use super::*;
@@ -1045,7 +1045,7 @@ mod tests {
         assert!(wrong.is_empty(), "{} batches: {wrong:?}", wrong.len());
     }
 
-    fn record() -> AvatarRecord {
+    pub(in crate::block_entity) fn record() -> AvatarRecord {
         AvatarRecord {
             skin: Arc::new(SkinSource::Player {
                 id: 0,
@@ -1093,7 +1093,7 @@ mod tests {
         }
     }
 
-    fn entity() -> EntityRecord {
+    pub(in crate::block_entity) fn entity() -> EntityRecord {
         EntityRecord {
             id: 1,
             uuid: 0,
@@ -1174,7 +1174,7 @@ mod tests {
     }
 
     /// Every model as one part without boxes, but the cape's on its body.
-    fn cape_model() -> ModelSet {
+    pub(in crate::block_entity) fn cape_model() -> ModelSet {
         let part = |position: [f32; 3], rotation: [f32; 3], faces, children| ModelPart {
             position,
             rotation,

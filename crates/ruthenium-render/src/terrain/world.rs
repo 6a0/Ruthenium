@@ -3861,7 +3861,7 @@ impl WorldRenderer {
         profiling::scope!("players_gather");
         // The own player from a detached camera (F5) is in `frame.own`.
         if frame
-            .entities
+            .others(seen.others)
             .iter()
             .chain(&frame.own)
             .all(|e| e.avatar.is_none())
@@ -3911,9 +3911,9 @@ impl WorldRenderer {
         textures: &TextureTable,
     ) {
         profiling::scope!("entities_gather");
-        let has_entities = match renderer.non_avatar_partition(frame) {
+        let has_entities = match renderer.non_avatar_partition(frame.others(seen.others)) {
             Some(has) => has,
-            None => frame.entities.iter().any(|e| {
+            None => frame.others(seen.others).iter().any(|e| {
                 e.avatar.is_none() && (e.look.is_some() || e.mob.is_some() || e.name.is_some())
             }),
         };

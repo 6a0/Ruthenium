@@ -3060,24 +3060,31 @@ impl Entities {
             e.delta = new_delta;
             e.set_y_rot(y);
             e.set_x_rot(x);
-            if matches!(
+            let (old, _, old_y, old_x) = crate::player::calculate_absolute(
+                e.old_position,
+                [0.0; 3],
+                e.old_rot.0,
+                e.old_rot.1,
+                position,
+                delta,
+                y_rot,
+                x_rot,
+                relatives,
+            );
+            e.old_position = if matches!(
                 e.look,
                 Some(look::Look::ItemFrame { .. } | look::Look::Painting { .. })
             ) {
-                e.old_position = e.position;
+                e.position
             } else {
-                let (old, _, _, _) = crate::player::calculate_absolute(
-                    e.old_position,
-                    [0.0; 3],
-                    0.0,
-                    0.0,
-                    position,
-                    delta,
-                    y_rot,
-                    x_rot,
-                    relatives,
-                );
-                e.old_position = old;
+                old
+            };
+            e.old_rot = (old_y, old_x);
+            if let Some(a) = &mut e.avatar {
+                a.set_old_rot(old_y, old_x);
+            }
+            if let Some(m) = &mut e.mob {
+                m.set_old_rot(old_y, old_x);
             }
         }
         e.on_ground = on_ground;
@@ -5798,6 +5805,36 @@ mod tests {
         let found = e.get(id).unwrap();
         e.avatar_record(found, teams, spectator, "Developer")
             .map(|r| *r)
+    }
+
+    /// `setValuesFromPositionPacket` for one too far to follow: its old angles are the
+    /// packet's too, so it isn't drawn turning there.
+    #[test]
+    fn a_player_teleported_far_faces_there_at_once() {
+        let mut e = Entities::new(PLAYER_ID, false);
+        e.chunk_loaded(0, 0);
+        add_player(&mut e, 7, "Far", [0.5, -60.0, 0.5]);
+        let far = play::PositionChange {
+            position: [200.5, -60.0, 0.5],
+            delta: [0.0; 3],
+            y_rot: 90.0,
+            x_rot: 30.0,
+            relatives: 0,
+        };
+        e.teleport(7, &far, true, &mut LocalPlayer::new());
+        let it = e.get(7).unwrap();
+        assert_eq!((it.y_rot, it.x_rot), (90.0, 30.0));
+        assert_eq!(it.old_position, far.position);
+        assert_eq!(it.old_rot, (90.0, 30.0));
+        assert_eq!(it.avatar.as_ref().unwrap().record().old_rot, (90.0, 30.0));
+        // One near is followed there.
+        let near = play::PositionChange {
+            position: [203.5, -60.0, 0.5],
+            y_rot: 0.0,
+            ..far
+        };
+        e.teleport(7, &near, true, &mut LocalPlayer::new());
+        assert_eq!(e.get(7).unwrap().old_rot, (90.0, 30.0));
     }
 
     #[test]

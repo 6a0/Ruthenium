@@ -1738,6 +1738,11 @@ struct Game {
     /// Cached entity snapshot shared across frames when no ticks or packets ran, avoiding
     /// rebuilding 400–800 `EntityRecord`s at render frame rate (500–3000 Hz).
     entities_snapshot: Arc<Vec<EntityRecord>>,
+    /// The snapshot as it last was in the tick before, and the level it is of.
+    entities_before: Option<Arc<Vec<EntityRecord>>>,
+    entities_epoch: u64,
+    /// What rides the player in it ([`Frame::riders`]).
+    entities_riders: Vec<i32>,
     entities_dropped_snapshot: u32,
     entities_has_outlines_snapshot: bool,
     entities_snapshot_key: (u64, bool, bool, bool),
@@ -2134,6 +2139,9 @@ impl Game {
             container_view: Arc::default(),
             publisher,
             entities_snapshot: Arc::new(Vec::new()),
+            entities_before: None,
+            entities_epoch: 0,
+            entities_riders: Vec::new(),
             entities_dropped_snapshot: 0,
             entities_has_outlines_snapshot: false,
             entities_snapshot_key: (u64::MAX, false, false, false),
@@ -3046,8 +3054,16 @@ impl Game {
                     .conduits_and_beacons(&mut f.conduits, &mut f.beacons);
                 let ent_key = (w.ticks, p.spectator, hud_hidden, highlight_players);
                 if self.entities_dirty || self.entities_snapshot_key != ent_key {
-                    let list = Arc::make_mut(&mut self.entities_snapshot);
-                    list.clear();
+                    // A new tick: what was drawn until now is the tick before's. (After
+                    // skipped ticks or a new level the two do not join.)
+                    let (last, epoch) = (self.entities_snapshot_key.0, f.epoch);
+                    if last != w.ticks || self.entities_epoch != epoch {
+                        self.entities_before = (last.wrapping_add(1) == w.ticks
+                            && self.entities_epoch == epoch)
+                            .then(|| Arc::clone(&self.entities_snapshot));
+                        self.entities_epoch = epoch;
+                    }
+                    let mut list = Vec::with_capacity(self.entities_snapshot.len() + 8);
                     let mut dropped = 0u32;
                     let mut has_outlines = false;
                     for e in w.entities.iter() {
@@ -3099,6 +3115,8 @@ impl Game {
                             outline,
                         });
                     }
+                    riders_of(p.entity_id, &list, &mut self.entities_riders);
+                    self.entities_snapshot = Arc::new(list);
                     self.entities_dropped_snapshot = dropped;
                     self.entities_has_outlines_snapshot = has_outlines;
                     self.entities_snapshot_key = ent_key;
@@ -3107,6 +3125,8 @@ impl Game {
                 if !Arc::ptr_eq(&f.entities, &self.entities_snapshot) {
                     f.entities = Arc::clone(&self.entities_snapshot);
                 }
+                f.entities_before.clone_from(&self.entities_before);
+                f.riders.clone_from(&self.entities_riders);
                 f.entities_dropped = self.entities_dropped_snapshot;
                 f.own = own.map(|(name, outline)| {
                     let avatar = f.player.avatar.clone();
@@ -5972,6 +5992,27 @@ impl Game {
     }
 }
 
+/// The entities of `list` that ride `id`, at any depth, but no players
+/// ([`Frame::riders`]).
+fn riders_of(id: i32, list: &[EntityRecord], out: &mut Vec<i32>) {
+    out.clear();
+    let mut from = 0;
+    let mut of = id;
+    loop {
+        out.extend(
+            list.iter()
+                .filter(|e| e.vehicle == Some(of) && e.avatar.is_none())
+                .map(|e| e.id),
+        );
+        // (No one rides itself, however far down.)
+        let Some(&next) = out.get(from).filter(|_| out.len() <= list.len()) else {
+            return;
+        };
+        of = next;
+        from += 1;
+    }
+}
+
 /// What the crosshair is on `partial` of the way into the tick
 /// (`raycastHitResult(partialTicks)`): the eyes and the view where they are drawn.
 fn frame_hit(
@@ -8449,6 +8490,65 @@ mod tests {
             },
         );
         assert_eq!(r.frame(50).camera_type, CameraType::ThirdPersonFront);
+    }
+
+    /// Each frame carries the entities as they last were in the tick before
+    /// ([`Frame::others_tick`]): kept through what comes between two ticks, none after
+    /// skipped ticks or another level.
+    #[test]
+    fn a_frame_has_the_tick_befores_entities() {
+        use ruthenium_data::v26_3::registries::EntityType;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let add = |id: i32, name: &str| {
+            play::Clientbound::AddEntity(Box::new(play::AddEntity {
+                entity_id: id,
+                uuid: id as u128,
+                entity_type: EntityType::from_name(name).unwrap().id() as i32,
+                position: [8.5, 1.0, 10.5],
+                movement: [0.0; 3],
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            }))
+        };
+        r.packet(add(900, "minecraft:zombie"));
+        let first = r.frame(50);
+        let second = r.frame(50);
+        let before = second.entities_before.as_ref().expect("the first tick's");
+        assert!(Arc::ptr_eq(before, &first.entities));
+        // Between two ticks: this tick's list is another, the one before stays.
+        r.packet(add(901, "minecraft:item_display"));
+        r.packet(add(902, "minecraft:text_display"));
+        r.packet(play::Clientbound::SetPassengers {
+            vehicle: 901,
+            passengers: vec![902],
+        });
+        let me = second.player.entity_id;
+        r.packet(play::Clientbound::SetPassengers {
+            vehicle: me,
+            passengers: vec![901],
+        });
+        let between = r.frame(10);
+        assert_eq!((between.ticks, between.entities.len()), (second.ticks, 3));
+        assert!(Arc::ptr_eq(
+            between.entities_before.as_ref().unwrap(),
+            &first.entities
+        ));
+        // What rides the player, and what rides that.
+        assert_eq!(between.riders, [901, 902]);
+        // The next tick's is what was last published before it.
+        let third = r.frame(40);
+        assert!(Arc::ptr_eq(
+            third.entities_before.as_ref().unwrap(),
+            &between.entities
+        ));
+        // Two ticks at once: their ends do not meet.
+        assert!(r.frame(100).entities_before.is_none());
+        assert!(r.frame(50).entities_before.is_some());
     }
 
     /// In powder snow the client counts the ticks frozen up itself, one a tick, to 140
