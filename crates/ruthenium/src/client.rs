@@ -3346,6 +3346,8 @@ fn terrain_json(s: &ruthenium_render::WorldStats) -> Value {
         "occluded_quads": s.occluded_quads,
         "block_entities_drawn": s.block_entities.drawn,
         "players_drawn": s.block_entities.players,
+        "capes_bent": s.block_entities.flexible_capes,
+        "cape_bend_degrees": s.block_entities.cape_curve_degrees,
         "names_drawn": s.block_entities.names,
         "shadow_pieces": s.block_entities.shadows,
         "block_entity_parts": s.block_entities.parts,

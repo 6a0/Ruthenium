@@ -40,6 +40,7 @@ use super::FastMap;
 use super::affine::Affine;
 use super::avatar::{self, Figure, InventoryPreview, Moment};
 use super::book::{self, BookState};
+use super::cape::{self, CapePhysics};
 use super::equipment::{self, EquipmentSet};
 use super::hand::{self, Hands, Shown};
 use super::model::{Model, ModelSet, Moved, PartDraw, Pose, Skull};
@@ -1701,6 +1702,10 @@ pub struct BlockEntityStats {
     pub draws: u32,
     /// Players and mannequins drawn.
     pub players: u32,
+    /// Capes drawn bent (the Capes module), and the widest bend among them from collar
+    /// to hem, in degrees.
+    pub flexible_capes: u32,
+    pub cape_curve_degrees: u32,
     /// Other entities drawn.
     pub entities: u32,
     /// Parts of the player's own hands and of what they hold.
@@ -3519,6 +3524,7 @@ struct VisiblePlayer {
 
 #[derive(Default)]
 struct PlayerCacheEntry {
+    cloth: Option<Box<cape::Cloth>>,
     skin: Option<(Arc<SkinSource>, u64, Look)>,
     worn: Option<CachedWorn>,
     worn_rev: u64,
@@ -4243,6 +4249,7 @@ pub(crate) struct BlockEntityRenderer {
     /// How strongly they tumble (1: as made), each one's tumble by its entity, and the
     /// mark of the last gathering, which the tumbles of entities still there carry.
     item_physics_tumble: f32,
+    cape_physics: Option<CapePhysics>,
     tumbles: HashMap<i32, tumble::Tumble>,
     tumble_mark: u32,
     shadows: Vec<ShadowRun>,
@@ -4821,6 +4828,7 @@ impl BlockEntityRenderer {
             enchant_book_shown: true,
             item_physics: false,
             item_physics_tumble: 1.0,
+            cape_physics: None,
             tumbles: HashMap::new(),
             tumble_mark: 0,
             shadows: Vec::new(),
@@ -4981,6 +4989,18 @@ impl BlockEntityRenderer {
     /// otherwise).
     pub fn enchant_set_book_shown(&mut self, on: bool) {
         self.enchant_book_shown = on;
+    }
+
+    /// How capes bend (the Capes module), or `None` for the game's stiff cape. Turning
+    /// it on or off lets go of what every cape was doing; a changed setting does not, so
+    /// the cloths go on from where they are while a slider is dragged.
+    pub(crate) fn set_cape_physics(&mut self, physics: Option<CapePhysics>) {
+        if self.cape_physics.is_some() != physics.is_some() {
+            for entry in &mut self.player_cache_arena {
+                entry.cloth = None;
+            }
+        }
+        self.cape_physics = physics;
     }
 
     /// Whether dropped items tumble and come to rest on a side (the Item Physics module).
@@ -8302,8 +8322,35 @@ impl BlockEntityRenderer {
                     camera,
                 };
                 let figure = Figure::new_with_cape(e, r, at, need_cape, pitch);
+                // Fade the deformation over the last eight blocks before switching
+                // back to a single draw. No cloth allocation for players without capes.
+                let bend = self
+                    .cape_physics
+                    .filter(|_| {
+                        need_cape
+                            && figure.wears_cape()
+                            && away < 32.0 * 32.0
+                            && self.models.cape_mesh.is_some()
+                    })
+                    .map(|config| {
+                        // The clock the cape's own angles go by (`Moment::motion`).
+                        let time = (f64::from(r.age) + f64::from(motion)) / 20.0;
+                        let fade = ((32.0 - away.sqrt()) / 8.0).min(1.0) as f32;
+                        entry
+                            .cloth
+                            .get_or_insert_with(Default::default)
+                            .advance_player(e, time, figure.cape, config, fade)
+                    });
                 self.add_player_parts(
-                    &figure, r, look, crouching, partial, light, atlases, textures,
+                    &figure,
+                    r,
+                    look,
+                    crouching,
+                    partial,
+                    light,
+                    atlases,
+                    textures,
+                    bend.as_ref(),
                 );
             }
             self.stats.players += 1;
@@ -9831,6 +9878,7 @@ impl BlockEntityRenderer {
         light: u32,
         atlases: Atlases,
         textures: &TextureTable,
+        bend: Option<&cape::Bend>,
     ) {
         let (layer, colour) = if r.invisible {
             (SKIN_INVISIBLE, INVISIBLE)
@@ -9962,18 +10010,31 @@ impl BlockEntityRenderer {
                 });
             let place = figure.cape_transform();
             for p in &self.parts {
-                self.instances.push(Instance {
-                    batch: (SOLID, 0, p.first_quad),
-                    quads: p.quads,
-                    transform: place.then_inner(p.transform),
-                    light,
-                    colour: WHITE,
-                    texture: cape,
-                    // A cape does not redden.
-                    hurt: false,
-                    glint: Glint::None,
-                    source: 0,
-                });
+                let transform = place.then_inner(p.transform);
+                let mut emit = |first, quads, transform| {
+                    self.instances.push(Instance {
+                        batch: (SOLID, 0, first),
+                        quads,
+                        transform,
+                        light,
+                        colour: WHITE,
+                        texture: cape,
+                        // A cape does not redden.
+                        hurt: false,
+                        glint: Glint::None,
+                        source: 0,
+                    })
+                };
+                if let (Some(mesh), Some(bend)) = (&self.models.cape_mesh, bend) {
+                    self.stats.flexible_capes += 1;
+                    self.stats.cape_curve_degrees =
+                        self.stats.cape_curve_degrees.max(bend.curve_degrees());
+                    for (first, count, strip) in mesh.strips(bend) {
+                        emit(first, count, transform.then_inner(strip));
+                    }
+                } else {
+                    emit(p.first_quad, p.quads, transform);
+                }
             }
         }
     }
@@ -10026,6 +10087,7 @@ impl BlockEntityRenderer {
             light,
             atlases,
             textures,
+            None,
         );
         for inst in &mut self.instances {
             inst.transform = gui_transform.then_inner(inst.transform);

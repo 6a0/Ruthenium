@@ -2474,6 +2474,12 @@ impl Menu {
                     server: &self.mods.server,
                 },
             );
+            renderer.set_cape_physics(view_mods::cape_config(profile, &world_gate).map(|c| {
+                ruthenium_render::CapePhysics {
+                    stiffness: c.stiffness,
+                    flutter: c.flutter,
+                }
+            }));
             renderer.item_physics_set(item_physics);
             renderer.item_physics_tumble_set(view_mods::item_physics_tumble(profile));
             let overlay = ruthenium_mods::block_overlay_style(profile, &world_gate).map(|o| {

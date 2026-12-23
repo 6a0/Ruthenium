@@ -41,6 +41,7 @@ pub use atmosphere::{
     AtmosphereOptions, Fog, FogInputs, LookOverrides, Medium, fog, rain_fog_target,
 };
 pub use backdrop::Veil;
+pub use block_entity::cape::CapePhysics;
 pub use block_entity::nametag::NametagStyle;
 pub use block_entity::renderer::{OverlayTweaks, ViewOptions};
 pub use block_marks::{BlockOverlay, MarkStats, STAGES as CRACK_STAGES};
@@ -1147,6 +1148,7 @@ pub struct Renderer {
     /// strongly they tumble.
     item_physics: bool,
     item_physics_tumble: f32,
+    cape_physics: Option<CapePhysics>,
     /// First-person overlay tweaks (low fire, low shield, small totem pop).
     overlay_tweaks: OverlayTweaks,
     /// Entity hurt tint colour (ABGR) and whether worn armour tints too.
@@ -1427,6 +1429,7 @@ impl Renderer {
             enchant_book_shown: true,
             item_physics: false,
             item_physics_tumble: 1.0,
+            cape_physics: None,
             overlay_tweaks: OverlayTweaks::default(),
             hurt_colour_abgr: terrain::world::VANILLA_HURT_COLOUR,
             hurt_armour: false,
@@ -1738,6 +1741,7 @@ impl Renderer {
             b.set_cull_model_backs(self.cull_model_backs);
             b.enchant_set_book_shown(self.enchant_book_shown);
             b.set_gui_glint_options(self.gui_glint_options);
+            b.set_cape_physics(self.cape_physics);
             b.item_physics_set(self.item_physics);
             b.item_physics_tumble_set(self.item_physics_tumble);
             b.set_overlay_tweaks(self.overlay_tweaks);
@@ -1863,6 +1867,7 @@ impl Renderer {
                     b.set_cull_model_backs(self.cull_model_backs);
                     b.enchant_set_book_shown(self.enchant_book_shown);
                     b.set_gui_glint_options(self.gui_glint_options);
+                    b.set_cape_physics(self.cape_physics);
                     b.item_physics_set(self.item_physics);
                     b.item_physics_tumble_set(self.item_physics_tumble);
                     b.set_overlay_tweaks(self.overlay_tweaks);
@@ -2275,6 +2280,14 @@ impl Renderer {
 
     pub fn enchant_book_shown(&self) -> bool {
         self.enchant_book_shown
+    }
+
+    /// Use flexible capes in the world, or the original rigid model when disabled.
+    pub fn set_cape_physics(&mut self, physics: Option<CapePhysics>) {
+        self.cape_physics = physics;
+        if let Some(b) = &mut self.block_entities {
+            b.set_cape_physics(physics);
+        }
     }
 
     /// Whether dropped items tumble as they fly and come to rest on a side, drawn only

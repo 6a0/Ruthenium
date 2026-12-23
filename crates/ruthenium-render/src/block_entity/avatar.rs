@@ -396,13 +396,19 @@ pub(super) struct CapePose {
     pub lean_sideways: f32,
 }
 
+impl CapePose {
+    pub fn pitch(self) -> f32 {
+        (6.0 + self.lean / 2.0 + self.flap) * DEGREE
+    }
+}
+
 /// A figure ready to be drawn.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Figure {
     /// From the model's space to blocks from the camera.
     pub transform: Affine,
     pub limbs: Limbs,
-    cape: CapePose,
+    pub(super) cape: CapePose,
     chest: Chest,
     parts: u8,
     spectator: bool,
@@ -752,7 +758,7 @@ impl Figure {
             let c = self.cape;
             m.then = Affine::IDENTITY
                 .rotate_y(-PI)
-                .rotate_x((6.0 + c.lean / 2.0 + c.flap) * DEGREE)
+                .rotate_x(c.pitch())
                 .rotate_z(c.lean_sideways / 2.0 * DEGREE)
                 .rotate_y((180.0 - c.lean_sideways / 2.0) * DEGREE);
         }
@@ -1547,5 +1553,40 @@ pub(super) mod tests {
         );
         assert!((fig_flip.limbs.head.turn[0] + fig_u.limbs.head.turn[0]).abs() < 1e-6);
         assert!((fig_flip.limbs.head.turn[1] + fig_r.limbs.head.turn[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remote_cape_flutters_even_when_strafing_without_forward_lean() {
+        use super::super::cape::{CapePhysics, Cloth};
+        let mut cloth = Cloth::default();
+        let config = CapePhysics {
+            stiffness: 0.5,
+            flutter: 0.4,
+        };
+        let mut r = record();
+        let mut e = entity();
+        let mut curve = Vec::new();
+        for frame in 0..=90 {
+            r.age = frame / 3;
+            if frame > 30 {
+                e.old_position[0] = -0.25;
+                r.cloak = (e.old_position, e.position);
+            }
+            let at = Moment {
+                partial: (frame % 3) as f32 / 3.0,
+                camera: [0.0; 3],
+                motion: (frame % 3) as f32 / 3.0,
+            };
+            let figure = Figure::new_with_cape(&e, &r, at, true, None);
+            let seconds = (f64::from(r.age) + f64::from(at.motion)) / 20.0;
+            curve.push(
+                cloth
+                    .advance_player(&e, seconds, figure.cape, config, 1.0)
+                    .curve_degrees(),
+            );
+        }
+        assert!(curve[..30].iter().all(|&angle| angle < 5));
+        let moving = &curve[50..];
+        assert!(moving.iter().max().unwrap() - moving.iter().min().unwrap() > 10);
     }
 }
