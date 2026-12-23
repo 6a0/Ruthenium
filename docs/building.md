@@ -59,7 +59,8 @@ All are features of the `ruthenium` crate (`--features ruthenium/<name>`).
 | `tracy` | Stream CPU and GPU zones to the Tracy profiler |
 | `dev-offline` | Development only: join offline-mode servers on this machine or the local network without an account. CI checks that no release build has it |
 | `bundled-exporters` | Carry the exporter bundle inside the executable (build the bundle first) |
-| `self-install` | The build players download: it carries the bundle, installs itself when started with no arguments (with an app menu entry and, if asked, a desktop shortcut) and updates itself. `ruthenium uninstall` removes it again |
+| `bundled-licences` | Carry the licences of everything in the build, for `ruthenium licences` (run `cargo xtask licences` first) |
+| `self-install` | The build players download: it carries the bundle and the licences, installs itself when started with no arguments (with an app menu entry and, if asked, a desktop shortcut) and updates itself. `ruthenium uninstall` removes it again |
 
 ## Shaders
 
@@ -83,7 +84,7 @@ To profile, build with `--features ruthenium/tracy` and connect the [Tracy](http
 
 ## macOS
 
-`cargo xtask bundle` builds `target/bundle/Ruthenium.app` with a pinned MoltenVK inside (downloaded once into `cache/`, checked by SHA-256), so the app needs no Vulkan SDK. It is signed ad hoc: there is no Developer ID build yet.
+`cargo xtask bundle`, after `cargo xtask exporters` and `cargo xtask licences`, builds `target/bundle/Ruthenium.app` with a pinned MoltenVK inside (downloaded once into `cache/`, checked by SHA-256), so the app needs no Vulkan SDK. It is signed ad hoc: there is no Developer ID build yet.
 
 ## Before you push
 

@@ -17,6 +17,7 @@ mod input_script;
 mod install;
 mod join;
 mod language;
+mod licences;
 mod local_packs;
 mod menu;
 mod prepare_cmd;
@@ -383,6 +384,8 @@ resets them all, and without one they are imported from vanilla's options.txt ag
 commands:
   version
       Print the version and the disclaimer.
+  licences
+      Print the licences of Ruthenium and of everything in it.
   uninstall [--yes [--delete-data]]
       Remove the installed program and its shortcuts, asking first in a dialog
       (--yes doesn't ask), and if you say so your settings, accounts, screenshots
@@ -435,6 +438,7 @@ fn main() -> ExitCode {
             println!("{DISCLAIMER}");
             ExitCode::SUCCESS
         }
+        Some("licences" | "licenses") => licences::run(),
         Some("locate") => prepare_cmd::locate(&args[1..]),
         Some("prepare") => prepare_cmd::prepare(&args[1..]),
         Some("assets") => assets_cmd::run(&args[1..]),

@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 ruthenium-prepare = { path = "../crates/ruthenium-prepare" }
 ruthenium-update = { path = "../crates/ruthenium-update" }
 serde_json = "1.0.154"

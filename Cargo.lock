@@ -2434,6 +2434,7 @@ name = "ruthenium"
 version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "profiling",
  "ruthenium-assets",
  "ruthenium-audio",
@@ -3916,6 +3917,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "xtask"
 version = "0.0.2"
 dependencies = [
+ "flate2",
  "ruthenium-prepare",
  "ruthenium-update",
  "serde_json",

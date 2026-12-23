@@ -112,6 +112,6 @@ Ruthenium is published by **6a0**. Contact: [sixazero@outlook.com](mailto:sixaze
 
 The application is licensed under [GPL-3.0-or-later](LICENSE). Standalone libraries (for example `ruthenium-javamath`) are licensed MIT OR Apache-2.0, as stated in each crate.
 
-The menus use [Nunito](https://github.com/googlefonts/nunito) by The Nunito Project Authors, bundled under the SIL Open Font License 1.1 (see [crates/ruthenium-ui/fonts](crates/ruthenium-ui/fonts)).
+The menus use [Nunito](https://github.com/googlefonts/nunito) by The Nunito Project Authors, bundled under the SIL Open Font License 1.1 (see [crates/ruthenium-ui/fonts](crates/ruthenium-ui/fonts)). `ruthenium licences` prints the licences of all the libraries in a release.
 
 Minecraft is a trademark of Mojang Synergies AB. Ruthenium is not affiliated with or endorsed by Mojang or Microsoft.
