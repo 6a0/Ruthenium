@@ -811,8 +811,31 @@ How a frame is handed over is the driver's matter, and the two measured want opp
 |---|---|---|---|
 | NVIDIA 620.85, Linux | starts 43 to 53 µs after that frame's end | 18 µs after the submit, but 50 µs when submitted in the first 5 to 10 µs after the end | hold the submit until 10 µs after the end |
 | RADV (Radeon 890M), Linux | starts 14 to 28 µs after the end | 150 to 180 µs after the submit | submit 100 µs before the expected end |
+| Intel 101.7088 (N100), Windows | not measured | 0.4 to 0.7 ms from one frame's end to the next one's start, submitted after the end | submit before the expected end, by a time learnt from the GPU's timestamps |
 
 On the Radeon 890M (its frames cross to the compositor on the NVIDIA GPU, so only the comparison counts): base 1179 → 1568 frames a second (1% low 701 → 872), crowd 580 → 723 (387 → 451). A frame ahead (`--frames-ahead 1`) reaches the same rates there with lower lows (768, 382) and input a GPU frame older. Other drivers hold the submit as on NVIDIA, which on both was at least as fast as not overlapping (Radeon: 1363 and 649); they are not measured.
+
+### Intel on Windows
+
+A player's frame log from an Intel N100 (0.0.1, 2026-12-22, 43,000 frames) showed what holding the submit costs there. Of the frames that were ready before the end of the one before was seen, the time from submit to submit was longer than the GPU's time by 0.73 ms in a world and 0.43 ms in the menus (medians): the driver is slow to start a submitted frame, to say that one is done, or both. That is a cost a frame, whatever the frame holds, so it shows most at high frame rates: a menu frame with 0.3 ms of GPU work took 0.8 ms.
+
+So the submit goes before the expected end there, as on RADV, but by a time that is learnt (`Handover::Learnt`, `--handover learnt`): 8 µs earlier after a frame that found the GPU idle for more than 60 µs, 4 µs later after one that did not, between 50 µs and 1.2 ms. Only frames the main thread waited to start count, since where it is the slower side the gap is not the hand-over's.
+
+The same log showed the wait before a frame's start ending in steps of about 0.5 ms, Windows' timer, where 0.3 ms were kept for polling: frames started late. The sleep is now shorter by how late the last ones ended.
+
+**Not yet measured on Windows.** The figures below are an imitation on Linux (2026-12-23): a throwaway build on the Radeon 890M that sees each frame's end 0.4 ms late and wakes from sleep in steps of 0.5 ms, crowd scene, 15 s a run, in a private compositor at 1280×720 with another program on the machine. Compare within a line only.
+
+| Imitated | Submit after the end | Learnt | `--handover 800` |
+|---|---:|---:|---:|
+| frames a second / 1% low | 688 / 502 | 1216 / 624 | 1229 / 614 |
+| GPU idle between frames, median | 0.65 ms | 0.03 ms | 0.03 ms |
+| with 0.5 ms more work a frame on the main thread (medians of 3) | 548 / 363 | 911 / 557 | – |
+
+The time learnt was 0.38 ms. The shorter sleep alone, with the submit after the end, gave 672 frames a second against 615. Without the imitation the learnt time does on RADV what the fixed 100 µs do (1264 / 659 against 1281 / 670; after the end: 1180 / 696).
+
+With the main thread the slower side a frame still waits for the one two before it to be seen done, for its slot (`MAX_FRAMES_IN_FLIGHT` is 2), so the late news of a frame's end still costs half of itself there. A third slot would take that away.
+
+The frame log (`--frame-log`) has two columns for this: `gpu_gap_ns`, how long the GPU stood idle before the frame, and `ahead_ns`, how long before the expected end it was to be submitted.
 
 ### Fullscreen on KWin
 

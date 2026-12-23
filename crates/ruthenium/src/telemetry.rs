@@ -126,6 +126,10 @@ pub struct FrameSample {
     pub interval_ns: u64,
     /// GPU time, once it has been read back (0 until then).
     pub gpu_ns: u64,
+    /// How long the GPU stood idle before the frame, read back with `gpu_ns`.
+    pub gpu_gap_ns: Option<u64>,
+    /// How long before the end of the frame before it was to be submitted (0: after it).
+    pub ahead_ns: u64,
     pub phases: [u64; PHASE_COUNT],
     pub acquired: Acquired,
     pub presented: bool,
@@ -144,6 +148,8 @@ impl Default for FrameSample {
             cpu_ns: 0,
             interval_ns: 0,
             gpu_ns: 0,
+            gpu_gap_ns: None,
+            ahead_ns: 0,
             phases: [0; PHASE_COUNT],
             acquired: Acquired::default(),
             presented: false,
@@ -194,6 +200,8 @@ impl FrameSample {
             cpu_ns: ns(m.end - m.input),
             interval_ns,
             gpu_ns: 0,
+            gpu_gap_ns: None,
+            ahead_ns: t.ahead_ns,
             phases,
             acquired: t.acquired,
             presented,
@@ -638,6 +646,7 @@ impl Telemetry {
             && s.frame == g.frame
         {
             s.gpu_ns = g.nanos;
+            s.gpu_gap_ns = g.gap_nanos;
         }
         self.slow.gpu_time(g);
     }
@@ -688,7 +697,7 @@ impl Telemetry {
         for name in PHASE_NAMES {
             write!(out, ",{name}_ns")?;
         }
-        writeln!(out, ",acquired,presented,swapchains")?;
+        writeln!(out, ",acquired,presented,swapchains,ahead_ns,gpu_gap_ns")?;
         for s in log {
             write!(
                 out,
@@ -698,13 +707,19 @@ impl Telemetry {
             for v in s.phases {
                 write!(out, ",{v}")?;
             }
-            writeln!(
+            write!(
                 out,
-                ",{},{},{}",
+                ",{},{},{},{},",
                 s.acquired.name(),
                 u8::from(s.presented),
-                s.swapchains
+                s.swapchains,
+                s.ahead_ns
             )?;
+            // (Empty: not known.)
+            match s.gpu_gap_ns {
+                Some(gap) => writeln!(out, "{gap}")?,
+                None => writeln!(out)?,
+            }
         }
         if self.unlogged > 0 {
             eprintln!(
@@ -1192,6 +1207,7 @@ mod tests {
             acquire_ns: 100_000,
             acquired: Acquired::Image,
             hold_ns: 25_000,
+            ahead_ns: 0,
             submit_ns: 40_000,
             present_ns: 50_000,
             reap_ns: 0,
@@ -1267,6 +1283,7 @@ mod tests {
             GpuTime {
                 frame: 6,
                 nanos: 123,
+                gap_nanos: None,
             },
             false,
         );
@@ -1274,21 +1291,32 @@ mod tests {
             GpuTime {
                 frame: 8,
                 nanos: 456,
+                gap_nanos: Some(30),
             },
             true,
         );
         // Frames the log never saw change nothing.
-        t.gpu_time(GpuTime { frame: 4, nanos: 1 }, true);
+        t.gpu_time(
+            GpuTime {
+                frame: 4,
+                nanos: 1,
+                gap_nanos: None,
+            },
+            true,
+        );
         t.gpu_time(
             GpuTime {
                 frame: 99,
                 nanos: 1,
+                gap_nanos: None,
             },
             true,
         );
         let log = t.log.as_ref().unwrap();
         let gpu: Vec<u64> = log.iter().map(|s| s.gpu_ns).collect();
         assert_eq!(gpu, [0, 123, 0, 456]);
+        let gaps: Vec<Option<u64>> = log.iter().map(|s| s.gpu_gap_ns).collect();
+        assert_eq!(gaps, [None, None, None, Some(30)]);
         assert_eq!(t.gpu.len(), 3);
     }
 
@@ -1502,6 +1530,7 @@ mod tests {
                     GpuTime {
                         frame: 42,
                         nanos: 4_500_000,
+                        gap_nanos: None,
                     },
                     true,
                 );
@@ -1512,6 +1541,7 @@ mod tests {
                     GpuTime {
                         frame: 80,
                         nanos: 9_000_000,
+                        gap_nanos: None,
                     },
                     true,
                 );

@@ -119,18 +119,121 @@ pub enum Handover {
     /// turn in the kernel's queue: for a driver that starts a queued frame at once and one
     /// on an idle GPU late (RADV on amdgpu: 22 µs after the end against 150 to 180).
     BeforeEnd(Duration),
+    /// As [`Self::BeforeEnd`], with a time learnt from the GPU's timestamps
+    /// ([`AheadEstimator`]): for a driver that takes long over both the submit and saying
+    /// that a frame is done, by an amount not known beforehand (Intel's on Windows: an
+    /// N100's GPU stood idle 0.4 to 0.7 ms between frames submitted after the end).
+    Learnt,
 }
 
 impl Handover {
     /// What suits the driver, as far as it has been measured (2026-12-20: NVIDIA 620.85
-    /// and RADV, on Linux); elsewhere the submit after the end, which in both was no
-    /// slower than not overlapping at all.
+    /// and RADV, on Linux; 2026-12-23: Intel's on Windows, from a player's frame log);
+    /// elsewhere the submit after the end, which in the first two was no slower than not
+    /// overlapping at all.
     pub fn for_driver(driver: vk::DriverId) -> Handover {
         match driver {
             vk::DriverId::MESA_RADV => Handover::BeforeEnd(RADV_AHEAD),
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS => Handover::Learnt,
             _ => Handover::AfterEnd,
         }
     }
+
+    /// Whether a frame is submitted while the GPU still draws the one before.
+    fn queues(self) -> bool {
+        matches!(self, Handover::BeforeEnd(_) | Handover::Learnt)
+    }
+}
+
+/// How long before the end of the frame before a frame is submitted with
+/// [`Handover::Learnt`]: earlier while the GPU is seen to stand idle between frames, later
+/// while it is not. The steps settle where one frame in three finds the GPU idle for longer
+/// than [`AheadEstimator::NO_GAP`], so the turns other programs take on it, which come
+/// between frames however early they are submitted, don't drive it up.
+#[derive(Clone, Copy, Debug)]
+struct AheadEstimator {
+    ahead: Duration,
+}
+
+impl Default for AheadEstimator {
+    fn default() -> Self {
+        AheadEstimator {
+            ahead: Duration::from_micros(300),
+        }
+    }
+}
+
+impl AheadEstimator {
+    /// A gap no longer than this is what a queued frame needs to start (14 to 53 µs on the
+    /// drivers measured).
+    const NO_GAP: Duration = Duration::from_micros(60);
+    const EARLIER: Duration = Duration::from_micros(8);
+    const LATER: Duration = Duration::from_micros(4);
+    const LEAST: Duration = Duration::from_micros(50);
+    /// What this may cost in the age of a frame's input where the gap has another cause.
+    const MOST: Duration = Duration::from_micros(1200);
+
+    /// `gap`: how long the GPU stood idle before a frame. `had_room`: the main thread
+    /// waited before it started that frame, so it could have started it sooner; where it is
+    /// the slower of the two the gap says nothing.
+    fn record(&mut self, gap: Duration, had_room: bool) {
+        if !had_room {
+            return;
+        }
+        self.ahead = if gap > Self::NO_GAP {
+            (self.ahead + Self::EARLIER).min(Self::MOST)
+        } else {
+            self.ahead.saturating_sub(Self::LATER).max(Self::LEAST)
+        };
+    }
+}
+
+/// How late the system wakes the main thread from the sleep before a frame's start, by
+/// which [`FrameLoop::wait_to_start`] sleeps shorter. Linux wakes it within microseconds;
+/// Windows' timers go off in steps of about 0.5 ms (seen in the frame log of an Intel N100,
+/// 2026-12-22), longer than the time polled after the sleep, so frames started late.
+#[derive(Clone, Copy, Debug, Default)]
+struct SleepLate {
+    recent: LeadEstimator,
+    /// Sleeps left out only because of the margin since the last one taken.
+    skipped: u32,
+}
+
+impl SleepLate {
+    /// The longest margin: the most of a frame that is polled through instead of slept.
+    const MOST: Duration = Duration::from_millis(1);
+    /// After this many sleeps left out the margin is learnt anew, so a few late wakes don't
+    /// keep a core awake for good.
+    const FORGET: u32 = 2048;
+
+    /// How long to sleep when `left` remains, `spin` of which is polled in any case.
+    /// `None`: no sleep, poll.
+    fn sleep(&mut self, left: Duration, spin: Duration) -> Option<Duration> {
+        let margin = spin.max(self.recent.estimate().min(Self::MOST));
+        if left > margin {
+            self.skipped = 0;
+            return Some(left - margin);
+        }
+        if left > spin {
+            self.skipped += 1;
+            if self.skipped >= Self::FORGET {
+                *self = SleepLate::default();
+            }
+        }
+        None
+    }
+
+    fn record(&mut self, asked: Duration, slept: Duration) {
+        self.recent.record(slept.saturating_sub(asked));
+    }
+}
+
+/// The GPU's idle time between two frames in timestamp ticks: from one's end to the next
+/// one's start, 0 if that began before the other had ended.
+fn gap_ticks(end: u64, start: u64, bits: u32) -> u64 {
+    let gap = elapsed_ticks(end, start, bits);
+    let half = 1u64 << (bits.clamp(1, 64) - 1);
+    if gap >= half { 0 } else { gap }
 }
 
 /// How long before the end of the frame before a frame is submitted on RADV: with 100 µs
@@ -207,6 +310,8 @@ struct Slot {
     frame: u64,
     /// When that frame was submitted.
     submitted: Option<Instant>,
+    /// Whether the main thread waited before it started that frame ([`AheadEstimator`]).
+    had_room: bool,
     timed: bool,
     /// Zones recorded in the slot's frame for [`FrameLoop::zone_stats`], their names, and
     /// whether that frame belonged to the active measurement window.
@@ -269,6 +374,9 @@ struct PresentOp {
 pub struct GpuTime {
     pub frame: u64,
     pub nanos: u64,
+    /// How long the GPU stood idle between the frame before and this one, as far as this
+    /// program's frames go (`None`: the frame before was not timed).
+    pub gap_nanos: Option<u64>,
 }
 
 /// How a frame's acquire ended.
@@ -318,6 +426,9 @@ pub struct FrameTimings {
     /// Holding the finished frame back until the GPU was done with the one before
     /// ([`FrameLoop::set_overlap`]; 0: it was done already, or frames don't overlap).
     pub hold_ns: u64,
+    /// How long before the expected end of the frame before this one was to be submitted
+    /// (0: not before it, or frames don't overlap).
+    pub ahead_ns: u64,
     /// The `vkQueueSubmit2` call.
     pub submit_ns: u64,
     /// The `vkQueuePresentKHR` call (0: nothing was presented).
@@ -527,6 +638,12 @@ pub struct FrameLoop {
     /// over before the end of the one before is taken to need ([`Handover::BeforeEnd`]):
     /// one that ends sooner than expected finds nothing queued behind it.
     gpu_recent: WallWaitEstimator,
+    /// For [`Handover::Learnt`]: the time learnt; the number and end (in ticks) of the last
+    /// frame whose timestamps were read; and whether the frame about to start was waited for.
+    ahead: AheadEstimator,
+    last_end: (u64, u64),
+    start_had_room: bool,
+    sleep_late: std::cell::Cell<SleepLate>,
     policy: PresentPolicy,
     /// Whether a frame may be shown in the middle of a refresh where the policy is
     /// `NoVSync`: see [`Self::set_tearing`].
@@ -603,6 +720,7 @@ impl FrameLoop {
                 acquire: vk::Semaphore::null(),
                 frame: 0,
                 submitted: None,
+                had_room: false,
                 timed: false,
                 stat_zones: 0,
                 stat_collect: false,
@@ -650,6 +768,10 @@ impl FrameLoop {
             seen_done: std::cell::Cell::new((0, Duration::ZERO, false)),
             beyond_gpu: WallWaitEstimator::default(),
             gpu_recent: WallWaitEstimator::default(),
+            ahead: AheadEstimator::default(),
+            last_end: (0, 0),
+            start_had_room: false,
+            sleep_late: std::cell::Cell::new(SleepLate::default()),
             policy,
             tearing: true,
             frames_ahead_hint: 0,
@@ -942,6 +1064,7 @@ impl FrameLoop {
             self.handover = handover;
             self.wait_wall.set(WallWaitEstimator::default());
             self.beyond_gpu = WallWaitEstimator::default();
+            self.ahead = AheadEstimator::default();
         }
     }
 
@@ -1164,10 +1287,12 @@ impl FrameLoop {
             }
         }
         self.drain_present_timing();
+        self.start_had_room = false;
         if self.overlap && frames_ahead == 0 && self.policy == PresentPolicy::NoVSync {
             match self.handover {
                 Handover::AfterEnd => self.wait_to_start()?,
                 Handover::BeforeEnd(ahead) => self.wait_to_start_queued(ahead)?,
+                Handover::Learnt => self.wait_to_start_queued(self.ahead.ahead)?,
             }
             self.anti_lag_input();
             self.released = Some(Instant::now());
@@ -1240,8 +1365,7 @@ impl FrameLoop {
             // 0.4 ms wait came back when the frame was done, 1.3 ms later). Seeing the GPU
             // finish after it means the start came late: it is idle from now on, and the
             // time it took corrects the next start.
-            if self.gpu_spin.is_zero() || left > self.gpu_spin {
-                std::thread::sleep(left.saturating_sub(self.gpu_spin));
+            if self.sleep_before_start(left) {
                 if self.gpu_spin.is_zero() {
                     return Ok(());
                 }
@@ -1265,6 +1389,25 @@ impl FrameLoop {
                 }
             }
         }
+    }
+
+    /// Sleeps through what is long of the `left` until a frame's start, less the margin for
+    /// polling and for how late the system wakes the thread ([`SleepLate`]). `false`: there
+    /// was too little left to sleep.
+    fn sleep_before_start(&self, left: Duration) -> bool {
+        if self.gpu_spin.is_zero() {
+            std::thread::sleep(left);
+            return true;
+        }
+        let mut late = self.sleep_late.get();
+        let asked = late.sleep(left, self.gpu_spin);
+        if let Some(asked) = asked {
+            let from = Instant::now();
+            std::thread::sleep(asked);
+            late.record(asked, from.elapsed());
+        }
+        self.sleep_late.set(late);
+        asked.is_some()
     }
 
     /// [`Self::wait_to_start`] for [`Handover::BeforeEnd`]: the last frame submitted waits
@@ -1299,6 +1442,7 @@ impl FrameLoop {
         let began = before_done.map_or(sub, |done| done.max(sub));
         let end = began + QUEUED_START + self.gpu_recent.estimate();
         let start = start_before(end, self.lead.estimate() + ahead, sub);
+        self.start_had_room = start > Instant::now();
         let is_igpu = self.gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
         loop {
             let Some(left) = start
@@ -1307,8 +1451,7 @@ impl FrameLoop {
             else {
                 return Ok(());
             };
-            if self.gpu_spin.is_zero() || left > self.gpu_spin {
-                std::thread::sleep(left.saturating_sub(self.gpu_spin));
+            if self.sleep_before_start(left) {
                 if self.gpu_spin.is_zero() {
                     return Ok(());
                 }
@@ -1341,7 +1484,12 @@ impl FrameLoop {
         let ready = Instant::now();
         self.lead.record(ready.saturating_duration_since(released));
         let previous = number.saturating_sub(1);
-        if previous == 0 || matches!(self.handover, Handover::BeforeEnd(_)) {
+        if previous == 0 || self.handover.queues() {
+            self.timings.ahead_ns = match self.handover {
+                Handover::BeforeEnd(ahead) => ahead.as_nanos() as u64,
+                Handover::Learnt => self.ahead.ahead.as_nanos() as u64,
+                Handover::AfterEnd => 0,
+            };
             return Ok(());
         }
         if self.completed()? >= previous {
@@ -1709,6 +1857,7 @@ impl FrameLoop {
         let host_query_reset = self.gpu.caps().optional.host_query_reset;
         let slot = &mut self.slots[slot_index];
         slot.frame = number;
+        slot.had_room = std::mem::take(&mut self.start_had_room);
         let cmd = slot.cmd;
         // SAFETY: the slot's previous submission has completed (proven before
         // `prepare_next_slot` or waited above).
@@ -1823,9 +1972,19 @@ impl FrameLoop {
         let caps = self.gpu.caps();
         let elapsed = elapsed_ticks(ticks[0], ticks[1], caps.timestamp_bits);
         let ns = elapsed as f64 * f64::from(caps.timestamp_period_ns);
+        let (last_frame, last_end) = self.last_end;
+        let gap_nanos = (last_frame != 0 && last_frame + 1 == slot.frame).then(|| {
+            let gap = gap_ticks(last_end, ticks[0], caps.timestamp_bits);
+            (gap as f64 * f64::from(caps.timestamp_period_ns)) as u64
+        });
+        self.last_end = (slot.frame, ticks[1]);
+        if let Some(gap) = gap_nanos {
+            self.ahead.record(Duration::from_nanos(gap), slot.had_room);
+        }
         let gpu_time = GpuTime {
             frame: slot.frame,
             nanos: ns as u64,
+            gap_nanos,
         };
         let (seen_frame, seen_wall, seen_end) = self.seen_done.get();
         if seen_frame == gpu_time.frame && seen_frame != 0 {
@@ -2831,11 +2990,82 @@ mod tests {
             Handover::for_driver(vk::DriverId::MESA_RADV),
             Handover::BeforeEnd(RADV_AHEAD)
         );
+        assert_eq!(
+            Handover::for_driver(vk::DriverId::INTEL_PROPRIETARY_WINDOWS),
+            Handover::Learnt
+        );
         // Not measured: the hand-over that was no slower than none on both that were.
         assert_eq!(
             Handover::for_driver(vk::DriverId::INTEL_OPEN_SOURCE_MESA),
             Handover::AfterEnd
         );
+    }
+
+    #[test]
+    fn frames_are_submitted_earlier_until_the_gpu_is_not_idle_between_them() {
+        let us = Duration::from_micros;
+        // The gap closes once a frame is submitted 700 µs before the end.
+        let gap = |ahead: Duration| us(720).saturating_sub(ahead).max(us(20));
+        let mut est = AheadEstimator::default();
+        for _ in 0..200 {
+            est.record(gap(est.ahead), true);
+        }
+        assert!(est.ahead >= us(640) && est.ahead <= us(680), "{est:?}");
+        // Every fifth frame waits for another program's turn, however early it was.
+        for i in 0..1000 {
+            let g = if i % 5 == 0 { us(900) } else { gap(est.ahead) };
+            est.record(g, true);
+        }
+        assert!(est.ahead >= us(640) && est.ahead <= us(690), "{est:?}");
+        // With the main thread the slower side the gap is not the hand-over's.
+        let before = est.ahead;
+        est.record(us(3000), false);
+        est.record(us(0), false);
+        assert_eq!(est.ahead, before);
+        // Bounds: a gap nothing closes, and none at all.
+        for _ in 0..1000 {
+            est.record(us(3000), true);
+        }
+        assert_eq!(est.ahead, AheadEstimator::MOST);
+        for _ in 0..1000 {
+            est.record(us(0), true);
+        }
+        assert_eq!(est.ahead, AheadEstimator::LEAST);
+    }
+
+    #[test]
+    fn a_sleep_leaves_room_for_how_late_the_system_wakes() {
+        let us = Duration::from_micros;
+        let spin = us(300);
+        let mut late = SleepLate::default();
+        // Woken on time (Linux): only the time polled in any case is left.
+        assert_eq!(late.sleep(us(1000), spin), Some(us(700)));
+        late.record(us(700), us(705));
+        late.record(us(700), us(708));
+        assert_eq!(late.sleep(us(1000), spin), Some(us(700)));
+        assert_eq!(late.sleep(us(300), spin), None);
+        // Woken up to half a millisecond late (Windows): that much sooner.
+        late.record(us(700), us(1190));
+        late.record(us(700), us(1200));
+        assert_eq!(late.sleep(us(1000), spin), Some(us(510)));
+        assert_eq!(late.sleep(us(400), spin), None);
+        // Two hitches don't take the sleep away for good.
+        late.record(us(700), us(9000));
+        late.record(us(700), us(9000));
+        assert_eq!(late.sleep(us(1001), spin), Some(us(1)));
+        for _ in 0..SleepLate::FORGET {
+            assert_eq!(late.sleep(us(900), spin), None);
+        }
+        assert_eq!(late.sleep(us(900), spin), Some(us(600)));
+    }
+
+    #[test]
+    fn the_gap_between_frames_survives_the_counters_wrap() {
+        assert_eq!(gap_ticks(100, 130, 64), 30);
+        assert_eq!(gap_ticks((1 << 36) - 10, 20, 36), 30);
+        // The next frame began before this one had ended.
+        assert_eq!(gap_ticks(130, 100, 64), 0);
+        assert_eq!(gap_ticks(20, (1 << 36) - 10, 36), 0);
     }
 
     #[test]

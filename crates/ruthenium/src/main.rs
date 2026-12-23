@@ -90,10 +90,12 @@ With no command, opens the game window. Options:
                          GPU draws the one before, started so late that it is ready
                          as the GPU comes free (default: on; off: start when the
                          GPU is done)
-  --handover <after|µs>  how an overlapping frame reaches the GPU: submitted after
+  --handover <after|learnt|µs>
+                         how an overlapping frame reaches the GPU: submitted after
                          the frame before has ended, or so many microseconds before
-                         its expected end (default: what suits the driver;
-                         development)
+                         its expected end, or as long before it as keeps the GPU
+                         busy, learnt from its timestamps (default: what suits the
+                         driver; development)
   --gpu-spin <µs>        how long before the GPU is expected to finish a frame the
                          wait for it stops sleeping and polls (default 250; 0: it
                          sleeps until the GPU is done)
