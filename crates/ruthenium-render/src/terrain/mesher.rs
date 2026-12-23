@@ -6,7 +6,8 @@
 //! It does what 26.3's section compiler does for blocks drawn from models. A face whose
 //! neighbour hides it is left out (`Block.shouldRenderFace`). With Smooth Lighting on,
 //! the quads of a block that gives off no light and whose model has ambient occlusion
-//! are lit corner by corner from the blocks around ([`super::smooth`]). Any other quad is
+//! are lit corner by corner from the blocks around ([`super::smooth`]), and begin at the
+//! corner that has them cut into triangles the better way. Any other quad is
 //! lit flat (`ModelBlockRenderer.tesselateFlat`): on the block's boundary by the block
 //! it looks into, else by the block's own place. Every face is shaded by the direction
 //! it looks in (the dimension's cardinal light) and multiplied by its tint. Quads go to
@@ -202,7 +203,7 @@ fn in_halo(p: [i32; 3]) -> bool {
 
 /// What smooth lighting reads of the block at a place in or around the section (up to
 /// two blocks outside it), remembered for the places the scratch holds.
-#[inline]
+#[inline(always)]
 fn cell_at(
     n: &Neighbourhood,
     table: &BlockTable,
@@ -224,6 +225,17 @@ fn cell_at(
     } else {
         n.block(p[0], p[1], p[2])
     };
+    let cell = read_cell(n, table, id, p);
+    if held {
+        cells[i] = pack_cell(cell);
+    }
+    cell
+}
+
+/// [`cell_at`] for the block `id`, not remembered yet: apart, for the check before it to be
+/// small wherever it is used.
+#[inline(never)]
+fn read_cell(n: &Neighbourhood, table: &BlockTable, id: u16, p: [i32; 3]) -> Cell {
     let state = table.state(u32::from(id));
     let (block, sky) = light_at(n, state, p);
     let mut flags = 0;
@@ -236,11 +248,7 @@ fn cell_at(
     if state.flags & StateInfo::SOLID_RENDER != 0 {
         flags |= Cell::SOLID;
     }
-    let cell = Cell { block, sky, flags };
-    if held {
-        cells[i] = pack_cell(cell);
-    }
-    cell
+    Cell { block, sky, flags }
 }
 
 /// State-only permeability check for smooth-lighting diagonal gates (zero light reads).
@@ -683,6 +691,11 @@ impl Mesher {
                             quad_bytes[off..off + crate::terrain_vertex::VERTEX_BYTES]
                                 .copy_from_slice(&vbytes);
                         }
+                        // Drawn as corners 0, 1, 2 and 2, 3, 0: begun at the next corner, it is
+                        // the same quad cut the other way.
+                        if lit.cuts_across() {
+                            quad_bytes.rotate_left(crate::terrain_vertex::VERTEX_BYTES);
+                        }
                         layer.extend_from_slice(&quad_bytes);
                     };
                     // Whether each face is drawn is worked out once for all the parts.
@@ -743,7 +756,7 @@ impl Mesher {
                                             fl
                                         }
                                     };
-                                    let lit = if q.prebaked.is_partial() {
+                                    let lit = if q.prebaked.is_partial() || !cubic {
                                         let q_pos = q.positions();
                                         let face = Face::of(&q_pos, d, collision_full);
                                         fl.apply(&face, d, shade_of(q))
@@ -783,7 +796,7 @@ impl Mesher {
                                         fl
                                     }
                                 };
-                                let lit = if q.prebaked.is_partial() {
+                                let lit = if q.prebaked.is_partial() || !cubic {
                                     let q_pos = q.positions();
                                     let face = Face::of(&q_pos, d, collision_full);
                                     fl.apply(&face, d, shade_of(q))
@@ -1134,6 +1147,54 @@ mod tests {
     }
 
     #[test]
+    fn faces_around_a_dark_corner_are_cut_past_it() {
+        // Stone on a floor: each of the four faces touching it only at a corner is cut
+        // between its other two, and stays the same face with the same texture.
+        let mut world = World::new(&[(0, 0)]);
+        for x in 3..8 {
+            for z in 3..8 {
+                world.set(x, 5, z, testing::stone());
+            }
+        }
+        let bare = smooth_mesh(&mut world, [0, 0, 0]);
+        world.set(5, 6, 5, testing::stone());
+        let m = smooth_mesh(&mut world, [0, 0, 0]);
+        let top = |m: &SectionMesh, x: f32, z: f32| {
+            *quads(m)
+                .iter()
+                .find(|q| {
+                    let c = corners(q);
+                    facing(q) == Some(1)
+                        && c.iter().all(|p| p[1] == 6.0)
+                        && c.iter().any(|p| (p[0], p[2]) == (x, z))
+                        && c.iter().any(|p| (p[0], p[2]) == (x + 1.0, z + 1.0))
+                })
+                .expect("the floor's top there")
+        };
+        for (x, z, touching) in [
+            (4.0, 4.0, [5.0, 5.0]),
+            (6.0, 4.0, [6.0, 5.0]),
+            (4.0, 6.0, [5.0, 6.0]),
+            (6.0, 6.0, [6.0, 6.0]),
+        ] {
+            let q = top(&m, x, z);
+            let dark = corners(&q)
+                .iter()
+                .position(|p| [p[0], p[2]] == touching)
+                .expect("a corner at the stone");
+            assert!(
+                dark == 1 || dark == 3,
+                "the cut from corner 0 to 2 misses it"
+            );
+            let mut places = q.map(|v| (v.position, v.uv));
+            let mut before = top(&bare, x, z).map(|v| (v.position, v.uv));
+            places.sort_unstable();
+            before.sort_unstable();
+            assert_eq!(places, before);
+        }
+    }
+
+    #[test]
     fn a_diagonal_counts_only_where_light_gets_past_the_sides() {
         // The grey of the north-eastern corner of a block's top, with a block
         // diagonally beside the face there and `cover` above the two places next to it.
@@ -1191,22 +1252,28 @@ mod tests {
     }
 
     #[test]
-    fn a_face_inside_its_block_is_lit_from_there_under_a_solid_block() {
+    fn a_face_inside_its_block_is_lit_from_there_and_from_the_block_in_front() {
         // A slab under the top of its section, which is lit 2 by blocks; the section
         // above is lit 9.
-        let top = |above: u32| {
+        let top = |above: u32, around: i32| {
             let mut world = World::new(&[(0, 0)]);
             world.light(0, 0, 0, 15, 2);
             world.light(0, 1, 0, 15, 9);
             world.set(5, 15, 5, testing::slab());
-            world.set(5, 16, 5, above);
+            for x in 5 - around..=5 + around {
+                for z in 5 - around..=5 + around {
+                    world.set(x, 16, z, above);
+                }
+            }
             let m = smooth_mesh(&mut world, [0, 0, 0]);
             face_of(&m, 1).map(|v| v.block_light)
         };
-        // Solid above: the face's own place counts, with the three beside it.
-        assert_eq!(top(testing::stone()), [2 * 16; 4]);
-        // Else the place above does.
-        assert_eq!(top(testing::glass()), [(2 + 2 + 2 + 9) * 4; 4]);
+        // Its top is halfway between the two, also at a corner that one solid block
+        // above has a part in.
+        assert_eq!(top(testing::glass(), 1), [(2 + 9) * 8; 4]);
+        assert_eq!(top(testing::stone(), 0), [(2 + 9) * 8; 4]);
+        // With nothing but solid blocks above, its own level counts alone.
+        assert_eq!(top(testing::stone(), 1), [2 * 16; 4]);
     }
 
     #[test]
