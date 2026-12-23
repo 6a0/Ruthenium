@@ -11,9 +11,12 @@ on:
 permissions:
   contents: read
 
+# One at a time, with the releases. All that wait keep their place: without `queue`, this
+# would cancel a release that waits for another run to end.
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max
 
 defaults:
   run:
@@ -31,7 +34,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
       - name: The newest release
         id: newest
         run: |

@@ -14,6 +14,14 @@ if ! grep -q -a dev/ruthenium/exporters/Main.class "$program"; then
   echo "::error::the build has no exporter bundle"
   exit 1
 fi
+# The licences of what is in it go where it goes.
+licences=$("$program" licences | tr -d '\r')
+for text in 'GNU GENERAL PUBLIC LICENSE' 'SIL OPEN FONT LICENSE' 'The Rust standard library' 'sdl3-src'; do
+  if [[ "$licences" != *"$text"* ]]; then
+    echo "::error::the build's licences lack \"$text\""
+    exit 1
+  fi
+done
 # With an argument it neither installs itself nor opens a window. The updater asks a new
 # build the same question before it lets it in.
 said=$("$program" version | tr -d '\r')

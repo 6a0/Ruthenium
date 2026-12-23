@@ -1,6 +1,6 @@
 # Releasing
 
-A release is made by GitHub Actions from a tag. Nothing is built or signed on a developer's machine.
+A release is made by GitHub Actions, started by hand. Nothing is built or signed on a developer's machine.
 
 ## What a release is
 
@@ -12,40 +12,42 @@ The release `v<version>` on GitHub holds:
 | `ruthenium-linux-x86_64.tar.gz` | Linux players to download (a tarball keeps the right to run the file) |
 | `ruthenium-linux-x86_64` | what installed copies on Linux fetch |
 | `update-list.txt` | the signed list installed copies read (`crates/ruthenium-update`) |
-| `SHA256SUMS.txt` | checksums |
+| `ruthenium-licences.txt` | the licences of Ruthenium and of everything in the builds |
+| `SHA256SUMS.txt` | checksums of the files above but the list |
 
 Installed copies read `https://github.com/6a0/Ruthenium/releases/latest/download/update-list.txt`. GitHub's "latest" leaves out drafts and pre-releases, so a release must be a plain one, and the job publishes it only once every file is in it.
 
-Both builds are the self-installing one (`ruthenium/self-install`), carry the exporter bundle, and are stripped of the release profile's line tables. Each is checked before it goes anywhere (`.github/check-release-build.sh`): no development-only offline login in it, the bundle in it, the right answer to `version`, and no more than 64 MiB. The Linux build is made in an Ubuntu 22.04 container and refused if it asks for a C library newer than glibc 2.35.
+Both builds are the self-installing one (`ruthenium/self-install`), carry the exporter bundle and the licences, and are stripped of the release profile's line tables. Each is checked before it goes anywhere (`.github/check-release-build.sh`): no development-only offline login in it, the bundle and the licences in it, the right answer to `version`, and no more than 64 MiB. The Linux build is made in an Ubuntu 22.04 container and refused if it asks for a C library newer than glibc 2.35.
 
 Not there yet: a signature on the Windows file, and any macOS build (it needs Developer ID signing and notarization).
 
 ## Making one
 
-1. Set `version` under `[workspace.package]` in `Cargo.toml` (and let `Cargo.lock` follow: `cargo check`). Three numbers, nothing else: the updater orders versions as numbers and dots, so there is no `-beta`. It must be higher than every release before it.
+1. Set `version` under `[workspace.package]` in `Cargo.toml` (and let `Cargo.lock` follow: `cargo check`; CI fails if it doesn't). Three numbers, nothing else: the updater orders versions as numbers and dots, so there is no `-beta`. It must be higher than every release before it.
 2. Commit, push to `main`, and wait for CI to pass on that commit.
-3. Tag that commit and push the tag:
+3. While it is still the newest commit of `main`, start the release (or Actions, "Run workflow", with the box ticked):
 
    ```sh
-   git tag v0.1.0
-   git push origin v0.1.0
+   gh workflow run release.yml -f release=true
    ```
 
-The `Release` workflow then checks the tag against the version, that the commit is on `main` and that CI passed for it, builds, signs and publishes.
+The `Release` workflow then checks that CI passed for the commit and that the version is not taken, builds, signs and publishes. Don't tag the commit yourself: publishing makes the tag `v<version>`.
 
-**A tag is for good.** The repository's `versions` ruleset lets no `v*` tag be moved or deleted. If the workflow fails after the tag is pushed, run it again from the Actions page when the cause was outside the repository; when it needs a change to the repository, that change is a new commit and so a new version.
+**A tag is for good.** The repository's `versions` ruleset lets no `v*` tag be moved or deleted. That is why it comes last: when a run fails before it, nothing is used up. Mend the cause, on `main` if it is in the repository, and start again with the same version. If the run got as far as a draft release, delete the draft first.
+
+GitHub refuses to let a workflow tag a commit that changes a workflow file, unless a branch or a tag is at that commit. That happens only if `main` moved on while the release of such a commit was being built. Then delete the draft, tag the commit by hand, push the tag, and run the failed job again.
 
 ## Rehearsing
 
-Start the `Release` workflow by hand on `main` (Actions, "Run workflow", or `gh workflow run release.yml`). It builds the same files and keeps them with the run for 14 days, signs a list to show that signing works and throws it away, and releases nothing. Do this before the first release and after any change to the workflow. It is also how to get a build to hand to a tester.
+Start the `Release` workflow on `main` without asking for a release (Actions, "Run workflow", or `gh workflow run release.yml`). It builds the same files and keeps them with the run for 14 days, signs a list to show that signing works and throws it away, and releases nothing. Do this before the first release and after any change to the workflow. It is also how to get a build to hand to a tester.
 
-To try a change on other machines before it is on `main`, push it to the `experimental` branch and start the workflow there (`gh workflow run release.yml --ref experimental`). That run only builds: the signing job is skipped, since the `release` environment admits `main` and `v*` tags alone. CI does not run for that branch, so run the tests before pushing. The branch may be rewritten at any time; what has proved itself goes to `main`.
+To try a change on other machines before it is on `main`, push it to the `experimental` branch and start the workflow there (`gh workflow run release.yml --ref experimental`). That run only builds: the signing job is skipped, since the `release` environment is for `main`. CI does not run for that branch, so run the tests before pushing. The branch may be rewritten at any time; what has proved itself goes to `main`.
 
 ## The signing key
 
 Update lists are signed with an Ed25519 key. `KEYS` in `crates/ruthenium-update/src/lib.rs` holds the public halves installed copies accept: the releases' key and a spare.
 
-- The releases' key is the secret `RUTHENIUM_UPDATE_KEY` of the repository's `release` environment. That environment must let `main` (for rehearsals and renewals) and `v*` tags use it.
+- The releases' key is the secret `RUTHENIUM_UPDATE_KEY` of the repository's `release` environment. That environment must let `main` use it, and needs to let nothing else.
 - Only the workflows' signing jobs name that environment. They run GitHub's own actions and this repository's tools, and the key is in the environment of the one step that signs.
 - `cargo xtask update-key <file>` makes a key and prints its public half. Keep the file somewhere that outlasts a restart, and a copy offline.
 - To change keys: add the new public half to `KEYS`, release that (signed with the old key), wait until installed copies have it, then put the new key in the secret. A copy that never got that release can no longer update itself.

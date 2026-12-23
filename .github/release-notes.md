@@ -8,6 +8,8 @@ Ruthenium installs itself for your user, asks you to sign in with the Microsoft 
 
 There is no macOS build yet.
 
-`ruthenium-linux-x86_64` (without `.tar.gz`) and `update-list.txt` are what installed copies fetch to update themselves. `SHA256SUMS.txt` has every file's checksum.
+`ruthenium-linux-x86_64` (without `.tar.gz`) and `update-list.txt` are what installed copies fetch to update themselves. `SHA256SUMS.txt` has the downloads' checksums.
+
+Ruthenium is free software under the GPL, version 3 or later. `ruthenium-licences.txt` has its licence and those of the libraries in it (`ruthenium licences` prints them too).
 
 Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.
