@@ -1,4 +1,4 @@
-//! Text for the modern menus: Nunito (bundled, SIL OFL 1.1), shaped with rustybuzz (kerning
+//! Text for the modern menus: Nunito (bundled, SIL OFL 1.1), shaped with harfrust (kerning
 //! and the font's default features), drawn from a multi-channel signed distance field
 //! (MSDF) atlas built with fdsm, so one atlas renders crisp text at any size.
 //!
@@ -26,15 +26,16 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fdsm::bezier::scanline::FillRule;
+use fdsm::bezier::{Point, Segment};
 use fdsm::correct_error::{ErrorCorrectionConfig, correct_error_msdf};
 use fdsm::generate::generate_msdf;
 use fdsm::render::correct_sign_msdf;
 use fdsm::shape::Shape;
 use fdsm::transform::Transform;
+use harfrust::font::glyph::outline::{DrawMemory, DrawOptions, PathSink};
+use harfrust::{Buffer, Font as Face, GlyphId, ShapeOptions, ShaperFont};
 use image::Rgb32FImage;
 use rayon::prelude::*;
-use rustybuzz::ttf_parser::GlyphId;
-use rustybuzz::{Face, UnicodeBuffer};
 
 pub mod fallback;
 pub mod overlap;
@@ -112,7 +113,7 @@ impl Glyph {
 
 /// The menus' typeface at a set of weights, and the fallback fonts behind it.
 pub struct Fonts {
-    faces: Vec<(Weight, Face<'static>)>,
+    faces: Vec<(Weight, Face)>,
     fallback: Fallback,
     /// Obfuscated text's stand-ins, by font (made the first time a font's are needed).
     obf_pools: Mutex<HashMap<FaceId, Arc<ObfPool>>>,
@@ -313,10 +314,7 @@ impl Fonts {
                     .iter()
                     .min_by_key(|(b, _)| b.0.abs_diff(w.0))
                     .expect("bundled fonts");
-                (
-                    w,
-                    Face::from_slice(bytes, 0).expect("the bundled font parses"),
-                )
+                (w, Face::new(*bytes, 0).expect("the bundled font parses"))
             })
             .collect();
         Fonts {
@@ -328,7 +326,7 @@ impl Fonts {
     }
 
     /// The face for `weight`, or the nearest one loaded.
-    fn face(&self, weight: Weight) -> &Face<'static> {
+    fn face(&self, weight: Weight) -> &Face {
         &self
             .faces
             .iter()
@@ -347,7 +345,7 @@ impl Fonts {
     }
 
     /// The face a glyph of `id` comes from (none for Unifont's, which have no face).
-    fn face_of(&self, id: FaceId) -> Option<&Face<'static>> {
+    fn face_of(&self, id: FaceId) -> Option<&Face> {
         match id {
             FaceId::Nunito(w) => Some(self.face(w)),
             FaceId::System(file) => self.fallback()?.system?.face(file),
@@ -366,10 +364,10 @@ impl Fonts {
             let (shape, bbox) = unifont::outline(self.fallback()?.unifont?, c, bold)?;
             return Some((shape, bbox, unifont::ROWS_PER_EM));
         }
-        let (bbox, em) = self.glyph_box((id, glyph))?;
-        let mut shape = fdsm_ttf_parser::load_shape_from_face(self.face_of(id)?, GlyphId(glyph))?;
-        close_contours(&mut shape);
-        Some((shape, bbox, em))
+        let face = self.face_of(id)?;
+        let mut pen = Outline::default();
+        draw(face, glyph, &mut pen)?;
+        Some((pen.shape, pen.bounds.0?, f64::from(face.units_per_em())))
     }
 
     /// A glyph's box (`x_min, y_min, x_max, y_max`, its font's units, y up) and the
@@ -381,15 +379,9 @@ impl Fonts {
             return Some((bbox, unifont::ROWS_PER_EM));
         }
         let face = self.face_of(id)?;
-        let gid = GlyphId(glyph);
-        // A variable font's set weight moves the outline from its stored box: measure it.
-        let bbox = if face.is_variable() {
-            face.outline_glyph(gid, &mut NoOutline)?
-        } else {
-            face.glyph_bounding_box(gid)?
-        };
-        let bbox = [bbox.x_min, bbox.y_min, bbox.x_max, bbox.y_max].map(f64::from);
-        Some((bbox, f64::from(face.units_per_em())))
+        let mut bounds = Bounds::default();
+        draw(face, glyph, &mut bounds)?;
+        Some((bounds.0?, f64::from(face.units_per_em())))
     }
 
     /// The box round a shaped line's ink (`x_min, y_min, x_max, y_max`), in pixels from
@@ -420,10 +412,9 @@ impl Fonts {
     /// Capital height in ems (for centring text on a line).
     pub fn cap_height(&self, weight: Weight) -> f32 {
         let f = self.face(weight);
-        let cap = f
-            .capital_height()
-            .unwrap_or((f.units_per_em() as f32 * 0.7) as i16);
-        f32::from(cap) / f.units_per_em() as f32
+        f.metrics()
+            .cap_height
+            .map_or(0.7, |cap| cap.to_f32() / f32::from(f.units_per_em()))
     }
 
     /// Shapes one line of text: in runs of one font each, set end to end.
@@ -578,17 +569,20 @@ impl Fonts {
             let Some(face) = self.face_of(id) else {
                 continue;
             };
-            let mut buffer = UnicodeBuffer::new();
+            let mut buffer = Buffer::new();
             buffer.push_str(&text[range.clone()]);
             // Nunito has no right-to-left script: its runs read left to right, whatever
             // stray character comes first. Other runs are guessed (a Hebrew word reads
             // right to left).
             if matches!(id, FaceId::Nunito(_)) {
-                buffer.set_direction(rustybuzz::Direction::LeftToRight);
+                buffer.set_direction(harfrust::Direction::LeftToRight);
             }
-            let out = rustybuzz::shape(face, &[], buffer);
-            let scale = style.size / face.units_per_em() as f32;
-            for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
+            buffer.guess_segment_properties();
+            if harfrust::shape(&ShaperFont::new(face), &mut buffer, ShapeOptions::new()).is_err() {
+                continue;
+            }
+            let scale = style.size / f32::from(face.units_per_em());
+            for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
                 if !first {
                     x += track;
                 }
@@ -645,19 +639,16 @@ impl Fonts {
                 }
             }
         } else if let Some(face) = self.face_of(family) {
-            let em = face.units_per_em() as f32;
+            let em = f32::from(face.units_per_em());
             for c in obf_chars() {
-                let Some(g) = face.glyph_index(c) else {
+                let Some(g) = fallback::glyph_index(face, c) else {
                     continue;
                 };
-                if face.glyph_bounding_box(g).is_none() {
-                    continue;
-                }
-                if let Some(advance) = face.glyph_hor_advance(g) {
+                if fallback::has_ink(face, g) {
                     glyphs.push(ObfCandidate {
-                        advance: f32::from(advance) / em,
+                        advance: face.glyph_metrics().h_advance(g) / em,
                         face: family,
-                        id: g.0,
+                        id: g.to_u32() as u16,
                     });
                 }
             }
@@ -1495,35 +1486,91 @@ struct Field {
     plane: [f32; 4],
 }
 
-/// Takes an outline in and keeps none of it (for its bounding box).
-struct NoOutline;
+/// Draws a glyph's outline, in its font's units; none if the font has none for it.
+fn draw(face: &Face, glyph: u16, pen: &mut dyn PathSink) -> Option<()> {
+    let glyph = face.outline_glyphs().get(GlyphId::from(glyph))?;
+    glyph
+        .draw(&DrawOptions::new(), DrawMemory::Scratch, pen)
+        .ok()?;
+    Some(())
+}
 
-impl rustybuzz::ttf_parser::OutlineBuilder for NoOutline {
-    fn move_to(&mut self, _: f32, _: f32) {}
-    fn line_to(&mut self, _: f32, _: f32) {}
-    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
-    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+/// The box round an outline's points, control points and all (`x_min, y_min, x_max,
+/// y_max`); none before the first.
+#[derive(Default)]
+struct Bounds(Option<[f64; 4]>);
+
+impl Bounds {
+    fn take(&mut self, x: f32, y: f32) -> Point {
+        let (x, y) = (f64::from(x), f64::from(y));
+        let b = self.0.get_or_insert([x, y, x, y]);
+        *b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        Point::new(x, y)
+    }
+}
+
+impl PathSink for Bounds {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.take(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.take(x, y);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.take(x1, y1);
+        self.take(x, y);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.take(x1, y1);
+        self.take(x2, y2);
+        self.take(x, y);
+    }
     fn close(&mut self) {}
 }
 
-/// Closes every contour that does not end where it began with a line back to its start.
-/// A CFF outline closes its contours of itself, and ttf-parser 0.25 says so (`close`)
-/// before each new one and at a CFF glyph's `endchar` (`cff1.rs:569`), but CFF2 has no
-/// `endchar` and its parser (`cff2.rs`, `parse_char_string`) never closes the last
-/// contour; fdsm-ttf-parser adds a contour's closing line only on `close` or the next
-/// `move_to`. So the last contour of every glyph of a CFF2 font (Noto Sans CJK's
-/// variable file) came open, its fill ran out through the gap, and its field drew a
-/// block where an L, N, n or K was. TrueType's contours (Nunito's) are always closed.
-fn close_contours(shape: &mut Shape<Contour>) {
-    for contour in &mut shape.contours {
-        let (Some(first), Some(last)) = (contour.segments.first(), contour.segments.last()) else {
-            continue;
-        };
-        let (start, end) = (first.start(), last.end());
-        if start != end {
-            contour
-                .segments
-                .push(fdsm::bezier::Segment::line(end, start));
+/// An outline as fdsm takes it, and its box.
+#[derive(Default)]
+struct Outline {
+    shape: Shape<Contour>,
+    bounds: Bounds,
+    start: Point,
+    last: Point,
+}
+
+impl Outline {
+    fn push(&mut self, segment: Segment, end: Point) {
+        if let Some(contour) = self.shape.contours.last_mut() {
+            contour.segments.push(segment);
+        }
+        self.last = end;
+    }
+}
+
+impl PathSink for Outline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.start = self.bounds.take(x, y);
+        self.last = self.start;
+        self.shape.contours.push(Contour::default());
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let end = self.bounds.take(x, y);
+        self.push(Segment::line(self.last, end), end);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let control = self.bounds.take(x1, y1);
+        let end = self.bounds.take(x, y);
+        self.push(Segment::quad(self.last, control, end), end);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let c1 = self.bounds.take(x1, y1);
+        let c2 = self.bounds.take(x2, y2);
+        let end = self.bounds.take(x, y);
+        self.push(Segment::cubic(self.last, c1, c2, end), end);
+    }
+    /// An open contour's fill runs out through its gap: a line back to its start.
+    fn close(&mut self) {
+        if self.last != self.start {
+            self.push(Segment::line(self.last, self.start), self.start);
         }
     }
 }
@@ -1909,7 +1956,7 @@ mod tests {
         let keys: Vec<(FaceId, u16)> = weights
             .iter()
             .flat_map(|&w| {
-                let glyphs = fonts.face(w).number_of_glyphs();
+                let glyphs = fonts.face(w).num_glyphs() as u16;
                 (0..glyphs).map(move |g| (FaceId::Nunito(w), g))
             })
             .collect();

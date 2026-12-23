@@ -31,7 +31,7 @@ impl MappedFile {
         // - A file truncated in place under the map (`cp` over it, a rewrite) makes the
         //   pages past its new end fault: the game stops with SIGBUS the next time it
         //   reads there. A file rewritten in place to the same length shows its new bytes,
-        //   which the readers (the zip reader, ttf-parser) take as any other bytes: they
+        //   which the readers (the zip reader, read-fonts) take as any other bytes: they
         //   check every offset, so it is wrong text or a failed read, but formally it is
         //   undefined behaviour.
         // That is the accepted cost of reading in place (no copy of a 40 MiB jar or a

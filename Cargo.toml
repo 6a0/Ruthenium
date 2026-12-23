@@ -24,9 +24,9 @@ todo = "warn"
 opt-level = 3
 [profile.dev.package.nalgebra]
 opt-level = 3
-[profile.dev.package.rustybuzz]
+[profile.dev.package.harfrust]
 opt-level = 3
-[profile.dev.package.ttf-parser]
+[profile.dev.package.read-fonts]
 opt-level = 3
 [profile.dev.package.image]
 opt-level = 3
