@@ -128,8 +128,6 @@ pub struct FrameSample {
     pub gpu_ns: u64,
     /// How long the GPU stood idle before the frame, read back with `gpu_ns`.
     pub gpu_gap_ns: Option<u64>,
-    /// How long before the end of the frame before it was to be submitted (0: after it).
-    pub ahead_ns: u64,
     pub phases: [u64; PHASE_COUNT],
     pub acquired: Acquired,
     pub presented: bool,
@@ -149,7 +147,6 @@ impl Default for FrameSample {
             interval_ns: 0,
             gpu_ns: 0,
             gpu_gap_ns: None,
-            ahead_ns: 0,
             phases: [0; PHASE_COUNT],
             acquired: Acquired::default(),
             presented: false,
@@ -201,7 +198,6 @@ impl FrameSample {
             interval_ns,
             gpu_ns: 0,
             gpu_gap_ns: None,
-            ahead_ns: t.ahead_ns,
             phases,
             acquired: t.acquired,
             presented,
@@ -697,7 +693,7 @@ impl Telemetry {
         for name in PHASE_NAMES {
             write!(out, ",{name}_ns")?;
         }
-        writeln!(out, ",acquired,presented,swapchains,ahead_ns,gpu_gap_ns")?;
+        writeln!(out, ",acquired,presented,swapchains,gpu_gap_ns")?;
         for s in log {
             write!(
                 out,
@@ -709,11 +705,10 @@ impl Telemetry {
             }
             write!(
                 out,
-                ",{},{},{},{},",
+                ",{},{},{},",
                 s.acquired.name(),
                 u8::from(s.presented),
-                s.swapchains,
-                s.ahead_ns
+                s.swapchains
             )?;
             // (Empty: not known.)
             match s.gpu_gap_ns {
@@ -1207,7 +1202,6 @@ mod tests {
             acquire_ns: 100_000,
             acquired: Acquired::Image,
             hold_ns: 25_000,
-            ahead_ns: 0,
             submit_ns: 40_000,
             present_ns: 50_000,
             reap_ns: 0,

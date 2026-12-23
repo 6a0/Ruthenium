@@ -169,7 +169,7 @@ pub struct Options {
     /// `--overlap on|off`: whether, without VSync, a frame is recorded while the GPU draws
     /// the one before (`FrameLoop::set_overlap`; on unless said).
     pub overlap: Option<bool>,
-    /// `--handover after|learnt|<µs>`: how an overlapping frame is handed to the GPU, instead of
+    /// `--handover after|<µs>`: how an overlapping frame is handed to the GPU, instead of
     /// what suits the driver (`ruthenium_gpu::Handover`; development).
     pub handover: Option<ruthenium_gpu::Handover>,
     /// Benchmarks: draw only the background, no menus (an empty window's cost).
@@ -582,13 +582,12 @@ impl Options {
                     v => return Err(format!("--overlap: not on or off: {v}")),
                 },
                 "--handover" => {
-                    let v = value("after, learnt, or microseconds before the end")?;
+                    let v = value("after, or microseconds before the end")?;
                     o.handover = Some(match v.as_str() {
                         "after" => ruthenium_gpu::Handover::AfterEnd,
-                        "learnt" => ruthenium_gpu::Handover::Learnt,
                         us => ruthenium_gpu::Handover::BeforeEnd(Duration::from_micros(
                             us.parse().map_err(|_| {
-                                format!("--handover: not after, learnt or microseconds: {v}")
+                                format!("--handover: not after or microseconds: {v}")
                             })?,
                         )),
                     });
