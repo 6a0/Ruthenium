@@ -157,6 +157,7 @@ fn device(engine: &Mutex<Engine>, listener: &Arc<ListenerCell>, stop: &AtomicBoo
                 let opened = Instant::now();
                 let mut wait = Duration::ZERO;
                 let mut checked = opened;
+                let mut ran_dry: Option<Instant> = None;
                 while !stop.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(100));
                     if open.failed() {
@@ -176,6 +177,14 @@ fn device(engine: &Mutex<Engine>, listener: &Arc<ListenerCell>, stop: &AtomicBoo
                     }
                     if checked.elapsed() > Duration::from_secs(2) {
                         checked = Instant::now();
+                        // (The sound goes on after one, with a click at most.)
+                        if ran_dry.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                            let times = open.take_underruns();
+                            if times > 0 {
+                                ran_dry = Some(checked);
+                                eprintln!("[sound] the output ran dry {times} times");
+                            }
+                        }
                         if open.default_changed() {
                             eprintln!("[sound] the system's default output changed");
                             break;
@@ -206,7 +215,7 @@ fn device(engine: &Mutex<Engine>, listener: &Arc<ListenerCell>, stop: &AtomicBoo
 mod cpal_out {
     use std::sync::Arc;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig};
@@ -221,9 +230,31 @@ mod cpal_out {
     /// The most frames rendered at once; larger callbacks are filled in pieces.
     const CHUNK: usize = 4096;
 
+    /// What a stream's error callback has seen.
+    #[derive(Debug, Default)]
+    pub(super) struct Health {
+        failed: AtomicBool,
+        underruns: AtomicU32,
+    }
+
+    impl Health {
+        /// Notes an error. Some are only news, and the stream plays on: it moved to
+        /// another device with the system, it ran dry for a moment (a busy computer), or
+        /// its thread got no priority.
+        pub(super) fn note(&self, kind: cpal::ErrorKind) {
+            match kind {
+                cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {}
+                cpal::ErrorKind::Xrun => {
+                    self.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => self.failed.store(true, Ordering::Release),
+            }
+        }
+    }
+
     pub(super) struct Open {
         _stream: cpal::Stream,
-        failed: Arc<AtomicBool>,
+        health: Arc<Health>,
         name: String,
         rate: u32,
         channels: u16,
@@ -244,7 +275,12 @@ mod cpal_out {
         }
 
         pub(super) fn failed(&self) -> bool {
-            self.failed.load(Ordering::Acquire)
+            self.health.failed.load(Ordering::Acquire)
+        }
+
+        /// How often it ran dry since this was last asked.
+        pub(super) fn take_underruns(&self) -> u32 {
+            self.health.underruns.swap(0, Ordering::Relaxed)
         }
 
         pub(super) fn default_changed(&self) -> bool {
@@ -267,7 +303,7 @@ mod cpal_out {
         let format = supported.sample_format();
         let channels = supported.channels();
         let rate = supported.sample_rate();
-        let failed = Arc::new(AtomicBool::new(false));
+        let health = Arc::new(Health::default());
         let mut last = String::new();
         for buffer in [BufferSize::Fixed(BUFFER), BufferSize::Default] {
             let config = StreamConfig {
@@ -277,11 +313,11 @@ mod cpal_out {
             };
             let (mixer, link) = Mixer::new(rate, listener.clone());
             let built = match format {
-                SampleFormat::F32 => build::<f32>(&device, &config, mixer, &failed),
-                SampleFormat::I16 => build::<i16>(&device, &config, mixer, &failed),
-                SampleFormat::U16 => build::<u16>(&device, &config, mixer, &failed),
-                SampleFormat::I32 => build::<i32>(&device, &config, mixer, &failed),
-                SampleFormat::F64 => build::<f64>(&device, &config, mixer, &failed),
+                SampleFormat::F32 => build::<f32>(&device, &config, mixer, &health),
+                SampleFormat::I16 => build::<i16>(&device, &config, mixer, &health),
+                SampleFormat::U16 => build::<u16>(&device, &config, mixer, &health),
+                SampleFormat::I32 => build::<i32>(&device, &config, mixer, &health),
+                SampleFormat::F64 => build::<f64>(&device, &config, mixer, &health),
                 other => return Err(format!("unsupported sample format {other:?}")),
             };
             match built.and_then(|s| s.play().map(|()| s).map_err(|e| e.to_string())) {
@@ -289,7 +325,7 @@ mod cpal_out {
                     lock(engine).attach(link);
                     return Ok(Open {
                         _stream: stream,
-                        failed,
+                        health,
                         name: name(Some(&device)),
                         rate,
                         channels,
@@ -307,11 +343,11 @@ mod cpal_out {
         device: &cpal::Device,
         config: &StreamConfig,
         mut mixer: Mixer,
-        failed: &Arc<AtomicBool>,
+        health: &Arc<Health>,
     ) -> Result<cpal::Stream, String> {
         let channels = usize::from(config.channels.max(1));
         let mut scratch = vec![0.0f32; 2 * CHUNK];
-        let failed = failed.clone();
+        let health = health.clone();
         device
             .build_output_stream::<T, _, _>(
                 *config,
@@ -336,14 +372,38 @@ mod cpal_out {
                         }
                     }
                 },
-                move |e| {
-                    if e.kind() != cpal::ErrorKind::DeviceChanged {
-                        failed.store(true, Ordering::Release);
-                    }
-                },
+                move |e| health.note(e.kind()),
                 None,
             )
             .map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// An output that runs dry for a moment plays on; one that is gone is opened
+        /// again, which stops every sound.
+        #[test]
+        fn only_an_output_that_is_gone_has_failed() {
+            use cpal::ErrorKind;
+            let h = Health::default();
+            for kind in [
+                ErrorKind::Xrun,
+                ErrorKind::RealtimeDenied,
+                ErrorKind::DeviceChanged,
+                ErrorKind::Xrun,
+            ] {
+                h.note(kind);
+                assert!(!h.failed.load(Ordering::Acquire), "{kind:?}");
+            }
+            assert_eq!(h.underruns.load(Ordering::Relaxed), 2);
+            for kind in [ErrorKind::DeviceNotAvailable, ErrorKind::StreamInvalidated] {
+                let h = Health::default();
+                h.note(kind);
+                assert!(h.failed.load(Ordering::Acquire), "{kind:?}");
+            }
+        }
     }
 }
 
