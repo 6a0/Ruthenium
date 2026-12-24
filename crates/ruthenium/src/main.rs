@@ -431,6 +431,7 @@ fn main() -> ExitCode {
         ruthenium_platform::tune_allocator();
     }
     crash::install(started);
+    install::guard_libraries();
     // Servers on Mojang's list of blocked servers don't resolve, as in the game.
     ruthenium_net::resolve::check_blocked_servers(true);
     let args: Vec<String> = std::env::args().skip(1).collect();
