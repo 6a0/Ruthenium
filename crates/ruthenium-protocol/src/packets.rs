@@ -1883,6 +1883,13 @@ pub mod play {
             game_time: i64,
             clocks: Vec<(i32, ClockState)>,
         },
+        /// `ClientboundSetDefaultSpawnPositionPacket`: where the world's spawn is, which
+        /// compasses point to: its dimension and packed block position (which way one
+        /// faces there is skipped).
+        SetDefaultSpawnPosition {
+            dimension: String,
+            position: i64,
+        },
         /// `ClientboundInitializeBorderPacket`: the whole world border.
         InitializeBorder {
             center: [f64; 2],
@@ -2691,6 +2698,16 @@ pub mod play {
                         ));
                     }
                     Clientbound::SetTime { game_time, clocks }
+                }
+                C::SetDefaultSpawnPosition => {
+                    let dimension = r.identifier()?;
+                    let position = r.i64()?;
+                    let _yaw = r.f32()?;
+                    let _pitch = r.f32()?;
+                    Clientbound::SetDefaultSpawnPosition {
+                        dimension,
+                        position,
+                    }
                 }
                 C::InitializeBorder => Clientbound::InitializeBorder {
                     center: [r.f64()?, r.f64()?],
@@ -4240,6 +4257,18 @@ mod tests {
                 pos: [-3, 64, 100],
                 kind: 7,
                 tag: Some(sign),
+            }
+        );
+        let mut spawn = Vec::new();
+        wire::write_string(&mut spawn, "minecraft:overworld");
+        wire::write_i64(&mut spawn, -5);
+        wire::write_f32(&mut spawn, 90.0);
+        wire::write_f32(&mut spawn, 0.0);
+        assert_eq!(
+            play::Clientbound::decode(99, &spawn).unwrap(),
+            play::Clientbound::SetDefaultSpawnPosition {
+                dimension: "minecraft:overworld".into(),
+                position: -5,
             }
         );
         let mut t = Vec::new();

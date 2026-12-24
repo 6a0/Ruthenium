@@ -614,6 +614,10 @@ pub(crate) struct Atmosphere {
     /// The dimension's environment and its attributes, compiled.
     environment: Option<Arc<Environment>>,
     system: Option<AttributeSystem>,
+    /// The sun's turn and the moon's phase over the camera as last drawn, 0 to 1: what a
+    /// clock shows.
+    pub day: f32,
+    pub moon: f32,
     /// The biome of a chunk that is not loaded.
     plains: u16,
     probe: Probe,
@@ -651,6 +655,8 @@ impl Atmosphere {
             lightmap: LightmapInputs::default(),
             clocks: Vec::new(),
             time_shift: None,
+            day: 0.0,
+            moon: 0.0,
         }
     }
 
@@ -849,6 +855,8 @@ impl Atmosphere {
             self.rain_fog += (target - self.rain_fog) * (ticks * 0.2).min(1.0);
         }
         let sun_angle = float(read(Attribute::SunAngle));
+        self.day = sun_angle / 360.0;
+        self.moon = f32::from(read(Attribute::MoonPhase).moon_phase()) / 8.0;
         let sky_colour = rgb(read(Attribute::SkyColor));
         let sunrise = argb(read(Attribute::SunriseSunsetColor));
         let mut fog = fog(&FogInputs {

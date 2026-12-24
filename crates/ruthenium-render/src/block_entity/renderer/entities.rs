@@ -1226,6 +1226,7 @@ impl BlockEntityRenderer {
             };
             let look = e.look.as_ref();
             self.outline_from(e.outline);
+            self.owner = self.item_world.as_ref().map(|w| w.entity(e));
             // An item out of sight keeps its tumble for when it is seen again.
             if self.item_physics
                 && matches!(look, Some(Look::Item { .. }))
@@ -3192,6 +3193,7 @@ impl BlockEntityRenderer {
         items.resolve_each(id, &held, &mut |leaf| {
             any = true;
             let (mesh, transformation, special) = match leaf {
+                Drawn::BundleItem => return,
                 Drawn::Model {
                     mesh,
                     transformation,

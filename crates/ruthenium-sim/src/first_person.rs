@@ -157,6 +157,8 @@ pub struct FirstPersonRecord {
     pub bob: (f32, f32),
     pub x_bob: (f32, f32),
     pub y_bob: (f32, f32),
+    /// The body's turn in degrees (`yBodyRot`), which a compass in the hand goes by.
+    pub body_yaw: f32,
     /// What the main hand and the other hand show.
     pub held: [Stack; 2],
     pub heights: [(f32, f32); 2],
@@ -194,6 +196,7 @@ impl Default for FirstPersonRecord {
             bob: (0.0, 0.0),
             x_bob: (0.0, 0.0),
             y_bob: (0.0, 0.0),
+            body_yaw: 0.0,
             held: [Stack::empty(), Stack::empty()],
             heights: [(0.0, 0.0); 2],
             hands: Hands::Both,
@@ -397,6 +400,7 @@ impl FirstPerson {
         r.hurt_duration = self.hurt_duration;
         r.hurt_dir = self.hurt_dir;
         r.walk = self.walk;
+        r.body_yaw = self.body_rot.1;
         r.bob = self.bob;
         r.x_bob = self.x_bob;
         r.y_bob = self.y_bob;

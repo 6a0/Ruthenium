@@ -160,12 +160,18 @@ fn removing_takes_the_picked_stack_and_forgets_the_pick() {
     c.clone().write(&mut bundle, items);
     assert_eq!(bundle.bundle_selected(), 1);
     assert_eq!(bundle.copy().bundle_selected(), 1);
+    // Its item definition draws the pick, and goes by how full it is.
+    let drawn = |s: &Stack| s.c.bundle_item.as_ref().map(|s| s.describe());
+    assert_eq!(drawn(&bundle).as_deref(), Some("minecraft:dirt*16"));
+    assert_eq!(bundle.c.bundle_fullness, 0.5);
     let sent = ItemStack {
         item: bundle.item,
         count: 1,
         patch: (*bundle.patch).clone(),
     };
     assert_eq!(items.stack(&sent).bundle_selected(), -1);
+    assert_eq!(drawn(&items.stack(&sent)), None);
+    assert_eq!(items.stack(&sent).c.bundle_fullness, 0.5);
     assert_eq!(held(&items.stack(&sent), items).len(), 3);
     // The pick comes out first, then the front.
     let out = c.remove_one(items).unwrap();
@@ -180,6 +186,7 @@ fn removing_takes_the_picked_stack_and_forgets_the_pick() {
     c.write(&mut bundle, items);
     assert!(bundle.patch.get(Kind::BundleContents).is_none());
     assert_eq!(bundle.bundle_selected(), -1);
+    assert_eq!((drawn(&bundle), bundle.c.bundle_fullness), (None, 0.0));
     // Something that isn't a bundle has no contents.
     assert!(Contents::of(&stack(items, "minecraft:stone", 1), items).is_none());
 }

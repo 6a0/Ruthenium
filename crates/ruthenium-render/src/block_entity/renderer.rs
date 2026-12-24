@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use needles::{ItemWorld, Owner};
 use ruthenium_assets::Font;
 use ruthenium_assets::font::Glyph;
 use ruthenium_assets::item::{
-    ChestHalf, CopperGolemPose, Drawn, EndCubeEffect, HeadKind, Held, ItemMesh, ItemModels,
-    ItemTransform, LocalTime, Special, Tint,
+    ChestHalf, CopperGolemPose, CustomModelData, Drawn, EndCubeEffect, HeadKind, Held, ItemMesh,
+    ItemModels, ItemTransform, LocalTime, Needle, Special, Tint,
 };
 use ruthenium_data::v26_3::registries::{DataComponentType, Item as ItemRegistry};
 use ruthenium_gpu::{
@@ -67,6 +68,7 @@ mod maps;
 mod mob_anims;
 mod mobs;
 mod moving_blocks;
+mod needles;
 mod outline;
 mod portal;
 mod room;
@@ -90,6 +92,8 @@ mod loom_golden;
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
 mod mob_anim_golden;
+#[cfg(test)]
+mod needle_golden;
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
 mod spit_bullet_golden;
@@ -643,6 +647,60 @@ fn held<'a>(
         block_state: c.block_state.as_deref().map_or(&[][..], Vec::as_slice),
         has_component,
         local_time,
+        custom: c
+            .custom_model_data
+            .as_deref()
+            .map_or_else(CustomModelData::default, |d| CustomModelData {
+                floats: &d.floats,
+                flags: &d.flags,
+                strings: &d.strings,
+                colors: &d.colors,
+            }),
+        bundle_fullness: c.bundle_fullness,
+        bundle_selected: c.bundle_item.is_some(),
+        cast: false,
+        selected: false,
+        carried: false,
+        shift: false,
+        cooldown: 0.0,
+        dimension: None,
+        entity_type: None,
+        needle: None,
+    }
+}
+
+/// The same with what `world` and who has the stack say for it.
+fn held_by<'a>(
+    held: Held<'a>,
+    stack: &Stack,
+    context: ItemContext,
+    world: &'a ItemWorld,
+    owner: Option<&Owner>,
+    needle: &'a dyn Fn(Needle) -> f32,
+) -> Held<'a> {
+    let local = owner.is_some_and(|o| o.local);
+    // (In a hand by the arm; the player's own elsewhere by the very stack.)
+    let cast = match context {
+        ItemContext::ThirdPersonLeft
+        | ItemContext::ThirdPersonRight
+        | ItemContext::FirstPersonLeft
+        | ItemContext::FirstPersonRight => {
+            owner.and_then(|o| o.cast_left) == Some(context.is_left())
+        }
+        _ => local && world.is_cast(stack),
+    };
+    Held {
+        cast,
+        selected: local && world.is_selected(stack),
+        carried: local && world.carried != 0 && stack.identity == world.carried,
+        shift: world.shift,
+        cooldown: if local { world.cooldown(stack) } else { 0.0 },
+        dimension: Some(&world.dimension)
+            .filter(|d| !d.is_empty())
+            .map(|d| &**d),
+        entity_type: owner.and_then(|o| o.living),
+        needle: owner.map(|_| needle),
+        ..held
     }
 }
 
@@ -685,6 +743,11 @@ fn tint_colour(tints: &[Tint], index: i32, c: &Components) -> u32 {
         Some(Tint::Constant(rgb) | Tint::Default(rgb)) => *rgb,
         Some(Tint::Dye(default)) => c.dyed_color.unwrap_or(*default),
         Some(Tint::Potion(default)) => c.potion_color.unwrap_or(*default),
+        Some(Tint::Custom(i, default)) => {
+            let own = c.custom_model_data.as_ref().and_then(|d| d.colors.get(*i));
+            own.map_or(*default, |c| *c as u32 & 0xFF_FFFF)
+        }
+        Some(Tint::Firework(default)) => c.firework_color.unwrap_or(*default),
     }
 }
 
@@ -3324,6 +3387,8 @@ struct CachedHeldPart {
 
 struct CachedHeldHand {
     slot: HeldSlotKey,
+    /// Its holder has a line out with it.
+    cast: bool,
     left: bool,
     left_handed: bool,
     glint_active: bool,
@@ -4370,6 +4435,10 @@ pub(crate) struct BlockEntityRenderer {
     /// Cached wall-clock local time (`LocalTime.java`: refreshed once per second).
     local_time: Option<LocalTime>,
     local_time_at: std::time::Instant,
+    /// The level as items' definitions ask about it (taken out while one is read), and who
+    /// has the stacks drawn next.
+    item_world: Option<Box<ItemWorld>>,
+    owner: Option<Owner>,
     /// Bitmask of animated block-atlas sprite indices referenced by gathered models/items.
     pub(super) active_block_animated: u128,
     /// CPU copy of the active 16×16 lightmap (`0x00BB_GGRR`, indexed by `(sky << 4) | block`)
@@ -4910,6 +4979,8 @@ impl BlockEntityRenderer {
             christmas: is_christmas(SystemTime::now()),
             local_time: read_local_time(),
             local_time_at: std::time::Instant::now(),
+            item_world: Some(Box::default()),
+            owner: None,
             active_block_animated: 0,
             lightmap_rgb: [0x00FF_FFFF; 256],
             lightmap_rev: 1,
@@ -5864,6 +5935,7 @@ impl BlockEntityRenderer {
         self.gui.iter_mut().for_each(Vec::clear);
         self.skins.begin();
         self.refresh_local_time();
+        self.owner = None;
         self.active_block_animated = 0;
         self.runs.clear();
         self.name_runs.clear();
@@ -7047,6 +7119,8 @@ impl BlockEntityRenderer {
                                     && w.slots[3].matches(&r.worn[3])
                             }))
                     {
+                        let cast_left =
+                            (self.item_world.as_ref()).and_then(|w| w.cast_left(e.id, r));
                         let mut held_rev_key = [0u64; 2];
                         let mut held_valid = [false; 2];
                         let mut all_held_ok = true;
@@ -7067,6 +7141,7 @@ impl BlockEntityRenderer {
                                     && ch.skins_rev.is_none_or(|rev| rev == skins_rev)
                                     && ch.atlases == atlas_pair
                                     && ch.local_time.is_none_or(|lt| lt == self.local_time)
+                                    && ch.cast == (cast_left == Some(left))
                                     && ch.slot.matches(stack)
                                     && ch.plan_local.is_some()
                                 {
@@ -7869,6 +7944,8 @@ impl BlockEntityRenderer {
             };
             self.outline_from(e.outline);
             let r = e.avatar.as_deref().expect("avatar checked");
+            self.owner = self.item_world.as_ref().map(|w| w.avatar(e, r));
+            let cast_left = self.owner.and_then(|o| o.cast_left);
             // The local player's head pitches with the camera, which has the mouse's
             // turns the frame has not (F5: behind it, or before it looking back).
             let pitch = (idx == own_idx).then(|| {
@@ -8051,6 +8128,7 @@ impl BlockEntityRenderer {
                                         && ch.skins_rev.is_none_or(|rev| rev == skins_rev)
                                         && ch.atlases == atlas_pair
                                         && ch.local_time.is_none_or(|lt| lt == self.local_time)
+                                        && ch.cast == (cast_left == Some(left))
                                         && ch.slot.matches(stack)
                                 });
                                 if hit {
@@ -9790,6 +9868,7 @@ impl BlockEntityRenderer {
         };
         Some(CachedHeldHand {
             slot: HeldSlotKey::from_stack(stack),
+            cast: self.owner.and_then(|o| o.cast_left) == Some(left),
             left,
             left_handed,
             glint_active,
@@ -10090,6 +10169,7 @@ impl BlockEntityRenderer {
         let light = record_light(GUI_LIGHT.0, GUI_LIGHT.1);
         let world_sorted = std::mem::take(&mut self.sorted);
         let mut world = std::mem::take(&mut self.instances);
+        self.owner = self.item_world.as_ref().and_then(|w| w.player);
         self.add_player_parts(
             &figure,
             r,
@@ -10370,6 +10450,7 @@ impl BlockEntityRenderer {
         };
         let m = hands.trailing(m, seen.motion);
         let shield_offset = 0.7 * self.overlay_tweaks.shield_offset.clamp(0.0, 0.5);
+        self.owner = self.item_world.as_ref().and_then(|w| w.player);
         // The hands are gathered as everything else is, into a list of their own.
         std::mem::swap(&mut self.instances, &mut self.hand);
         std::mem::swap(&mut self.sorted, &mut self.hand_sorted);
@@ -11766,6 +11847,22 @@ impl BlockEntityRenderer {
         self.add_stack_in_context(stack, hand, how, context, light, atlases, textures)
     }
 
+    /// Takes in what items' definitions ask of the frame's level and player, before
+    /// anything of it is gathered; `day` and `moon`: the sun's turn and the moon's phase,
+    /// 0 to 1.
+    pub fn set_item_world(&mut self, frame: &Frame, day: f32, moon: f32) {
+        if let Some(w) = &mut self.item_world {
+            w.update(frame, day, moon);
+        }
+    }
+
+    /// Whether Shift is held (`extended_view`).
+    pub fn set_shift(&mut self, held: bool) {
+        if let Some(w) = &mut self.item_world {
+            w.shift = held;
+        }
+    }
+
     /// Refreshes the cached local time at most once per second (`LocalTime.java`), called
     /// once per frame in [`Self::begin`] instead of on every held item.
     fn refresh_local_time(&mut self) {
@@ -11797,7 +11894,31 @@ impl BlockEntityRenderer {
         let mut side_lit = None;
         let left = context.is_left();
         let has_component = |name: &str, _ignore_default: bool| has_component(stack, name);
-        let held = held(stack, how, context, &has_component, local_time);
+        let mut held = held(stack, how, context, &has_component, local_time);
+        // What goes by its holder or the level is made anew each time.
+        let world = self.item_world.take();
+        let owner = self.owner;
+        let live = items.is_live(id);
+        if live {
+            self.note_unsettled();
+        }
+        let seed = owner.map_or(0, |o| {
+            if o.living.is_some() {
+                o.seed.wrapping_add(context as i32)
+            } else {
+                o.seed
+            }
+        });
+        let needle = |n: Needle| match (&world, &owner) {
+            (Some(w), Some(o)) => w.needle(n, o, c.lodestone_at.as_ref(), seed),
+            _ => 0.0,
+        };
+        if (live || items.asks_cast(id))
+            && let Some(world) = &world
+        {
+            held = held_by(held, stack, context, world, owner.as_ref(), &needle);
+        }
+        let mut bundle_item = false;
         {
             // Without strength there is nothing of it to draw.
             let glints = c.glints()
@@ -11812,6 +11933,10 @@ impl BlockEntityRenderer {
             };
             items.resolve_each(id, &held, &mut |leaf| {
                 let (mesh, transformation) = match leaf {
+                    Drawn::BundleItem => {
+                        bundle_item = true;
+                        return;
+                    }
                     Drawn::Model {
                         mesh,
                         transformation,
@@ -11845,10 +11970,17 @@ impl BlockEntityRenderer {
                             &items, special, placed, stack, light, glints, how.gui, textures,
                         );
                     }
+                    Drawn::BundleItem => {}
                 }
             });
         }
         self.items = Some(items);
+        self.item_world = world;
+        // The stack picked out in a bundle, between the open bundle's two sides (its models
+        // are moved nearer and farther for it).
+        if bundle_item && let Some(inner) = &c.bundle_item {
+            let _ = self.add_stack_in_context(inner, hand, how, context, light, atlases, textures);
+        }
         side_lit
     }
 
@@ -12758,10 +12890,8 @@ impl BlockEntityRenderer {
             return AtlasItemResult::Pending;
         }
         if (stack.c.glints() && self.glint_visible())
-            || matches!(
-                stack.c.name,
-                "minecraft:compass" | "minecraft:recovery_compass" | "minecraft:clock"
-            )
+            || (self.items.as_ref().zip(stack.c.item_model.as_deref()))
+                .is_some_and(|(items, id)| items.is_live(id) || items.asks_cast(id))
         {
             return AtlasItemResult::Uncacheable;
         }
@@ -12791,6 +12921,7 @@ impl BlockEntityRenderer {
         let anim_before = self.active_block_animated;
         self.active_block_animated = 0;
         let unsettled_before = self.unsettled.get();
+        self.owner = self.item_world.as_ref().and_then(|w| w.player);
         let side_lit = self.add_held_at(stack, at, how, light, atlases, textures);
         let touched_animated = self.active_block_animated != 0;
         self.active_block_animated |= anim_before;
@@ -12847,10 +12978,20 @@ impl BlockEntityRenderer {
         let side = 16.0 * scale;
         let sorted = std::mem::take(&mut self.sorted);
         let mut gathered = std::mem::take(&mut self.instances);
+        let player = self.item_world.as_ref().and_then(|w| w.player);
         for item in items {
             let Some(stack) = slots.get(item.slot) else {
                 continue;
             };
+            // The player's, whatever slot it is in, with needles of the slot's own; the
+            // one before the others is on the cursor.
+            self.owner = player.map(|p| Owner {
+                seed: item.slot as i32,
+                ..p
+            });
+            if let Some(w) = &mut self.item_world {
+                w.carried = if item.z > 0.0 { stack.identity } else { 0 };
+            }
             // Pixels from the target's corner: the slot's middle, the model a slot wide
             // and upright, towards the eyes.
             let mut at = Affine::IDENTITY;
@@ -12910,6 +13051,7 @@ impl BlockEntityRenderer {
         let light = record_light(GUI_LIGHT.0, GUI_LIGHT.1);
         let sorted = std::mem::take(&mut self.sorted);
         let mut gathered = std::mem::take(&mut self.instances);
+        self.owner = self.item_world.as_ref().and_then(|w| w.player);
         for item in items {
             // As the hotbar's: the middle of its square, a square wide, upright.
             let side = 16.0 * item.scale * scale;
@@ -17912,10 +18054,23 @@ mod tests {
             Tint::Dye(2),
             Tint::Potion(3),
             Tint::Default(4),
+            Tint::Custom(1, 5),
+            Tint::Firework(6),
         ];
         let plain = Components::default();
-        let colours = |c: &Components| [-1, 0, 1, 2, 3, 4].map(|i| tint_colour(&tints, i, c));
+        let colours = |c: &Components| [-1, 0, 1, 2, 3, 6].map(|i| tint_colour(&tints, i, c));
         assert_eq!(colours(&plain), [0xFF_FFFF, 1, 2, 3, 4, 0xFF_FFFF]);
+        let own = |c: &Components| [4, 5].map(|i| tint_colour(&tints, i, c));
+        assert_eq!(own(&plain), [5, 6]);
+        let custom = Components {
+            custom_model_data: Some(Arc::new(ruthenium_sim::item::CustomModelData {
+                colors: vec![9, -1],
+                ..Default::default()
+            })),
+            firework_color: Some(7),
+            ..Components::default()
+        };
+        assert_eq!(own(&custom), [0xFF_FFFF, 7]);
         let dyed = Components {
             dyed_color: Some(0x12_3456),
             potion_color: Some(0x65_4321),

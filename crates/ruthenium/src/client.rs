@@ -2771,6 +2771,7 @@ fn run_inner(
             .as_ref()
             .filter(|w| w.frame.awaiting_section != 0)
             .map(|w| (w.frame.awaiting_section, w.frame.epoch, w.camera.position));
+        renderer.set_shift(shift_held);
         let world = world.as_ref().map(|w| WorldFrame {
             scene: &w.scene,
             camera: w.camera,

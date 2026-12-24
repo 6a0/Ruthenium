@@ -930,6 +930,9 @@ pub struct Frame {
     pub tick_unfrozen: Vec<i32>,
     /// The level's game time.
     pub game_time: i64,
+    /// Where compasses point: the world's spawn, and where the player died last.
+    pub spawn_point: Option<crate::item::GlobalPos>,
+    pub last_death: Option<crate::item::GlobalPos>,
     pub clocks: Vec<ClockSample>,
     /// Rain and thunder, 0 to 1 (the client keeps no earlier value to blend from).
     pub rain: f32,
@@ -1033,6 +1036,8 @@ impl Frame {
             frozen: false,
             tick_unfrozen: Vec::new(),
             game_time: 0,
+            spawn_point: None,
+            last_death: None,
             clocks: Vec::new(),
             rain: 0.0,
             thunder: 0.0,

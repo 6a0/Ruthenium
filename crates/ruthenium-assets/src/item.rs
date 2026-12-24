@@ -246,7 +246,11 @@ pub enum Tint {
     Dye(u32),
     /// The colour of the stack's potion, or this.
     Potion(u32),
-    /// What needs more of the stack or the world than is known here: this.
+    /// The colour of this number in the stack's `custom_model_data`, or this.
+    Custom(usize, u32),
+    /// The mean of the colours of the stack's firework star, or this.
+    Firework(u32),
+    /// One that is not known here: this.
     Default(u32),
 }
 
@@ -401,7 +405,18 @@ pub enum Condition {
         component: String,
         ignore_default: bool,
     },
-    /// What is never so for a thing in another's hand, or is not known here.
+    /// The flag of this number in the stack's `custom_model_data`.
+    Custom(usize),
+    /// A stack in the bundle is picked out.
+    BundleSelected,
+    /// Its holder has a line out with this very rod.
+    FishingRodCast,
+    /// The local player's selected stack, and the one on the cursor.
+    Selected,
+    Carried,
+    /// Shown in a GUI with Shift held.
+    ExtendedView,
+    /// One whose answer is not known here: it is not so.
     Never,
 }
 
@@ -419,6 +434,12 @@ pub enum Select {
         pattern: String,
         tz_offset: Option<i32>,
     },
+    /// The text of this number in the stack's `custom_model_data`.
+    Custom(usize),
+    /// The dimension it is seen in (`minecraft:overworld`).
+    Dimension,
+    /// What the living thing that has it is (`minecraft:player`).
+    EntityType,
     /// One whose answer is not known here: no case is taken.
     Unknown,
 }
@@ -439,8 +460,40 @@ pub enum Range {
     Count {
         normalize: bool,
     },
+    /// The number of this number in the stack's `custom_model_data`.
+    Custom(usize),
+    BundleFullness,
+    /// How much of its holder's cooldown for it is left, 1 to 0.
+    Cooldown,
+    Needle(Needle),
     /// One whose answer is not known here: nothing.
     Unknown,
+}
+
+/// A needle (`NeedleDirectionHelper`): a compass's or a clock's, how far round it is, 0
+/// to 1. It swings, so each has a state of its own, which goes by its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Needle {
+    /// From 0, each one's its own among a pack's definitions.
+    pub index: u32,
+    /// It swings towards where it points, or is there at once.
+    pub wobble: bool,
+    pub to: NeedleTo,
+}
+
+/// What a needle goes by (`CompassAngleState.CompassTarget`, `Time.TimeSource`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedleTo {
+    /// A compass that points nowhere.
+    Nowhere,
+    Lodestone,
+    Spawn,
+    /// Where its holder died last.
+    Recovery,
+    /// A clock that shows anything.
+    RandomTime,
+    Daytime,
+    MoonPhase,
 }
 
 /// A definition, or a part of one.
@@ -458,6 +511,8 @@ pub enum Node {
         base: u32,
         transformation: Transformation,
     },
+    /// The stack picked out in a bundle, drawn as it would be in the bundle's place.
+    BundleItem,
     Composite(Vec<Node>),
     Condition {
         property: Condition,
@@ -466,7 +521,9 @@ pub enum Node {
     },
     Select {
         property: Select,
-        cases: Vec<(Vec<String>, Node)>,
+        cases: Vec<Node>,
+        /// Which of the cases each answer takes. (Packs have thousands of them.)
+        when: HashMap<String, u32>,
         fallback: Box<Node>,
     },
     Range {
@@ -506,6 +563,35 @@ pub struct Held<'a> {
     pub has_component: &'a dyn Fn(&str, bool) -> bool,
     /// The player's local wall-clock time, for `local_time` select properties.
     pub local_time: Option<LocalTime>,
+    /// Its `custom_model_data`.
+    pub custom: CustomModelData<'a>,
+    /// How full a bundle is, and whether a stack in it is picked out.
+    pub bundle_fullness: f32,
+    pub bundle_selected: bool,
+    /// Its holder has a line out with it.
+    pub cast: bool,
+    /// The local player has it selected, or on the cursor.
+    pub selected: bool,
+    pub carried: bool,
+    /// Shift is held.
+    pub shift: bool,
+    /// How much of its holder's cooldown for it is left.
+    pub cooldown: f32,
+    /// The dimension, and the kind of the living thing that has it.
+    pub dimension: Option<&'a str>,
+    pub entity_type: Option<&'a str>,
+    /// How far round a needle is; without one, no one has the stack.
+    pub needle: Option<&'a dyn Fn(Needle) -> f32>,
+}
+
+/// What a stack says of itself for its definition to read (`CustomModelData`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CustomModelData<'a> {
+    pub floats: &'a [f32],
+    pub flags: &'a [bool],
+    pub strings: &'a [String],
+    /// 0xRRGGBB.
+    pub colors: &'a [i32],
 }
 
 impl std::fmt::Debug for Held<'_> {
@@ -533,6 +619,8 @@ pub enum Drawn<'a> {
         base: u32,
         transformation: &'a Transformation,
     },
+    /// The stack picked out in the bundle.
+    BundleItem,
 }
 
 impl Node {
@@ -568,6 +656,10 @@ impl Node {
                     transformation,
                 });
             }
+            Node::BundleItem => {
+                *left -= 1;
+                out(Drawn::BundleItem);
+            }
             Node::Composite(nodes) => {
                 for n in nodes {
                     if *left == 0 {
@@ -589,6 +681,12 @@ impl Node {
                         component,
                         ignore_default,
                     } => (held.has_component)(component, *ignore_default),
+                    Condition::Custom(i) => held.custom.flags.get(*i) == Some(&true),
+                    Condition::BundleSelected => held.bundle_selected,
+                    Condition::FishingRodCast => held.cast,
+                    Condition::Selected => held.selected,
+                    Condition::Carried => held.carried,
+                    Condition::ExtendedView => held.shift && held.context == "gui",
                     Condition::Never => false,
                 };
                 if holds { on_true } else { on_false }.resolve(held, left, out);
@@ -596,6 +694,7 @@ impl Node {
             Node::Select {
                 property,
                 cases,
+                when,
                 fallback,
             } => {
                 let value: Option<Cow<'_, str>> = match property {
@@ -615,14 +714,18 @@ impl Node {
                     Select::LocalTime { pattern, tz_offset } => held
                         .local_time
                         .map(|dt| Cow::Owned(format_local_time(pattern, dt, *tz_offset))),
+                    Select::Custom(i) => held
+                        .custom
+                        .strings
+                        .get(*i)
+                        .map(|s| Cow::Borrowed(s.as_str())),
+                    Select::Dimension => held.dimension.map(Cow::Borrowed),
+                    Select::EntityType => held.entity_type.map(Cow::Borrowed),
                     Select::Unknown => None,
                 };
-                let chosen = value.as_deref().and_then(|v| {
-                    cases
-                        .iter()
-                        .find(|(when, _)| when.iter().any(|w| w == v))
-                        .map(|(_, node)| node)
-                });
+                let chosen = value
+                    .and_then(|v| when.get(&*v))
+                    .and_then(|&i| cases.get(i as usize));
                 chosen.unwrap_or(fallback).resolve(held, left, out);
             }
             Node::Range {
@@ -656,14 +759,17 @@ impl Node {
                             count.clamp(0, max) as f32
                         }
                     }
+                    Range::Custom(i) => held.custom.floats.get(i).copied().unwrap_or(0.0),
+                    Range::BundleFullness => held.bundle_fullness,
+                    Range::Cooldown => held.cooldown,
+                    Range::Needle(needle) => held.needle.map_or(0.0, |ask| ask(needle)),
                     _ => 0.0,
                 } * scale;
                 // The last entry that is not over the value.
                 let chosen = entries
-                    .iter()
-                    .take_while(|(threshold, _)| *threshold <= value)
-                    .last()
-                    .map(|(_, node)| node);
+                    .partition_point(|(threshold, _)| *threshold <= value)
+                    .checked_sub(1)
+                    .map(|i| &entries[i].1);
                 chosen
                     .filter(|_| !value.is_nan())
                     .unwrap_or(fallback)
@@ -672,33 +778,69 @@ impl Node {
         }
     }
 
-    fn uses_local_time(&self) -> bool {
+    /// What of the world beyond the stack itself the definition asks about.
+    fn asks(&self, asks: &mut Asks) {
         match self {
-            Node::Empty | Node::Model { .. } | Node::Special { .. } => false,
-            Node::Composite(nodes) => nodes.iter().any(Node::uses_local_time),
+            Node::Empty | Node::Model { .. } | Node::Special { .. } | Node::BundleItem => {}
+            Node::Composite(nodes) => nodes.iter().for_each(|n| n.asks(asks)),
             Node::Condition {
-                on_true, on_false, ..
-            } => on_true.uses_local_time() || on_false.uses_local_time(),
+                property,
+                on_true,
+                on_false,
+            } => {
+                asks.cast |= matches!(property, Condition::FishingRodCast);
+                asks.live |= matches!(
+                    property,
+                    Condition::Selected | Condition::Carried | Condition::ExtendedView
+                );
+                on_true.asks(asks);
+                on_false.asks(asks);
+            }
             Node::Select {
                 property,
                 cases,
                 fallback,
+                ..
             } => {
-                matches!(property, Select::LocalTime { .. })
-                    || cases.iter().any(|(_, n)| n.uses_local_time())
-                    || fallback.uses_local_time()
+                asks.local_time |= matches!(property, Select::LocalTime { .. });
+                asks.live |= matches!(property, Select::Dimension | Select::EntityType);
+                cases.iter().for_each(|n| n.asks(asks));
+                fallback.asks(asks);
             }
             Node::Range {
-                entries, fallback, ..
-            } => entries.iter().any(|(_, n)| n.uses_local_time()) || fallback.uses_local_time(),
+                property,
+                entries,
+                fallback,
+                ..
+            } => {
+                asks.live |= matches!(property, Range::Cooldown | Range::Needle(_));
+                entries.iter().for_each(|(_, n)| n.asks(asks));
+                fallback.asks(asks);
+            }
         }
     }
+}
+
+/// What a definition asks about that a drawing of it kept from an earlier frame would
+/// not follow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Asks {
+    /// The wall clock.
+    local_time: bool,
+    /// Whether its holder has a line out with it.
+    cast: bool,
+    /// Its holder or the level otherwise: where a needle points, a cooldown.
+    live: bool,
 }
 
 /// Every item definition and the models they draw.
 #[derive(Debug, Default)]
 pub struct ItemModels {
     definitions: HashMap<String, Node>,
+    /// What each definition asks about, for those that ask about anything.
+    asks: HashMap<String, Asks>,
+    /// How many needles they have ([`Needle::index`]).
+    needles: u32,
     /// How much farther a hand sinks to change to or from each item than usual
     /// (`swap_animation_scale`), for those that say.
     swap_scales: HashMap<String, f32>,
@@ -753,6 +895,8 @@ struct Baker<'a> {
     /// through once, however many models show it. `None`: more quads than may be baked.
     flat: HashMap<(usize, usize, i32), FlatQuads>,
     transparency: TransparencyCache,
+    /// The needles met so far.
+    needles: u32,
     /// The pictures special models name, each once ([`Name`]).
     names: Vec<String>,
     named: HashMap<String, u32>,
@@ -773,6 +917,18 @@ fn colour(v: Option<&Value>, default: u32) -> u32 {
 fn kind(v: &Value, key: &str) -> String {
     let name = v.get(key).and_then(Value::as_str).unwrap_or("");
     name.strip_prefix("minecraft:").unwrap_or(name).to_owned()
+}
+
+/// What each of the definitions asks about, for those that ask about anything.
+fn asks(definitions: &HashMap<String, Node>) -> HashMap<String, Asks> {
+    definitions
+        .iter()
+        .filter_map(|(id, node)| {
+            let mut asks = Asks::default();
+            node.asks(&mut asks);
+            (asks != Asks::default()).then(|| (id.clone(), asks))
+        })
+        .collect()
 }
 
 impl<'a> Baker<'a> {
@@ -797,6 +953,7 @@ impl<'a> Baker<'a> {
             depth: 0,
             flat: HashMap::new(),
             transparency: TransparencyCache::default(),
+            needles: 0,
             names: Vec::new(),
             named: HashMap::new(),
             special_files: Vec::new(),
@@ -1264,6 +1421,11 @@ impl<'a> Baker<'a> {
             "constant" => Tint::Constant(colour(v.get("value"), 0xFF_FFFF)),
             "dye" => Tint::Dye(default),
             "potion" => Tint::Potion(default),
+            "custom_model_data" => match index(v) {
+                Some(i) => Tint::Custom(i, default),
+                None => Tint::Default(default),
+            },
+            "firework" => Tint::Firework(default),
             "grass" => {
                 let number = |key: &str| v.get(key).and_then(Value::as_f64).unwrap_or(0.0);
                 Tint::Constant(grass(self.grass, number("temperature"), number("downfall")))
@@ -1297,6 +1459,20 @@ impl<'a> Baker<'a> {
         let node = self.node_within(v, parent);
         self.depth -= 1;
         node
+    }
+
+    /// A needle of a `range_dispatch`, if it says what it goes by.
+    fn needle(&mut self, v: &Value, to: Option<NeedleTo>) -> Range {
+        let Some(to) = to else {
+            return Range::Unknown;
+        };
+        let index = self.needles;
+        self.needles += 1;
+        Range::Needle(Needle {
+            index,
+            wobble: v.get("wobble").and_then(Value::as_bool).unwrap_or(true),
+            to,
+        })
     }
 
     fn node_within(&mut self, v: &Value, parent: &Transformation) -> Node {
@@ -1335,6 +1511,7 @@ impl<'a> Baker<'a> {
                 },
                 None => Node::Empty,
             },
+            "bundle/selected_item" => Node::BundleItem,
             "composite" => Node::Composite(
                 v.get("models")
                     .and_then(Value::as_array)
@@ -1366,19 +1543,32 @@ impl<'a> Baker<'a> {
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                     },
+                    "custom_model_data" => index(v).map_or(Condition::Never, Condition::Custom),
+                    "bundle/has_selected_item" => Condition::BundleSelected,
+                    "fishing_rod/cast" => Condition::FishingRodCast,
+                    "selected" => Condition::Selected,
+                    "carried" => Condition::Carried,
+                    "extended_view" => Condition::ExtendedView,
                     _ => Condition::Never,
                 },
                 on_true: Box::new(child(self, "on_true")),
                 on_false: Box::new(child(self, "on_false")),
             },
             "select" => {
-                let cases = v
+                let property = kind(v, "property");
+                // (Names of things may leave their namespace out.)
+                let named = matches!(
+                    property.as_str(),
+                    "trim_material" | "context_dimension" | "context_entity_type"
+                );
+                let mut when = HashMap::new();
+                let cases: Vec<Node> = v
                     .get("cases")
                     .and_then(Value::as_array)
                     .map_or(&[][..], Vec::as_slice)
                     .iter()
                     .filter_map(|case| {
-                        let when = match case.get("when")? {
+                        let answers = match case.get("when")? {
                             Value::String(s) => vec![s.clone()],
                             Value::Array(a) => a
                                 .iter()
@@ -1387,11 +1577,25 @@ impl<'a> Baker<'a> {
                                 .collect(),
                             _ => return None,
                         };
-                        Some((when, self.node(case.get("model")?, &transformation)))
+                        let model = case.get("model")?;
+                        Some((answers, self.node(model, &transformation)))
+                    })
+                    .enumerate()
+                    .map(|(i, (answers, node))| {
+                        // (An answer two cases have takes the last of them.)
+                        for a in answers {
+                            let a = if named && !a.contains(':') {
+                                format!("minecraft:{a}")
+                            } else {
+                                a
+                            };
+                            when.insert(a, i as u32);
+                        }
+                        node
                     })
                     .collect();
                 Node::Select {
-                    property: match kind(v, "property").as_str() {
+                    property: match property.as_str() {
                         "display_context" => Select::DisplayContext,
                         "main_hand" => Select::MainHand,
                         "charge_type" => Select::ChargeType,
@@ -1403,9 +1607,13 @@ impl<'a> Baker<'a> {
                                 .to_owned(),
                         ),
                         "local_time" => parse_local_time_select(v),
+                        "custom_model_data" => index(v).map_or(Select::Unknown, Select::Custom),
+                        "context_dimension" => Select::Dimension,
+                        "context_entity_type" => Select::EntityType,
                         _ => Select::Unknown,
                     },
                     cases,
+                    when,
                     fallback: Box::new(child(self, "fallback")),
                 }
             }
@@ -1437,6 +1645,28 @@ impl<'a> Baker<'a> {
                         "count" => Range::Count {
                             normalize: flag("normalize").unwrap_or(true),
                         },
+                        "custom_model_data" => index(v).map_or(Range::Unknown, Range::Custom),
+                        "bundle/fullness" => Range::BundleFullness,
+                        "cooldown" => Range::Cooldown,
+                        "compass" => self.needle(
+                            v,
+                            match v.get("target").and_then(Value::as_str) {
+                                Some("none") => Some(NeedleTo::Nowhere),
+                                Some("lodestone") => Some(NeedleTo::Lodestone),
+                                Some("spawn") => Some(NeedleTo::Spawn),
+                                Some("recovery") => Some(NeedleTo::Recovery),
+                                _ => None,
+                            },
+                        ),
+                        "time" => self.needle(
+                            v,
+                            match v.get("source").and_then(Value::as_str) {
+                                Some("random") => Some(NeedleTo::RandomTime),
+                                Some("daytime") => Some(NeedleTo::Daytime),
+                                Some("moon_phase") => Some(NeedleTo::MoonPhase),
+                                _ => None,
+                            },
+                        ),
                         _ => Range::Unknown,
                     },
                     scale: v.get("scale").and_then(Value::as_f64).unwrap_or(1.0) as f32,
@@ -1446,6 +1676,15 @@ impl<'a> Baker<'a> {
             }
             _ => Node::Empty,
         }
+    }
+}
+
+/// Which value of the stack's `custom_model_data` is meant: the first unless it says;
+/// none if it says nonsense.
+fn index(v: &Value) -> Option<usize> {
+    match v.get("index") {
+        None => Some(0),
+        Some(i) => i.as_i64().and_then(|i| usize::try_from(i).ok()),
     }
 }
 
@@ -2204,6 +2443,8 @@ impl ItemModels {
             })
             .collect();
         ItemModels {
+            asks: asks(&out),
+            needles: baker.needles,
             definitions: out,
             swap_scales,
             meshes: baker.meshes,
@@ -2235,6 +2476,8 @@ impl ItemModels {
         }
         let frame_meshes = bake_frame_meshes(&mut baker);
         ItemModels {
+            asks: asks(&out),
+            needles: baker.needles,
             definitions: out,
             swap_scales,
             meshes: baker.meshes,
@@ -2265,7 +2508,23 @@ impl ItemModels {
 
     /// Whether the item definition `id` depends on wall-clock `local_time`.
     pub fn uses_local_time(&self, id: &str) -> bool {
-        self.definitions.get(id).is_some_and(Node::uses_local_time)
+        self.asks.get(id).is_some_and(|a| a.local_time)
+    }
+
+    /// Whether what the definition `id` draws goes by who has the stack or by the level (a
+    /// compass, a clock): then no drawing of it can be kept.
+    pub fn is_live(&self, id: &str) -> bool {
+        self.asks.get(id).is_some_and(|a| a.live)
+    }
+
+    /// Whether it goes by whether its holder has a line out with it (a fishing rod).
+    pub fn asks_cast(&self, id: &str) -> bool {
+        self.asks.get(id).is_some_and(|a| a.cast)
+    }
+
+    /// How many needles the definitions have: every [`Needle::index`] is below this.
+    pub fn needles(&self) -> usize {
+        self.needles as usize
     }
 
     pub fn mesh(&self, index: u32) -> Option<&ItemMesh> {
@@ -2466,6 +2725,17 @@ mod tests {
             block_state: &[],
             has_component: has,
             local_time: None,
+            custom: CustomModelData::default(),
+            bundle_fullness: 0.0,
+            bundle_selected: false,
+            cast: false,
+            selected: false,
+            carried: false,
+            shift: false,
+            cooldown: 0.0,
+            dimension: None,
+            entity_type: None,
+            needle: None,
         }
     }
 
@@ -2478,8 +2748,193 @@ mod tests {
             .map(|d| match d {
                 Drawn::Model { mesh, .. } => *mesh,
                 Drawn::Special { base, .. } => *base,
+                Drawn::BundleItem => u32::MAX,
             })
             .collect()
+    }
+
+    /// What packs of servers pick their items' looks by: the stack's own numbers, texts,
+    /// flags and colours (`custom_model_data`).
+    #[test]
+    fn a_stacks_own_data_picks_its_model() {
+        let m = |name: &str| format!(r#"{{"type": "model", "model": "item/{name}"}}"#);
+        let (dot, cube) = (m("dot"), m("cube"));
+        let range = format!(
+            r#"{{"model": {{"type": "range_dispatch", "property": "custom_model_data", "index": 1,
+                "entries": [{{"threshold": 7, "model": {cube}}}, {{"threshold": 3, "model": {dot}}}],
+                "fallback": {{"type": "empty"}}}}}}"#
+        );
+        let select = format!(
+            r#"{{"model": {{"type": "minecraft:select", "property": "minecraft:custom_model_data",
+                "cases": [{{"when": ["a", "b"], "model": {cube}}}, {{"when": "b", "model": {dot}}}],
+                "fallback": {{"type": "empty"}}}}}}"#
+        );
+        let flag = format!(
+            r#"{{"model": {{"type": "condition", "property": "custom_model_data",
+                "on_true": {cube}, "on_false": {dot}}}}}"#
+        );
+        let wrong = flag.replace(r#""on_true""#, r#""index": -1, "on_true""#);
+        let tinted = r#"{"model": {"type": "model", "model": "item/cube", "tints": [
+            {"type": "custom_model_data", "index": 2, "default": 5}, {"type": "firework"}]}}"#;
+        let models = bake(&[
+            ("a:dot", &format!(r#"{{"model": {dot}}}"#)),
+            ("a:cube", &format!(r#"{{"model": {cube}}}"#)),
+            ("a:range", &range),
+            ("a:select", &select),
+            ("a:flag", &flag),
+            ("a:wrong", &wrong),
+            ("a:tinted", tinted),
+        ]);
+        let plain = held(NONE);
+        let one = |id: &str| model(&models, id, &plain);
+        let (dot, cube) = (one("a:dot"), one("a:cube"));
+        assert_ne!(dot, cube);
+        let with = |id: &str, custom: CustomModelData<'_>| {
+            let mut held = held(NONE);
+            held.custom = custom;
+            model(&models, id, &held)
+        };
+        let floats = |floats: &[f32]| {
+            with(
+                "a:range",
+                CustomModelData {
+                    floats,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(floats(&[]).is_empty());
+        assert!(floats(&[9.0, 2.9]).is_empty());
+        assert_eq!(floats(&[0.0, 3.0]), dot);
+        assert_eq!(floats(&[0.0, 6.9]), dot);
+        assert_eq!(floats(&[0.0, 1e9]), cube);
+        assert!(floats(&[0.0, f32::NAN]).is_empty());
+        let text = |s: &str| {
+            with(
+                "a:select",
+                CustomModelData {
+                    strings: &[s.to_owned()],
+                    ..Default::default()
+                },
+            )
+        };
+        // (Of two cases with one answer the last is taken.)
+        assert_eq!(
+            [text("a"), text("b"), text("c")],
+            [cube.clone(), dot.clone(), vec![]]
+        );
+        assert!(one("a:select").is_empty());
+        let flags = |id: &str, flags: &[bool]| {
+            with(
+                id,
+                CustomModelData {
+                    flags,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(flags("a:flag", &[true]), cube);
+        assert_eq!(flags("a:flag", &[false, true]), dot);
+        assert_eq!(flags("a:flag", &[]), dot);
+        assert_eq!(flags("a:wrong", &[true]), dot);
+        let mut out = Vec::new();
+        models.resolve("a:tinted", &plain, &mut out);
+        let Drawn::Model { tints, .. } = out[0] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(tints, [Tint::Custom(2, 5), Tint::Firework(0xFF_FFFF)]);
+        // Nothing of it is the world's: its drawings can be kept.
+        assert!(!models.is_live("a:range") && !models.asks_cast("a:flag"));
+    }
+
+    /// Compasses, clocks, rods and bundles, as the game's own definitions ask.
+    #[test]
+    fn who_has_it_and_where_pick_a_model() {
+        let m = |name: &str| format!(r#"{{"type": "model", "model": "item/{name}"}}"#);
+        let (dot, cube) = (m("dot"), m("cube"));
+        let needle = |ask: &str| {
+            format!(
+                r#"{{"type": "range_dispatch", {ask}, "scale": 32,
+                    "entries": [{{"threshold": 0, "model": {dot}}}, {{"threshold": 15.5, "model": {cube}}}]}}"#
+            )
+        };
+        let compass = needle(r#""property": "compass", "target": "lodestone""#);
+        let clock = format!(
+            r#"{{"model": {{"type": "select", "property": "context_dimension", "cases": [
+                {{"when": "overworld", "model": {}}}], "fallback": {}}}}}"#,
+            needle(r#""property": "time", "source": "daytime", "wobble": false"#),
+            needle(r#""property": "time", "source": "random""#),
+        );
+        let either = |property: &str| {
+            format!(
+                r#"{{"model": {{"type": "condition", "property": "{property}",
+                    "on_true": {cube}, "on_false": {dot}}}}}"#
+            )
+        };
+        let bundle = r#"{"model": {"type": "composite", "models": [
+            {"type": "model", "model": "item/dot"}, {"type": "bundle/selected_item"}]}}"#;
+        let models = bake(&[
+            ("a:dot", &format!(r#"{{"model": {dot}}}"#)),
+            ("a:cube", &format!(r#"{{"model": {cube}}}"#)),
+            ("a:compass", &format!(r#"{{"model": {compass}}}"#)),
+            ("a:clock", &clock),
+            ("a:rod", &either("fishing_rod/cast")),
+            ("a:open", &either("bundle/has_selected_item")),
+            ("a:more", &either("extended_view")),
+            ("a:bundle", bundle),
+        ]);
+        let plain = held(NONE);
+        let (dot, cube) = (
+            model(&models, "a:dot", &plain),
+            model(&models, "a:cube", &plain),
+        );
+        // Without a holder a needle is at 0.
+        assert_eq!(model(&models, "a:compass", &plain), dot);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |n: Needle| {
+            asked.borrow_mut().push(n);
+            0.5
+        };
+        let mut by = held(NONE);
+        by.needle = Some(&ask);
+        assert_eq!(model(&models, "a:compass", &by), cube);
+        assert_eq!(model(&models, "a:clock", &by), cube);
+        by.dimension = Some("minecraft:overworld");
+        assert_eq!(model(&models, "a:clock", &by), cube);
+        let asked = asked.into_inner();
+        assert_eq!(
+            [asked[0].to, asked[1].to, asked[2].to],
+            [NeedleTo::Lodestone, NeedleTo::RandomTime, NeedleTo::Daytime]
+        );
+        assert_eq!(
+            asked.iter().map(|n| n.wobble).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        // Each swings for itself.
+        let mut numbers: Vec<u32> = asked.iter().map(|n| n.index).collect();
+        numbers.sort_unstable();
+        assert_eq!((numbers, models.needles()), (vec![0, 1, 2], 3));
+        for (id, set) in [
+            ("a:rod", (|h| h.cast = true) as fn(&mut Held<'_>)),
+            ("a:open", |h| h.bundle_selected = true),
+            ("a:more", |h| (h.shift, h.context) = (true, "gui")),
+        ] {
+            let mut h = held(NONE);
+            assert_eq!(model(&models, id, &h), dot, "{id}");
+            set(&mut h);
+            assert_eq!(model(&models, id, &h), cube, "{id}");
+        }
+        // (Shift is only asked about in screens.)
+        let mut h = held(NONE);
+        h.shift = true;
+        assert_eq!(model(&models, "a:more", &h), dot);
+        assert_eq!(model(&models, "a:bundle", &plain), [dot[0], u32::MAX]);
+        // What can't be kept from one frame to the next.
+        let live: Vec<bool> = ["a:compass", "a:clock", "a:more", "a:rod", "a:open", "a:dot"]
+            .map(|id| models.is_live(id))
+            .into();
+        assert_eq!(live, [true, true, true, false, false, false]);
+        assert!(models.asks_cast("a:rod") && !models.asks_cast("a:open"));
     }
 
     #[test]
@@ -2605,7 +3060,7 @@ mod tests {
                 Tint::Dye(0xA0_6540),
                 Tint::Potion(0xFF_7F00),
                 Tint::Constant(0xFF),
-                Tint::Default(7)
+                Tint::Firework(7)
             ]
         );
         let mesh = models.mesh(mesh).unwrap();

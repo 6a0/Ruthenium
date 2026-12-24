@@ -2650,12 +2650,8 @@ impl Hud {
         let n = layers.len();
         self.dialog_drawn.resize_with(n, DialogPiece::default);
         let atlas_info = self.atlas.as_ref().map(|(t, s)| (t.index(), s));
-        let mut all_cacheable = !self.dialog.stacks.iter().any(|s| {
-            matches!(
-                s.c.name,
-                "minecraft:compass" | "minecraft:recovery_compass" | "minecraft:clock"
-            )
-        });
+        // (A compass or a clock counts as unsettled.)
+        let mut all_cacheable = true;
         let unsettled = models.unsettled();
         for (i, layer) in layers.iter().enumerate() {
             let piece = &mut self.dialog_drawn[i];

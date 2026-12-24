@@ -2484,6 +2484,13 @@ impl Renderer {
         }
     }
 
+    /// Whether Shift is held, which items' definitions may ask (`extended_view`).
+    pub fn set_shift(&mut self, held: bool) {
+        if let Some(models) = &mut self.block_entities {
+            models.set_shift(held);
+        }
+    }
+
     /// Entity Distance (`entityDistanceScaling`, 0.5 to 5; 1 unless said otherwise): how
     /// far entities are drawn against the usual.
     pub fn set_entity_distance(&mut self, scale: f64) {
@@ -3902,6 +3909,7 @@ impl Renderer {
             let mut lap = Lap::start(self.frame_parts);
             models.begin();
             models.portal_set_time(w.frame.game_time, w.partial_tick);
+            models.set_item_world(w.frame, self.atmosphere.day, self.atmosphere.moon);
             models.set_camera_axes(w.camera.axes());
             if let Some(hud) = &mut self.hud {
                 hud.begin();

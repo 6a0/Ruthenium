@@ -209,7 +209,7 @@ fn weight(list: &[ItemStack], items: &Items) -> Option<Fraction> {
         max: i32,
     }
     fn made(s: &ItemStack, items: &Items, depth: u32) -> Made {
-        let stack = items.stack(s);
+        let stack = items.stack_unweighed(s);
         let src = Src {
             stack: &stack,
             defaults: items.tooltip.defaults_of(stack.item),
@@ -245,6 +245,22 @@ pub(crate) fn stack_contents<'a>(stack: &'a Stack, items: &'a Items) -> Option<&
 /// `BundleContents.weight` of a stack's contents: none where it leaves an `int`.
 pub(crate) fn contents_weight(list: &[ItemStack], items: &Items) -> Option<Fraction> {
     weight(list, items)
+}
+
+/// Works out how full a bundle is ([`crate::item::Components::bundle_fullness`]) from the
+/// contents its patch gives it (`BundleItem.getFullnessDisplay`; what can't be weighed
+/// counts as full, `getWeightSafe`).
+pub(crate) fn weigh(stack: &mut Stack, items: &Items) {
+    let list = stack.patch.added.iter().find_map(|(_, c)| match c {
+        Component::BundleContents(list) => Some(list),
+        _ => None,
+    });
+    let full = list.filter(|l| !l.is_empty()).map_or(0.0, |list| {
+        weight(list, items).map_or(1.0, |w| w.numerator as f32 / w.denominator as f32)
+    });
+    if stack.c.bundle_fullness != full {
+        Arc::make_mut(&mut stack.c).bundle_fullness = full;
+    }
 }
 
 /// `BundleContents.getWeight` of a stack: what one of it weighs in a bundle (a bundle its

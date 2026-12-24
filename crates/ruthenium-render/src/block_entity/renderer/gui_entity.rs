@@ -194,6 +194,8 @@ impl BlockEntityRenderer {
         gui_scale: f32,
         add: impl FnOnce(&mut Self),
     ) -> GuiPlayer {
+        // (A picture's things are nobody's in the level.)
+        self.owner = None;
         let world_sorted = std::mem::take(&mut self.sorted);
         let world = std::mem::take(&mut self.instances);
         add(self);

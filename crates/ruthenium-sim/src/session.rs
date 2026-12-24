@@ -67,7 +67,7 @@ use crate::hud_text::{ChatTypes, HudTextState};
 use crate::input::next_scroll_selection;
 use crate::interact::{self, GameMode, UseKeys};
 use crate::inventory::Hand;
-use crate::item::Items;
+use crate::item::{GlobalPos, Items};
 use crate::item_name::translation;
 use crate::level_load::LevelLoad;
 use crate::light::LightTable;
@@ -1984,6 +1984,9 @@ struct World {
     /// The level's game time: the server's (`set_time`), counted on by the ticks
     /// (`tickTime`). Pistons tell ticks apart by it; camels time sitting and getting up.
     game_time: i64,
+    /// Where the world's spawn is, and where the player died last, for compasses.
+    spawn_point: Option<GlobalPos>,
+    last_death: Option<GlobalPos>,
     /// The world clocks (`ClientClockManager`): the play listener's, so they stay
     /// through a respawn.
     clocks: Clocks,
@@ -2011,6 +2014,22 @@ struct World {
     /// The maps the server sent (`ClientLevel.mapData`): the level's, taken along into
     /// another dimension by a respawn, gone with the next login.
     maps: crate::map::Maps,
+}
+
+/// Where a new level's spawn is until the server says (`ClientLevel`'s constructor).
+fn first_spawn_point(spawn: &play::SpawnInfo) -> Option<GlobalPos> {
+    Some(GlobalPos {
+        dimension: spawn.dimension.as_str().into(),
+        at: [8, 64, 8],
+    })
+}
+
+/// Where the player died last (`setLastDeathLocation`), as a login and a respawn say.
+fn last_death(spawn: &play::SpawnInfo) -> Option<GlobalPos> {
+    spawn.last_death.as_ref().map(|(dimension, at)| GlobalPos {
+        dimension: dimension.as_str().into(),
+        at: play::unpack_block_pos(*at),
+    })
 }
 
 impl World {
@@ -2091,6 +2110,8 @@ impl World {
             fluid_shapes: pick::FluidShapes::new(),
             tick_rate_manager: clock::TickRateManager::default(),
             game_time: 0,
+            spawn_point: first_spawn_point(spawn),
+            last_death: last_death(spawn),
             clocks: Clocks::default(),
             end_flash: environment
                 .has_end_flashes()
@@ -2951,6 +2972,8 @@ impl Game {
                     );
                 }
                 f.game_time = w.game_time;
+                f.spawn_point.clone_from(&w.spawn_point);
+                f.last_death.clone_from(&w.last_death);
                 w.clocks.samples(&mut f.clocks);
                 f.rain = w.level.weather.rain;
                 f.thunder = w.level.weather.thunder;
@@ -4732,6 +4755,7 @@ impl Game {
                     w.biome_bits = biome_bits;
                     w.dimension = spawn.dimension.clone();
                     w.dimension_name = Arc::from(spawn.dimension.as_str());
+                    w.spawn_point = first_spawn_point(&spawn);
                     w.environment = environment;
                     w.end_flash = w
                         .environment
@@ -4750,6 +4774,7 @@ impl Game {
                 // `handleRespawn`: a new player, with what the server says to keep, in
                 // the new game mode; not loaded until the level is ready.
                 w.player = w.player.respawned(data_to_keep);
+                w.last_death = last_death(&spawn);
                 w.player.portal.cooldown = spawn.portal_cooldown;
                 self.sounds.instance_player_replaced();
                 w.player.set_game_type(spawn.game_type);
@@ -5857,6 +5882,24 @@ impl Game {
                     self.tps.time_packet(now, game_time);
                 }
             }
+            // `handleSetSpawn` (`getWorldBorderAdjustedRespawnData`: one outside the
+            // border is its middle; how high is left out, as nothing goes by it).
+            play::Clientbound::SetDefaultSpawnPosition {
+                dimension,
+                position,
+            } => {
+                if let Some(w) = &mut self.world {
+                    let mut at = play::unpack_block_pos(position);
+                    if !w.level.border.block_within_bounds(at) {
+                        let [x, z] = w.level.border.center();
+                        at = [x.floor() as i32, 0, z.floor() as i32];
+                    }
+                    w.spawn_point = Some(GlobalPos {
+                        dimension: dimension.into(),
+                        at,
+                    });
+                }
+            }
             // The world border's packets.
             p @ (play::Clientbound::InitializeBorder { .. }
             | play::Clientbound::SetBorderCenter { .. }
@@ -6467,6 +6510,59 @@ mod tests {
         r.packet(login());
         let f = r.frame(10);
         assert!(f.maps.maps.is_empty());
+    }
+
+    /// Where compasses point: the world's spawn as the server says it, the middle of the
+    /// border if it is outside, and where the player died last.
+    #[test]
+    fn a_frame_says_where_the_spawn_and_the_last_death_are() {
+        let place = |at: &Option<GlobalPos>| {
+            let at = at.as_ref()?;
+            Some((at.dimension.to_string(), at.at))
+        };
+        let overworld = |at| Some(("minecraft:overworld".to_owned(), at));
+        let set = |at| play::Clientbound::SetDefaultSpawnPosition {
+            dimension: "minecraft:overworld".into(),
+            position: play::pack_block_pos(at),
+        };
+        let mut r = rig(None);
+        r.packet(login());
+        let f = r.frame(10);
+        assert_eq!(place(&f.spawn_point), overworld([8, 64, 8]));
+        assert_eq!(place(&f.last_death), None);
+        r.packet(set([100, 70, -30]));
+        assert_eq!(place(&r.frame(10).spawn_point), overworld([100, 70, -30]));
+        // Dead, and back in the same level: its spawn stays.
+        let mut again = spawn(0, "minecraft:overworld");
+        again.last_death = Some((
+            "minecraft:the_nether".into(),
+            play::pack_block_pos([1, 2, 3]),
+        ));
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(again),
+            data_to_keep: 0,
+        });
+        let f = r.frame(10);
+        assert_eq!(place(&f.spawn_point), overworld([100, 70, -30]));
+        let died = Some(("minecraft:the_nether".to_owned(), [1, 2, 3]));
+        assert_eq!(place(&f.last_death), died);
+        r.packet(play::Clientbound::SetBorderCenter {
+            center: [40.5, -7.5],
+        });
+        r.packet(play::Clientbound::SetBorderSize { size: 20.0 });
+        r.packet(set([100, 70, -30]));
+        assert_eq!(place(&r.frame(10).spawn_point), overworld([40, 0, -8]));
+        // Another level's is its own until the server says.
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(spawn(1, "minecraft:the_nether")),
+            data_to_keep: 0,
+        });
+        let f = r.frame(10);
+        let nether = Some(("minecraft:the_nether".to_owned(), [8, 64, 8]));
+        assert_eq!(
+            (place(&f.spawn_point), place(&f.last_death)),
+            (nether, None)
+        );
     }
 
     /// Each configuration may show its own code of conduct (a server behind a proxy, or one
