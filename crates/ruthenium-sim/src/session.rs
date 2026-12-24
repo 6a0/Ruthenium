@@ -1691,6 +1691,8 @@ struct Game {
     information: ClientInformation,
     /// What the server was told of the options in play (`remoteClientInformation`).
     sent_information: Option<ClientInformation>,
+    /// How many chunks far the server sends (`Options.serverRenderDistance`).
+    server_view: i32,
     /// The Sprint Window option, which the player is given each frame.
     sprint_window: i32,
     /// The Auto-Jump option, which the player is given each frame.
@@ -2179,6 +2181,7 @@ impl Game {
             manual_ms: None,
             busy_until: None,
             login_busy_ms: LOGIN_BUSY_MS,
+            server_view: 0,
             held_ticks: 0,
             held_bundle: VecDeque::new(),
             advancements: Default::default(),
@@ -2972,6 +2975,7 @@ impl Game {
                     );
                 }
                 f.game_time = w.game_time;
+                f.server_view = self.server_view;
                 f.spawn_point.clone_from(&w.spawn_point);
                 f.last_death.clone_from(&w.last_death);
                 w.clocks.samples(&mut f.clocks);
@@ -4661,6 +4665,7 @@ impl Game {
                     login.simulation_distance,
                     login.spawn.game_type
                 );
+                self.server_view = login.chunk_radius;
                 self.drop_screen(false);
                 // `handleLogin`: the new player's recipe book is a new one.
                 self.recipe_books.reset();
@@ -5882,6 +5887,7 @@ impl Game {
                     self.tps.time_packet(now, game_time);
                 }
             }
+            play::Clientbound::SetChunkCacheRadius { radius } => self.server_view = radius,
             // `handleSetSpawn` (`getWorldBorderAdjustedRespawnData`: one outside the
             // border is its middle; how high is left out, as nothing goes by it).
             play::Clientbound::SetDefaultSpawnPosition {
@@ -6530,8 +6536,13 @@ mod tests {
         let f = r.frame(10);
         assert_eq!(place(&f.spawn_point), overworld([8, 64, 8]));
         assert_eq!(place(&f.last_death), None);
+        // (And how far the server sends the level.)
+        assert_eq!(f.server_view, 2);
+        r.packet(play::Clientbound::SetChunkCacheRadius { radius: 5 });
         r.packet(set([100, 70, -30]));
-        assert_eq!(place(&r.frame(10).spawn_point), overworld([100, 70, -30]));
+        let f = r.frame(10);
+        assert_eq!(f.server_view, 5);
+        assert_eq!(place(&f.spawn_point), overworld([100, 70, -30]));
         // Dead, and back in the same level: its spawn stays.
         let mut again = spawn(0, "minecraft:overworld");
         again.last_death = Some((

@@ -1890,6 +1890,10 @@ pub mod play {
             dimension: String,
             position: i64,
         },
+        /// `ClientboundSetChunkCacheRadiusPacket`: how many chunks far the server sends.
+        SetChunkCacheRadius {
+            radius: i32,
+        },
         /// `ClientboundInitializeBorderPacket`: the whole world border.
         InitializeBorder {
             center: [f64; 2],
@@ -2709,6 +2713,9 @@ pub mod play {
                         position,
                     }
                 }
+                C::SetChunkCacheRadius => Clientbound::SetChunkCacheRadius {
+                    radius: r.varint()?,
+                },
                 C::InitializeBorder => Clientbound::InitializeBorder {
                     center: [r.f64()?, r.f64()?],
                     old_size: r.f64()?,
@@ -4258,6 +4265,10 @@ mod tests {
                 kind: 7,
                 tag: Some(sign),
             }
+        );
+        assert_eq!(
+            play::Clientbound::decode(97, &[12]).unwrap(),
+            play::Clientbound::SetChunkCacheRadius { radius: 12 }
         );
         let mut spawn = Vec::new();
         wire::write_string(&mut spawn, "minecraft:overworld");

@@ -930,6 +930,8 @@ pub struct Frame {
     pub tick_unfrozen: Vec<i32>,
     /// The level's game time.
     pub game_time: i64,
+    /// How many chunks far the server sends the level, as it says; 0 if it has not.
+    pub server_view: i32,
     /// Where compasses point: the world's spawn, and where the player died last.
     pub spawn_point: Option<crate::item::GlobalPos>,
     pub last_death: Option<crate::item::GlobalPos>,
@@ -1036,6 +1038,7 @@ impl Frame {
             frozen: false,
             tick_unfrozen: Vec::new(),
             game_time: 0,
+            server_view: 0,
             spawn_point: None,
             last_death: None,
             clocks: Vec::new(),

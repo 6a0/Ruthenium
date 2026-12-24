@@ -2872,6 +2872,14 @@ impl WorldRenderer {
                 .ok();
         }
         let epoch_changed = self.tracker.sync(scene, &mut self.removed);
+        // (`Options.getEffectiveRenderDistance`.)
+        let server_view = frame_state.map_or(0, |f| f.server_view);
+        let within = if server_view > 0 {
+            view_distance.min(server_view)
+        } else {
+            view_distance
+        };
+        self.tracker.forget_left(section, within);
         for m in self.removed.drain(..) {
             retire(
                 &mut self.pool,

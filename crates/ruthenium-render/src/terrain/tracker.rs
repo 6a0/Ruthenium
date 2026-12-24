@@ -169,10 +169,6 @@ pub(crate) struct Job {
     pub since: Since,
 }
 
-/// How many chunks from the camera a chunk that left is remembered for
-/// ([`Tracker::was_meshed`]): the longest render distance.
-const LEFT_WITHIN: u32 = 32;
-
 /// Structure-of-Arrays culling records parallel to `Tracker::meshes` for 8-wide SIMD
 /// frustum culling without touching cold `Slot<M>` metadata on rejected sections.
 #[derive(Debug, Default)]
@@ -495,6 +491,15 @@ impl<M> Tracker<M> {
         self.left
             .get(&(key[0], key[2]))
             .is_some_and(|ys| ys.contains(&key[1]))
+    }
+
+    /// Forgets the chunks that left and are more than `within` chunks from the camera's
+    /// section, each frame: the game has no sections there (`ViewArea.repositionCamera`),
+    /// so one that is back within starts without a mesh.
+    pub fn forget_left(&mut self, camera: SectionKey, within: i32) {
+        let near = |a: i32, b: i32| i64::from(a.abs_diff(b)) <= i64::from(within);
+        self.left
+            .retain(|&(x, z), _| near(x, camera[0]) && near(z, camera[2]));
     }
 
     /// The level the sections are of ([`ruthenium_sim::scene::Terrain::epoch`]), as of
@@ -1210,11 +1215,6 @@ impl<M> Tracker<M> {
             self.sync_columns = sync_columns;
         }
         self.keys = keys;
-        if let Some(camera) = self.sorted_for {
-            let near = |a: i32, b: i32| a.abs_diff(b) <= LEFT_WITHIN;
-            self.left
-                .retain(|&(x, z), _| near(x, camera[0]) && near(z, camera[2]));
-        }
         epoch_changed
     }
 
@@ -1695,8 +1695,12 @@ mod tests {
         assert!(t.was_meshed([0, 1, 0]));
         assert_eq!(mesh_all(&mut t, &world).len(), 4);
         assert!(removed.is_empty());
-        assert!(t.next_job(&world.scene, [33, 0, 0]).is_none());
-        t.sync(&world.scene, &mut removed);
+        // Respawned where it is the player finds it again; one that has been out of sight
+        // of it does not.
+        t.forget_left([-8, 0, 8], 8);
+        assert!(t.was_meshed([0, 1, 0]));
+        t.forget_left([0, 0, 9], 8);
+        t.forget_left([0, 0, 0], 8);
         assert!(!t.was_meshed([0, 1, 0]));
     }
 
