@@ -149,6 +149,9 @@ jobs:
       # SDL3 is built from source and linked statically: always on Windows and
       # macOS, and on Linux through this feature (Ubuntu 24.04 has no libsdl3-dev).
       FEATURES: ${{ startsWith(matrix.os, 'ubuntu') && '--features ruthenium/sdl-static' || '' }}
+      # RUSTFLAGS replaces .cargo/config.toml's: the C runtime linked in on Windows, as in
+      # the builds that are released (and as SDL is built, whatever this says).
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
     steps:
       - uses: actions/checkout@v4.4.0
       - uses: dtolnay/rust-toolchain@stable

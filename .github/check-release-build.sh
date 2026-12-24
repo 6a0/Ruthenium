@@ -14,6 +14,12 @@ if ! grep -q -a dev/ruthenium/exporters/Main.class "$program"; then
   echo "::error::the build has no exporter bundle"
   exit 1
 fi
+# Windows does not come with the Visual C++ runtime: a build that asks for its DLLs does
+# not start on a PC where nothing has installed them (an import's name is plain text).
+if asks=$(grep -a -o -i -E '(vcruntime|msvcp)[0-9]+(_[0-9a-z]+)*\.dll' "$program" | sort -u); then
+  echo "::error::the build asks for" $asks
+  exit 1
+fi
 # The licences of what is in it go where it goes.
 licences=$("$program" licences | tr -d '\r')
 for text in 'GNU GENERAL PUBLIC LICENSE' 'SIL OPEN FONT LICENSE' 'The Rust standard library' 'sdl3-src'; do
