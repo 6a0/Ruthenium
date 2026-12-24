@@ -47,6 +47,8 @@ const SIGNATURES: usize = 128;
 const ACK_AFTER: i32 = 64;
 /// How long a message shows over the hotbar, in ticks.
 const OVERLAY_TICKS: i32 = 60;
+/// How many of those, its last, it fades out over.
+const OVERLAY_FADE_TICKS: i32 = 20;
 /// The titles' usual times, in ticks: fading in, staying, fading out.
 const TITLE_TIMES: [i32; 3] = [10, 70, 20];
 /// Players the list shows at most.
@@ -618,15 +620,20 @@ impl HudTextState {
     pub fn tick_with_changed(&mut self, ticks: i32) -> bool {
         let mut changed = false;
         if let Some(overlay) = &mut self.overlay {
-            changed = true;
             overlay.time -= 1;
+            // (Whole until its last second; two ticks more, as a frame may be drawn a
+            // little past its tick.)
+            changed = overlay.animated || overlay.time < OVERLAY_FADE_TICKS + 2;
             if overlay.time <= 0 {
                 self.overlay = None;
             }
         }
         if self.title_time > 0 {
-            changed = true;
             self.title_time -= 1;
+            // (Between its fades it looks the same: only the fades and their first and
+            // last ticks change the HUD.)
+            let [_, stay, fade_out] = self.title_times;
+            changed |= self.title_time + 1 >= fade_out + stay || self.title_time <= fade_out;
             if self.title_time <= 0 {
                 self.title = None;
                 self.subtitle = None;

@@ -351,6 +351,139 @@ pub struct HudStats {
     pub glyphs: u32,
 }
 
+/// Why a frame's HUD had to be laid out again, or could not be kept for the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaidOut {
+    ChatOpen,
+    Container,
+    ModuleParts,
+    Menu,
+    GameModes,
+    Spectator,
+    ItemInUse,
+    ItemPop,
+    Cooldown,
+    ActionBar,
+    Title,
+    Saturation,
+    HitMarker,
+    Hearts,
+    BossBar,
+    /// Something on it changed.
+    Changed,
+    /// Something on it changes every tick.
+    EveryTick,
+    /// It was laid out, but not all of it had arrived.
+    ItemsPending,
+    Faces,
+    Glyphs,
+}
+
+impl LaidOut {
+    const NAMES: [&str; 20] = [
+        "chat open",
+        "container screen",
+        "modules' parts",
+        "menu items",
+        "game mode switcher",
+        "spectator",
+        "item in use",
+        "item just picked up",
+        "cooldown",
+        "action bar fading",
+        "title fading",
+        "saturation flashing",
+        "hit marker",
+        "hearts settling",
+        "boss bar moving",
+        "changed",
+        "changing every tick",
+        "items not ready",
+        "player list faces",
+        "glyphs not ready or obfuscated",
+    ];
+}
+
+/// How often the HUD was laid out, and why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HudCacheStats {
+    /// Frames with a HUD, and those of them that drew the last one's again.
+    pub frames: u64,
+    pub kept: u64,
+    /// Frames by [`LaidOut`]; one may count under several.
+    reasons: [u64; LaidOut::NAMES.len()],
+}
+
+impl HudCacheStats {
+    fn note(&mut self, why: LaidOut) {
+        self.reasons[why as usize] += 1;
+    }
+
+    /// The reasons there were, the commonest first.
+    pub fn reasons(&self) -> Vec<(&'static str, u64)> {
+        let mut out: Vec<_> = (LaidOut::NAMES.into_iter().zip(self.reasons))
+            .filter(|r| r.1 > 0)
+            .collect();
+        out.sort_by_key(|r| std::cmp::Reverse(r.1));
+        out
+    }
+}
+
+/// What of `frame`'s HUD looks different from one frame to the next within a tick, so
+/// that it cannot be kept (`Hud::gather` adds what only the renderer knows).
+fn moving_parts(
+    frame: &Frame,
+    partial: f32,
+    params: &HudParams,
+    health: &HudHealth,
+    mut why: impl FnMut(LaidOut),
+) {
+    let (h, texts) = (&frame.hud, &frame.hud.texts);
+    let mut note = |on: bool, reason| {
+        if on {
+            why(reason);
+        }
+    };
+    note(h.spectator, LaidOut::Spectator);
+    note(
+        frame.player.first_person.using.is_some(),
+        LaidOut::ItemInUse,
+    );
+    note(h.pop.iter().any(|&p| p != 0), LaidOut::ItemPop);
+    note(
+        h.cooldowns.iter().any(|c| c.of != 0.0 || c.left != 0.0),
+        LaidOut::Cooldown,
+    );
+    note(
+        (texts.overlay.as_ref()).is_some_and(|o| !ruthenium_ui::hud::overlay_holds(o, partial)),
+        LaidOut::ActionBar,
+    );
+    note(
+        (texts.title.as_ref()).is_some_and(|t| !ruthenium_ui::hud::title_holds(t)),
+        LaidOut::Title,
+    );
+    note(
+        h.survival
+            && (params.options.saturation)
+                .is_some_and(|s| ruthenium_ui::hud::saturation_flashes(s, h)),
+        LaidOut::Saturation,
+    );
+    note(
+        (params.options.hit_marker.as_ref())
+            .is_some_and(|s| ruthenium_ui::hud::hit_marker_shows(s, h, partial)),
+        LaidOut::HitMarker,
+    );
+    note(h.survival && !health.is_settled(h.health), LaidOut::Hearts);
+    let settled_at = params.now + Duration::from_millis(100);
+    note(
+        texts
+            .bosses
+            .iter()
+            .any(|b| b.progress(params.now) != b.progress(settled_at)),
+        LaidOut::BossBar,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +498,74 @@ mod tests {
         };
         layer.clear();
         assert!(layer.atlas.is_none());
+    }
+
+    /// Modules that mark or show something now and then keep the HUD from being drawn again
+    /// as it was only while they do.
+    #[test]
+    fn only_what_moves_has_the_hud_laid_out_again() {
+        use ruthenium_sim::hud_text::{Overlay, Title};
+        use ruthenium_ui::hud::{HitMarkerStyle, SaturationStyle};
+        let mut frame = Frame::new(Instant::now(), Arc::default(), Arc::from("x"));
+        let mut params = HudParams {
+            gui_scale: 0,
+            force_unicode: false,
+            options: HudOptions::default(),
+            vignette: true,
+            millis: 0,
+            now: Instant::now(),
+        };
+        let moving = |frame: &Frame, params: &HudParams| {
+            let mut out = Vec::new();
+            moving_parts(frame, 0.5, params, &HudHealth::default(), |r| out.push(r));
+            out
+        };
+        params.options.hit_marker = Some(HitMarkerStyle::default());
+        params.options.saturation = Some(SaturationStyle {
+            rim: true,
+            held_food: true,
+            colour: 0xFFFF_AA00,
+        });
+        assert_eq!(moving(&frame, &params), []);
+        // A hit marked, and its mark gone again (6 ticks).
+        frame.hud.ticks = 100;
+        frame.hud.hits.last = Some(ruthenium_sim::hits::Landed {
+            tick: 98,
+            target: 1,
+            killed: false,
+        });
+        assert_eq!(moving(&frame, &params), [LaidOut::HitMarker]);
+        frame.hud.ticks = 104;
+        assert_eq!(moving(&frame, &params), []);
+        // The action bar, whole and then fading, or in the colours of a song.
+        let text = Arc::new(ruthenium_protocol::nbt::Tag::String("bar".into()));
+        let bar = |time, animated| {
+            Some(Overlay {
+                text: text.clone(),
+                time,
+                animated,
+            })
+        };
+        frame.hud.texts.overlay = bar(60, false);
+        assert_eq!(moving(&frame, &params), []);
+        frame.hud.texts.overlay = bar(20, false);
+        assert_eq!(moving(&frame, &params), [LaidOut::ActionBar]);
+        frame.hud.texts.overlay = bar(60, true);
+        assert_eq!(moving(&frame, &params), [LaidOut::ActionBar]);
+        frame.hud.texts.overlay = None;
+        // A title fading in, there, and fading out.
+        for (time, fades) in [(95, true), (90, false), (21, false), (20, true)] {
+            frame.hud.texts.title = Some(Title {
+                title: text.clone(),
+                subtitle: None,
+                time,
+                fade_in: 10,
+                stay: 70,
+                fade_out: 20,
+            });
+            let expected: &[LaidOut] = if fades { &[LaidOut::Title] } else { &[] };
+            assert_eq!(moving(&frame, &params), expected, "{time}");
+        }
     }
 
     fn hud() -> Hud {
@@ -1585,6 +1786,7 @@ pub(crate) struct Hud {
     over_packed: PackedQuads,
     hotbar_atlas_packed: PackedQuads,
     hud_cache_key: Option<HudCacheKey>,
+    cache_stats: HudCacheStats,
     nick_rev: u64,
     /// The GUI scale the frame is laid out for; 0 while there is nothing to draw.
     scale: u32,
@@ -1938,6 +2140,7 @@ impl Hud {
             over_packed: PackedQuads::default(),
             hotbar_atlas_packed: PackedQuads::default(),
             hud_cache_key: None,
+            cache_stats: HudCacheStats::default(),
             nick_rev: 0,
             scale: 0,
             stats: HudStats::default(),
@@ -2661,6 +2864,10 @@ impl Hud {
         self.atlas = Some((id, sprites));
         self.hud_cache_key = None;
         self.dialog_cache = None;
+    }
+
+    pub fn cache_stats(&self) -> HudCacheStats {
+        self.cache_stats
     }
 
     pub fn stats(&self) -> HudStats {
@@ -3395,28 +3602,25 @@ impl Hud {
             .as_ref()
             .filter(|a| a.scale == scale.scale)
             .map(|a| a.target.index());
-        let can_cache_inputs = chat.is_none()
-            && container.is_none()
-            && !self.extras.has_draws()
-            && self.menu.is_empty()
-            && self.game_mode_switcher.is_none()
-            && !frame.hud.spectator
-            && frame.player.first_person.using.is_none()
-            && frame.hud.pop.iter().all(|&p| p == 0)
-            && frame
-                .hud
-                .cooldowns
-                .iter()
-                .all(|c| c.of == 0.0 && c.left == 0.0)
-            && frame.hud.texts.overlay.is_none()
-            && frame.hud.texts.title.is_none()
-            && (!frame.hud.survival || params.options.saturation.is_none())
-            && params.options.hit_marker.is_none()
-            && (!frame.hud.survival || self.health.is_settled(frame.hud.health))
-            && frame.hud.texts.bosses.iter().all(|b| {
-                let settled_at = params.now + std::time::Duration::from_millis(100);
-                b.progress(params.now) == b.progress(settled_at)
-            });
+        self.cache_stats.frames += 1;
+        let mut can_cache_inputs = true;
+        let stats = &mut self.cache_stats;
+        let mut why = |reason| {
+            can_cache_inputs = false;
+            stats.note(reason);
+        };
+        for (on, reason) in [
+            (chat.is_some(), LaidOut::ChatOpen),
+            (container.is_some(), LaidOut::Container),
+            (self.extras.has_draws(), LaidOut::ModuleParts),
+            (!self.menu.is_empty(), LaidOut::Menu),
+            (self.game_mode_switcher.is_some(), LaidOut::GameModes),
+        ] {
+            if on {
+                why(reason);
+            }
+        }
+        moving_parts(frame, partial, params, &self.health, why);
         let hud_tick_dependent = (frame.hud.survival
             && (self.health.is_blinking(frame.hud.ticks)
                 || frame.hud.health.ceil() as i32 + frame.hud.absorption.ceil() as i32 <= 4
@@ -3451,6 +3655,7 @@ impl Hud {
             hotbar_atlas_tex,
         };
         if can_cache_inputs && self.hud_cache_key.as_ref() == Some(&candidate_key) {
+            self.cache_stats.kept += 1;
             self.extras.clear();
             if !self.live_hud_items.is_empty() {
                 models.gather_gui_items(
@@ -3477,6 +3682,13 @@ impl Hud {
             self.update_space_cache(size, scale.scale as f32);
             self.scale = scale.scale;
             return;
+        }
+        if can_cache_inputs && self.hud_cache_key.is_some() {
+            self.cache_stats.note(if candidate_key.ticks.is_some() {
+                LaidOut::EveryTick
+            } else {
+                LaidOut::Changed
+            });
         }
         self.hud_cache_key = None;
         let (_, sprites) = self.atlas.as_ref().expect("checked ready above");
@@ -3681,14 +3893,29 @@ impl Hud {
         self.over_packed.pack(&self.over, is_binary_alpha);
         self.hotbar_atlas_packed
             .pack(&self.hotbar_atlas_quads, is_binary_alpha);
-        if can_cache_inputs
-            && !any_hotbar_pending
-            && (hotbar_atlas_tex.is_some() || self.layout.items.is_empty())
-            && self.layout.faces.is_empty()
-            && (!frame.hud.survival || self.health.is_settled(frame.hud.health))
-            && all_hud_glyphs_cacheable(&self.layout, models.font(), models.alt_font(), self.glyphs)
-        {
-            self.hud_cache_key = Some(candidate_key);
+        if can_cache_inputs {
+            let refused = if any_hotbar_pending
+                || (hotbar_atlas_tex.is_none() && !self.layout.items.is_empty())
+            {
+                Some(LaidOut::ItemsPending)
+            } else if !self.layout.faces.is_empty() {
+                Some(LaidOut::Faces)
+            } else if frame.hud.survival && !self.health.is_settled(frame.hud.health) {
+                Some(LaidOut::Hearts)
+            } else if !all_hud_glyphs_cacheable(
+                &self.layout,
+                models.font(),
+                models.alt_font(),
+                self.glyphs,
+            ) {
+                Some(LaidOut::Glyphs)
+            } else {
+                None
+            };
+            match refused {
+                Some(reason) => self.cache_stats.note(reason),
+                None => self.hud_cache_key = Some(candidate_key),
+            }
         }
         if let Some((view, (mx, my))) = container {
             let background =

@@ -49,7 +49,7 @@ pub use camera_overlays::OverlayImage;
 pub use colour_check::ColourCheckReport;
 pub use gui::GuiFrame;
 pub use hitboxes::HitboxStyle;
-pub use hud::{HudParams, HudStats, MenuItem};
+pub use hud::{HudCacheStats, HudParams, HudStats, MenuItem};
 
 /// Frames a picture that can be made again goes undrawn before it may be let go of.
 pub(crate) const UNUSED_FRAMES: u64 = 600;
@@ -2838,6 +2838,11 @@ impl Renderer {
             .as_ref()
             .map(hud::Hud::parts_shown)
             .unwrap_or_default()
+    }
+
+    /// How often the HUD was laid out so far, and why.
+    pub fn hud_cache_stats(&self) -> Option<HudCacheStats> {
+        self.hud.as_ref().map(hud::Hud::cache_stats)
     }
 
     pub fn hud_stats(&self) -> Option<HudStats> {

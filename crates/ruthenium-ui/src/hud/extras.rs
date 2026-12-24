@@ -131,19 +131,20 @@ impl HudExtras {
         self.effects_hide_vanilla = false;
     }
 
-    /// Whether this frame's extras contain any custom drawables (quads, texts, space slabs,
-    /// space texts, or extra items), excluding static vanilla interface configuration
+    /// Whether this frame's extras have anything the HUD's own layout draws: quads, texts
+    /// in the game's font or items. Not the slabs and lines in the space look, which the
+    /// client draws in a layer of their own, nor the changes to the game's own parts
     /// (`parts` and `effects_hide_vanilla`).
     pub fn has_draws(&self) -> bool {
-        !self.quads.quads().is_empty()
-            || self.used != 0
-            || !self.slabs.is_empty()
-            || self.space_used != 0
-            || !self.items.is_empty()
+        !self.quads.quads().is_empty() || self.used != 0 || !self.items.is_empty()
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.has_draws() && !self.effects_hide_vanilla && !self.parts.any()
+        !self.has_draws()
+            && self.slabs.is_empty()
+            && self.space_used == 0
+            && !self.effects_hide_vanilla
+            && !self.parts.any()
     }
 
     /// A solid rectangle between two corners, in either order.
@@ -409,7 +410,12 @@ mod tests {
         e.effects_hide_vanilla = true;
         assert!(!e.is_empty());
         assert!(!e.has_draws());
-        // Any custom drawable flips `has_draws()` to true.
+        // Nor do a module's slab and words in the space look, a layer of their own.
+        e.slab(0.0, 0.0, 40.0, 10.0, 3.0, 0xA00C_0F1C);
+        e.space_text(format_args!("240 FPS"), 2.0, 2.0, 0xFFFF_FFFF, false);
+        assert!(!e.is_empty());
+        assert!(!e.has_draws());
+        // Anything the layout draws flips `has_draws()` to true.
         e.fill(0.0, 0.0, 4.0, 4.0, 0xFFFF_FFFF);
         assert!(e.has_draws());
         e.clear();

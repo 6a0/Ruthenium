@@ -57,15 +57,15 @@ pub use self::game_mode_switcher::{
 };
 pub use self::hit_marker::{
     HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerShape,
-    HitMarkerStyle, hit_marker_units,
+    HitMarkerStyle, hit_marker_shows, hit_marker_units,
 };
 pub use self::parts::{
     ActionBarPart, BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace,
     PartsOff, PartsShown, SidebarPart, TitlePart, VanillaParts,
 };
-pub use self::saturation::{SaturationRim, SaturationStyle};
+pub use self::saturation::{SaturationRim, SaturationStyle, saturation_flashes};
 use self::text::Words;
-pub use self::text::{HudFace, HudMemory, HudText, TextLine};
+pub use self::text::{HudFace, HudMemory, HudText, TextLine, overlay_holds, title_holds};
 use crate::draw::{DrawList, SpriteInfo, Sprites};
 
 const WHITE: u32 = 0xFFFF_FFFF;

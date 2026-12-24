@@ -10968,6 +10968,34 @@ mod tests {
         assert!(after.ticks > ticks);
         assert_eq!(after.hud_revision, rev);
 
+        // A message over the hotbar changes the HUD as it comes, as it fades (its last
+        // second) and as it goes, and not in between.
+        r.packet(play::Clientbound::SetActionBarText {
+            text: Tag::String("bar".into()),
+        });
+        r.frame(50);
+        let shown = r.scene.frame().unwrap();
+        assert!(shown.hud_revision > rev);
+        r.frame(50);
+        r.frame(50);
+        let held = r.scene.frame().unwrap();
+        assert_eq!(held.hud_revision, shown.hud_revision);
+        assert!(held.hud.texts.overlay.as_ref().unwrap().time < 60);
+        for _ in 0..40 {
+            r.frame(50);
+        }
+        let fading = r.scene.frame().unwrap();
+        assert!(fading.hud.texts.overlay.as_ref().unwrap().time < 20);
+        assert!(fading.hud_revision > held.hud_revision);
+        for _ in 0..20 {
+            r.frame(50);
+        }
+        let gone = r.scene.frame().unwrap();
+        assert!(gone.hud.texts.overlay.is_none());
+        r.frame(50);
+        r.frame(50);
+        assert_eq!(r.scene.frame().unwrap().hud_revision, gone.hud_revision);
+
         // Low health (<= 4) animates heart jitter each tick and DOES bump `hud_revision`.
         r.packet(play::Clientbound::SetHealth {
             health: 4.0,

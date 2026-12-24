@@ -3226,6 +3226,22 @@ fn run_inner(
             eprintln!("[ruthenium] {line}");
         }
     }
+    if let Some(s) = renderer.hud_cache_stats().filter(|s| s.frames > 0) {
+        let share = |n: u64| 100.0 * n as f64 / s.frames as f64;
+        let reasons: Vec<String> = (s.reasons().iter())
+            .map(|(why, n)| format!("{why} {:.1}%", share(*n)))
+            .collect();
+        eprintln!(
+            "[ruthenium] HUD: kept from the frame before in {:.1}% of {} frames; laid out for: {}",
+            share(s.kept),
+            s.frames,
+            if reasons.is_empty() {
+                "nothing".to_owned()
+            } else {
+                reasons.join(", ")
+            }
+        );
+    }
     if let Some(c) = renderer.terrain_check() {
         eprintln!(
             "[ruthenium] terrain check: {} frames of {} rectangles compared, {} wrong",

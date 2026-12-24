@@ -81,7 +81,9 @@ use ruthenium_javamath::mth;
 use ruthenium_protocol::nbt::{Compound, Tag};
 use ruthenium_protocol::text::{Lang, Style, StyledText};
 use ruthenium_sim::avatar::SkinSource;
-use ruthenium_sim::hud_text::{CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, ListedPlayer};
+use ruthenium_sim::hud_text::{
+    CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, ListedPlayer, Overlay, Title,
+};
 
 use super::{
     BLACK, ChatHits, ChatInput, ChatPart, ChatPose, ChatShown, ChatStamps, ChatTip, ChatTooltip,
@@ -1117,7 +1119,7 @@ impl HudLayout {
             return;
         };
         let t = overlay.time as f32 - v.partial;
-        let alpha = ((t * 255.0 / 20.0) as i32).min(255);
+        let alpha = overlay_alpha(overlay, v.partial);
         if alpha <= 0 {
             return;
         }
@@ -1177,16 +1179,7 @@ impl HudLayout {
         let Some(title) = &v.hud.texts.title else {
             return;
         };
-        let t = title.time as f32 - v.partial;
-        let mut alpha = 255;
-        if title.time > title.fade_out + title.stay {
-            let gone = (title.fade_in + title.stay + title.fade_out) as f32 - t;
-            alpha = (gone * 255.0 / title.fade_in as f32) as i32;
-        }
-        if title.time <= title.fade_out {
-            alpha = (t * 255.0 / title.fade_out as f32) as i32;
-        }
-        let alpha = alpha.clamp(0, 255);
+        let alpha = title_alpha(title, v.partial);
         if alpha == 0 {
             return;
         }
@@ -2174,6 +2167,37 @@ pub(super) fn chat_tag_bar(
 ) -> Option<([i32; 4], &Arc<Tag>)> {
     let text = message.tooltip()?;
     Some(([-4, entry_bottom - entry, -2, entry_bottom], text))
+}
+
+/// How opaque the message over the hotbar is: whole until its last second.
+fn overlay_alpha(overlay: &Overlay, partial: f32) -> i32 {
+    let t = overlay.time as f32 - partial;
+    ((t * 255.0 / 20.0) as i32).min(255)
+}
+
+/// Whether the message over the hotbar looks the same from frame to frame: it neither
+/// fades yet nor goes round the rainbow.
+pub fn overlay_holds(overlay: &Overlay, partial: f32) -> bool {
+    !overlay.animated && overlay_alpha(overlay, partial) == 255
+}
+
+/// How opaque the title is, 0 to 255.
+fn title_alpha(title: &Title, partial: f32) -> i32 {
+    let t = title.time as f32 - partial;
+    let mut alpha = 255;
+    if title.time > title.fade_out + title.stay {
+        let gone = (title.fade_in + title.stay + title.fade_out) as f32 - t;
+        alpha = (gone * 255.0 / title.fade_in as f32) as i32;
+    }
+    if title.time <= title.fade_out {
+        alpha = (t * 255.0 / title.fade_out as f32) as i32;
+    }
+    alpha.clamp(0, 255)
+}
+
+/// Whether the title is between its fades, where it looks the same from frame to frame.
+pub fn title_holds(title: &Title) -> bool {
+    title.time > title.fade_out && title.time <= title.fade_out + title.stay
 }
 
 /// One of the extras' sprites over its quad `q` (already moved and scaled by the layout),

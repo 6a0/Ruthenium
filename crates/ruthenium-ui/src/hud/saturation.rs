@@ -117,6 +117,12 @@ pub(super) struct SaturationPlan {
     flash: f32,
 }
 
+/// Whether the module flashes what the food in hand would fill, which changes from frame
+/// to frame; the rest of what it marks only changes with the food and the saturation.
+pub fn saturation_flashes(style: SaturationStyle, h: &HudRecord) -> bool {
+    style.held_food && !h.vehicle_hearts && saturation_held_food(h).is_some()
+}
+
 /// What the module marks this frame, `None` while it is off. Not while the player rides
 /// something alive: its hearts take the food's place then (`Hud.java:804-809`).
 pub(super) fn saturation_plan(
