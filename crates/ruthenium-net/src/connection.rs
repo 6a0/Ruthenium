@@ -199,6 +199,8 @@ pub enum Local {
     OnlineMode,
     /// The session join failed.
     Authentication(String),
+    /// The client itself broke (a bug): the session can't go on.
+    Internal,
     /// [`Connection::close`].
     Closed,
 }
@@ -221,6 +223,9 @@ impl std::fmt::Display for Local {
                 "This server checks accounts; development builds only join offline-mode servers",
             ),
             Local::Authentication(e) => write!(f, "Failed to log in: {e}"),
+            Local::Internal => {
+                f.write_str("Ruthenium ran into a problem and had to leave the server")
+            }
             Local::Closed => f.write_str("Disconnected"),
         }
     }

@@ -318,6 +318,9 @@ pub enum SessionEvent {
 /// What the menus ask of the session, taken in order with the frames.
 #[derive(Debug)]
 enum Command {
+    /// A bug in the game thread, for the test of what is left after one.
+    #[cfg(test)]
+    Break,
     CodeOfConduct(bool),
     /// The death screen's Respawn (or Spectate World) button.
     Respawn,
@@ -731,6 +734,8 @@ pub struct Session {
     /// The frames' input and the controls, numbered, on their way to the game thread.
     handoff: Arc<Handoff<FrameInput, Command>>,
     events: Receiver<SessionEvent>,
+    /// [`SessionEvent::Closed`] has been given to the caller of [`Session::poll`].
+    closed_told: std::cell::Cell<bool>,
     /// The input of the frame under way, sent with [`Session::frame`], plus idle-gate state.
     input: Mutex<InputSlot>,
     view: Arc<Mutex<Option<Arc<PlayerView>>>>,
@@ -880,6 +885,7 @@ impl Session {
         let thread = std::thread::Builder::new()
             .name("game".into())
             .spawn(move || {
+                let _end = EndOnDrop(&game_handoff);
                 let mut game =
                     Game::new(connection, known_packs, physics, tx, publisher, information);
                 game.local_name = identity.0;
@@ -901,11 +907,12 @@ impl Session {
                 game.drawn = drawn;
                 game.section_shown = game_section_shown;
                 game.debug_screen.shared = game_debug_screen;
-                game.run(&game_handoff);
+                game.run_contained(&game_handoff);
             })?;
         Ok(Session {
             handoff,
             events,
+            closed_told: std::cell::Cell::new(false),
             input: Mutex::default(),
             view,
             view_sequence,
@@ -965,9 +972,24 @@ impl Session {
         std::mem::take(&mut lock(&self.suggest).answers)
     }
 
-    /// The events since the last call, oldest first.
+    /// The events since the last call, oldest first. [`SessionEvent::Closed`] always
+    /// comes at the end of a session, even when the game thread is gone without a word.
     pub fn poll(&self) -> impl Iterator<Item = SessionEvent> + '_ {
-        self.events.try_iter()
+        std::iter::from_fn(|| match self.events.try_recv() {
+            Ok(e) => {
+                if matches!(e, SessionEvent::Closed(_)) {
+                    self.closed_told.set(true);
+                }
+                Some(e)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => (!self.closed_told.replace(true)).then(|| {
+                SessionEvent::Closed(Closed {
+                    during_login: false,
+                    reason: Reason::Local(Local::Internal),
+                })
+            }),
+        })
     }
 
     pub fn answer_code_of_conduct(&self, accept: bool) {
@@ -1620,6 +1642,16 @@ impl Session {
     }
 }
 
+/// Ends the handoff when the game thread ends, however it does: the main thread never
+/// waits for a thread that is gone.
+struct EndOnDrop<'a>(&'a Handoff<FrameInput, Command>);
+
+impl Drop for EndOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.handoff.drop_session();
@@ -2226,6 +2258,37 @@ impl Game {
         let _ = self.events.send(e);
     }
 
+    /// [`Game::run`], and the session's end when it breaks (a bug, or a packet nobody
+    /// thought of): the player gets the disconnected screen, not a world that has
+    /// stopped or a client that waits for this thread.
+    fn run_contained(&mut self, handoff: &Handoff<FrameInput, Command>) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        if catch_unwind(AssertUnwindSafe(|| self.run(handoff))).is_ok() {
+            return;
+        }
+        eprintln!("[session] the game thread broke; the session is over");
+        // The main thread may be waiting for room right now.
+        for c in handoff.end() {
+            if let Command::ResourcesReloaded(ok) = c {
+                self.handover.late_answer(ok);
+            }
+        }
+        // As at any session's end, each by itself: what broke can break again here.
+        let tidy: [fn(&mut Game); 4] = [
+            |g| g.connection.close(),
+            |g| g.sounds.stop_all(),
+            Game::pack_cleanup,
+            |g| g.publisher.end_level(),
+        ];
+        for t in tidy {
+            let _ = catch_unwind(AssertUnwindSafe(|| t(self)));
+        }
+        self.report(SessionEvent::Closed(Closed {
+            during_login: self.phase == Phase::Login,
+            reason: Reason::Local(Local::Internal),
+        }));
+    }
+
     fn run(&mut self, handoff: &Handoff<FrameInput, Command>) {
         while self.step(handoff.take()) {}
         self.connection.check(|c| c.finish());
@@ -2273,6 +2336,8 @@ impl Game {
 
     fn control(&mut self, c: Command) {
         match c {
+            #[cfg(test)]
+            Command::Break => panic!("broken on purpose"),
             Command::Respawn => {
                 if self.world.is_some() {
                     self.connection
@@ -7332,6 +7397,63 @@ mod tests {
         r.packet(hit(zombie + 4, me));
         r.packet(death(zombie + 4));
         assert!(played(&mut r, None).is_empty());
+    }
+
+    /// A bug in the game thread ends the session as a lost connection does: the
+    /// connection closes, the main thread is told why, and handing over frames never
+    /// waits for the thread that is gone.
+    #[test]
+    fn a_game_thread_that_breaks_ends_the_session() {
+        let (session, mut remote) = Session::advancement_test_session();
+        session.handoff.push_control(Command::Break);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut told = Vec::new();
+        while told.is_empty() && Instant::now() < deadline {
+            told.extend(session.poll());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let closed = SessionEvent::Closed(Closed {
+            during_login: true,
+            reason: Reason::Local(Local::Internal),
+        });
+        assert_eq!(told, [closed]);
+        assert!(remote.sent().contains(&Sent::Close));
+        // More frames than the queue holds.
+        let handoff = session.handoff.clone();
+        let (done, handed) = channel();
+        std::thread::spawn(move || {
+            for _ in 0..2 * Limits::default().frames {
+                handoff.push_frame(FrameInput::default(), 0);
+            }
+            done.send(()).unwrap();
+        });
+        handed.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Told once, though the thread's end of the channel is gone now.
+        session.disconnect();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(session.poll().count(), 0);
+    }
+
+    /// A game thread gone without a word (it broke while it tidied up) is a closed
+    /// session too, once, behind what it had said.
+    #[test]
+    fn a_game_thread_gone_without_a_word_is_a_closed_session() {
+        let (mut session, _remote) = Session::advancement_test_session();
+        let (tx, events) = channel();
+        session.events = events;
+        tx.send(SessionEvent::Playing).unwrap();
+        assert_eq!(session.poll().collect::<Vec<_>>(), [SessionEvent::Playing]);
+        tx.send(SessionEvent::Loaded).unwrap();
+        drop(tx);
+        let closed = SessionEvent::Closed(Closed {
+            during_login: false,
+            reason: Reason::Local(Local::Internal),
+        });
+        assert_eq!(
+            session.poll().collect::<Vec<_>>(),
+            [SessionEvent::Loaded, closed]
+        );
+        assert_eq!(session.poll().count(), 0);
     }
 
     /// What `Session::hits_sound_set` is given goes to the game thread with the next

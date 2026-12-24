@@ -1417,6 +1417,10 @@ pub fn closed_text(
             Err(_) => j.clone(),
         },
         Reason::Text(t) => StyledText::from_nbt_in(t, lang).plain(),
+        Reason::Local(Local::Internal) if crate::crash::report().is_some() => format!(
+            "{}. What happened is written down in Ruthenium's crash-reports folder.",
+            Local::Internal
+        ),
         Reason::Local(l) => l.to_string(),
     };
     (title.into(), reason)
