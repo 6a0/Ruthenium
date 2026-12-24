@@ -22,6 +22,8 @@ struct Installed {
     places: Places,
     /// The data folder: settings, accounts, screenshots, game files.
     data: Option<PathBuf>,
+    /// The cache folder: servers' resource packs, skins (on Windows inside the data folder).
+    cache: Option<PathBuf>,
 }
 
 /// What uninstalling did.
@@ -62,6 +64,7 @@ pub fn run(args: &[String]) -> ExitCode {
         places: Places::new(&env, &program),
         program,
         data: ruthenium_prepare::default_data_dir(&env),
+        cache: ruthenium_prepare::default_cache_dir(&env),
     };
     if !what.there() {
         say("Ruthenium isn't installed for this user.");
@@ -193,6 +196,9 @@ impl Installed {
             }
             note(&mut removed.failed, data, std::fs::remove_dir_all(data));
         }
+        if delete_data && let Some(cache) = &self.cache {
+            note(&mut removed.failed, cache, std::fs::remove_dir_all(cache));
+        }
         removed
     }
 }
@@ -207,6 +213,8 @@ mod tests {
     fn uninstalling_removes_the_program_and_shortcuts_and_the_data_only_if_asked() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("share/ruthenium");
+        let cache = dir.path().join("cache/ruthenium");
+        std::fs::create_dir_all(cache.join("server-packs")).unwrap();
         let what = Installed {
             program: data.join("bin/ruthenium"),
             places: Places {
@@ -219,6 +227,7 @@ mod tests {
                 uninstall_entry: false,
             },
             data: Some(data.clone()),
+            cache: Some(cache.clone()),
         };
         let install = |what: &Installed| {
             std::fs::create_dir_all(data.join("bin")).unwrap();
@@ -248,11 +257,11 @@ mod tests {
         assert_eq!(removed.after_exit, None);
         assert!(!what.there());
         assert!(!data.join("bin").exists());
-        assert!(data.join("options.toml").is_file());
+        assert!(data.join("options.toml").is_file() && cache.is_dir());
 
         install(&what);
         assert!(what.remove(true).failed.is_empty());
-        assert!(!data.exists());
+        assert!(!data.exists() && !cache.exists());
         assert!(!what.there());
     }
 
