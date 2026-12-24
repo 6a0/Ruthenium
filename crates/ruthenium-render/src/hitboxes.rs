@@ -2,6 +2,7 @@
 
 use ruthenium_data::v26_3::registries::EntityType;
 use ruthenium_javamath::mth;
+use ruthenium_sim::entity::look::shared;
 use ruthenium_sim::scene::{Frame, OthersTick};
 
 /// Red (`0xFFFF_0000` ARGB -> `0xFF00_00FF` ABGR) for living entity eye-height rings.
@@ -136,7 +137,8 @@ fn push_ring(out: &mut Vec<ExtraLine>, x: [f32; 2], y: f32, z: [f32; 2], width: 
 /// Gathers depth-tested entity hitbox line segments for `frame` into `out`: the player's
 /// own, and what carries them, at `motion` and the rest at `others`, as they are drawn
 /// (partial ticks that go on while the level is frozen: a frozen entity's box
-/// stands where its last tick left it, `EntityHitboxDebugRenderer.java:41`).
+/// stands where its last tick left it, `EntityHitboxDebugRenderer.java:41`). Invisible
+/// ones are left out, as the game leaves them out.
 pub fn gather(
     frame: &Frame,
     others: OthersTick,
@@ -157,6 +159,10 @@ pub fn gather(
     for e in entities.chain(&frame.own) {
         let e = frame.as_drawn(e, others);
         if e.size[0] <= 0.0 || e.size[1] <= 0.0 {
+            continue;
+        }
+        // `Entity.isInvisible`: a box would show where it is.
+        if e.flags & shared::INVISIBLE != 0 {
             continue;
         }
         let partial = if frame.tick_entity_frozen(e.id) {
@@ -462,6 +468,45 @@ mod tests {
             &mut out,
         );
         assert!(out.is_empty());
+    }
+
+    /// A box around an invisible player would give away where they are and look.
+    #[test]
+    fn invisible_entities_have_no_lines() {
+        let lines = |entities: Vec<EntityRecord>, own: Option<EntityRecord>| {
+            let mut frame = empty_frame(1);
+            frame.entities = Arc::new(entities);
+            frame.own = own;
+            let mut out = Vec::new();
+            gather(
+                &frame,
+                OthersTick::at(1.0),
+                1.0,
+                [0.0; 3],
+                2.5,
+                &HitboxStyle::default(),
+                &mut out,
+            );
+            out.len()
+        };
+        let player = |id| {
+            let mut e = base_entity(id, EntityType::Player);
+            e.avatar = Some(dummy_avatar());
+            e
+        };
+        let hidden = |mut e: EntityRecord| {
+            e.flags = shared::INVISIBLE;
+            e
+        };
+        let mut zombie = base_entity(3, EntityType::Zombie);
+        zombie.mob = Some(dummy_mob());
+        let stand = base_entity(4, EntityType::ArmorStand);
+        assert_eq!(lines(vec![player(2), zombie.clone()], None), 2 * 17);
+        assert_eq!(lines(vec![hidden(player(2)), zombie.clone()], None), 17);
+        assert_eq!(lines(vec![hidden(zombie), hidden(stand)], None), 0);
+        // The player's own, seen from outside.
+        assert_eq!(lines(vec![], Some(player(1))), 17);
+        assert_eq!(lines(vec![], Some(hidden(player(1)))), 0);
     }
 
     #[test]
