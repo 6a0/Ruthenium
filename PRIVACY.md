@@ -23,6 +23,7 @@ Ruthenium is pre-alpha. This document describes how the client is designed to wo
 
 - Microsoft and Minecraft tokens, in your operating system's credential store (Windows DPAPI, or Secret Service on Linux).
 - Settings, the server list and caches built from your installed game, in Ruthenium's data folder.
+- Crash reports, in the data folder's `crash-reports`: when Ruthenium breaks, what broke and where in its code, its version, your system and your graphics card. They are never sent anywhere.
 - Resource packs downloaded from servers, in the `server-packs` folder of Ruthenium's cache folder (`~/.cache/ruthenium` on Linux, `~/Library/Caches/Ruthenium` on macOS, `%LOCALAPPDATA%\Ruthenium\cache` on Windows), one folder per pack. They are only ever read as resource packs: nothing in them is run. Delete the folder to clear them; a server's pack is downloaded again the next time you accept it.
 
 ## What Ruthenium reads on your device

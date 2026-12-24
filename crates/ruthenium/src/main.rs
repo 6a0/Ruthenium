@@ -11,6 +11,7 @@ mod cannot_draw;
 mod client;
 mod connect_cmd;
 mod controls;
+mod crash;
 mod game_files;
 mod ingame;
 mod input_script;
@@ -429,6 +430,7 @@ fn main() -> ExitCode {
     if !std::env::args().any(|a| a == "--malloc-defaults") {
         ruthenium_platform::tune_allocator();
     }
+    crash::install(started);
     // Servers on Mojang's list of blocked servers don't resolve, as in the game.
     ruthenium_net::resolve::check_blocked_servers(true);
     let args: Vec<String> = std::env::args().skip(1).collect();

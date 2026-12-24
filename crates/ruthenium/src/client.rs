@@ -1130,8 +1130,13 @@ fn pace_deadline(input: Instant, limiter: Option<Duration>, refresh_hz: Option<f
 
 pub fn run(opts: &Options, started: Instant) -> ExitCode {
     let mut update = None;
-    match run_inner(opts, started, &mut update) {
-        Ok(code) => {
+    // Whether the main loop had begun.
+    let mut running = false;
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_inner(opts, started, &mut update, &mut running)
+    }));
+    let stopped = match ended {
+        Ok(Ok(code)) => {
             // Restart to Update: now that the window and the threads are gone.
             if let Some(here) = update
                 && let Err(e) = crate::update::on_request(&here)
@@ -1139,16 +1144,59 @@ pub fn run(opts: &Options, started: Instant) -> ExitCode {
                 eprintln!("[ruthenium] couldn't start again: {e}");
                 return ExitCode::FAILURE;
             }
-            code
+            return code;
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             eprintln!("ruthenium: {e}");
             // (The window is gone by now: the dialog shows alone.)
             if let Some(c) = e.downcast_ref::<crate::cannot_draw::CannotDraw>() {
                 c.tell();
+                return ExitCode::FAILURE;
             }
-            ExitCode::FAILURE
+            crate::crash::Stopped::Error(e)
         }
+        // (The panic has been printed and written down.)
+        Err(_) => crate::crash::Stopped::Broke,
+    };
+    if !unattended(opts) {
+        stopped.tell(running);
+    }
+    ExitCode::FAILURE
+}
+
+/// Whether nobody may be there to close a dialog: a benchmark, a picture or a check.
+fn unattended(opts: &Options) -> bool {
+    opts.quit_after.is_some()
+        || opts.bench_out.is_some()
+        || opts.screenshot.is_some()
+        || opts.route.is_some()
+        || opts.exercise_reloads
+}
+
+/// The menu for as long as the main loop runs: however the loop ends (a graphics error, a
+/// panic), what the player has set is saved, and before anything of the GPU is taken
+/// down.
+struct SavedAtExit(Menu);
+
+impl Drop for SavedAtExit {
+    fn drop(&mut self) {
+        // (A panic in here while another unwinds would end the process.)
+        let save = std::panic::AssertUnwindSafe(|| self.0.save_at_exit());
+        let _ = std::panic::catch_unwind(save);
+    }
+}
+
+impl std::ops::Deref for SavedAtExit {
+    type Target = Menu;
+
+    fn deref(&self) -> &Menu {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SavedAtExit {
+    fn deref_mut(&mut self) -> &mut Menu {
+        &mut self.0
     }
 }
 
@@ -1314,6 +1362,7 @@ fn run_inner(
     opts: &Options,
     started: Instant,
     update: &mut Option<crate::update::Here>,
+    running: &mut bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     #[cfg(feature = "tracy")]
     profiling::tracy_client::Client::start();
@@ -1385,6 +1434,9 @@ fn run_inner(
     );
     // Benchmarks run on the defaults, and so do screenshots unless given a data folder.
     let kept = opts.bench_out.is_none() && (opts.screenshot.is_none() || opts.data_dir.is_some());
+    if let Some(d) = data_dir.as_ref().filter(|_| kept) {
+        crate::crash::set_data_dir(d);
+    }
     let mut settings = match &data_dir {
         Some(d) if kept => {
             let mut f = SettingsFile::load(SettingsFile::path_in(d));
@@ -1593,6 +1645,7 @@ fn run_inner(
     .map_err(crate::cannot_draw::CannotDraw::gpu)?;
     {
         let c = gpu.caps();
+        crate::crash::set_graphics(format!("{}, driver {}", c.name, c.driver));
         eprintln!(
             "[ruthenium] GPU: {} ({:?}), Vulkan {}, driver {}{}",
             c.name,
@@ -1987,6 +2040,8 @@ fn run_inner(
     // --exercise-swapchain: screenshots read back, and those of a swapchain's first frame.
     let mut captures = (0u32, 0u32);
 
+    let mut menu = SavedAtExit(menu);
+    *running = true;
     loop {
         profiling::scope!("frame");
         // 1. Wait.
@@ -3682,6 +3737,29 @@ mod tests {
             Some(240.0),
         );
         assert_eq!((p, capped), (None, false));
+    }
+
+    /// Whatever ends the main loop, an error or a panic, what the player had set is saved.
+    #[test]
+    fn a_main_loop_that_ends_badly_saves_the_settings() {
+        for breaks in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = SettingsFile::path_in(tmp.path());
+            let menu = Menu::new(
+                None,
+                crate::account::Accounts::disabled(),
+                SettingsFile::load(path.clone()),
+            );
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut menu = SavedAtExit(menu);
+                menu.update_game_options(|g| g.render_distance = 7);
+                assert!(!breaks, "broken on purpose");
+                Err::<(), _>("the device is lost")
+            }));
+            assert_eq!(ended.is_err(), breaks);
+            let saved = SettingsFile::load(path).settings;
+            assert_eq!(saved.game.render_distance, 7);
+        }
     }
 
     #[test]
