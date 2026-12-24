@@ -4606,6 +4606,9 @@ impl Game {
                     .switch(Protocol::Configuration, play::configuration_acknowledged());
                 self.phase = Phase::Configuration;
                 self.collecting = Configured::default();
+                // Each configuration may have its own (the listener is a new one).
+                self.seen_code_of_conduct = false;
+                self.waiting_for_code_of_conduct = false;
                 self.dialog_reconfigure();
                 self.drop_screen(false);
                 self.world = None;
@@ -6464,6 +6467,36 @@ mod tests {
         r.packet(login());
         let f = r.frame(10);
         assert!(f.maps.maps.is_empty());
+    }
+
+    /// Each configuration may show its own code of conduct (a server behind a proxy, or one
+    /// that configures anew); a second in the same one is the server's mistake.
+    #[test]
+    fn every_configuration_may_have_a_code_of_conduct_but_not_two() {
+        use ruthenium_protocol::packets::configuration as cfg;
+        let mut r = rig(None);
+        let conduct = || Event::Configuration(cfg::Clientbound::CodeOfConduct("Be kind".into()));
+        let asked = |r: &Rig| {
+            let shown = |e: &SessionEvent| matches!(e, SessionEvent::CodeOfConduct(_));
+            r.events.try_iter().filter(shown).count()
+        };
+        r.remote.event(conduct());
+        r.game.manual_ms = Some(10);
+        assert!(r.game.frame(FrameInput::default()));
+        assert_eq!(asked(&r), 1);
+        // Unanswered or not, the next configuration's is shown.
+        r.game.phase = Phase::Play;
+        r.packet(play::Clientbound::StartConfiguration);
+        r.remote.event(conduct());
+        r.game.manual_ms = Some(20);
+        assert!(r.game.frame(FrameInput::default()));
+        assert_eq!(asked(&r), 1);
+        assert!(r.game.waiting_for_code_of_conduct);
+        r.remote.event(conduct());
+        r.game.manual_ms = Some(30);
+        r.remote.sent();
+        r.game.frame(FrameInput::default());
+        assert_eq!((asked(&r), r.remote.sent()), (0, vec![Sent::Close]));
     }
 
     /// The configuration's end tells the connection thread how to read the play phase's
