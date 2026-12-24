@@ -1202,6 +1202,7 @@ impl std::ops::DerefMut for SavedAtExit {
 
 /// Applies explicit command-line visual overrides on top of `game`.
 fn apply_cli_game_overrides(game: &mut GameOptions, opts: &Options) {
+    game.render_distance = opts.render_distance.unwrap_or(game.render_distance);
     game.vignette = opts.vignette.unwrap_or(game.vignette);
     game.entity_shadows = opts.entity_shadows.unwrap_or(game.entity_shadows);
     game.view_bobbing = opts.view_bobbing.unwrap_or(game.view_bobbing);
@@ -1464,9 +1465,6 @@ fn run_inner(
     }
     if let Some(v) = opts.tearing {
         settings.settings.tearing = v;
-    }
-    if let Some(chunks) = opts.render_distance {
-        settings.settings.game.render_distance = chunks;
     }
     if let Some(on) = opts.fullscreen {
         settings.settings.fullscreen = on;

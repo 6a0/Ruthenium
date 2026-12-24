@@ -2457,8 +2457,7 @@ impl Menu {
     pub fn set_detected_quality_tier(&mut self, tier: QualityTier, apply_to_game: bool) {
         self.detected_quality_tier = Some(tier);
         if apply_to_game {
-            self.settings.settings.game.apply_tier(tier);
-            self.settings.bump_revision();
+            self.settings.apply_first_tier(tier);
         }
     }
 
@@ -4498,6 +4497,13 @@ impl Menu {
         }
         if let Some((title, message)) = self.software_gpu_toast.take() {
             self.system_toast(SystemToastId::SoftwareGpu, title, Some(&message));
+        }
+        if let Some(trouble) = self.settings.take_trouble() {
+            let (title, message) = trouble.told("Settings", "client.toml");
+            self.system_toast(SystemToastId::SettingsFile, &title, Some(&message));
+        }
+        if let Some((title, message)) = self.mods.take_trouble() {
+            self.system_toast(SystemToastId::HudFile, &title, Some(&message));
         }
         if let Some(removed) = self.installed_toast.take() {
             let message = if removed {

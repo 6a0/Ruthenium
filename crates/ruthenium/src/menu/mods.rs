@@ -49,6 +49,8 @@ mod editor_menu;
 mod profiles;
 pub use profiles::profile_stem_ok;
 
+use crate::settings::{Trouble, recover, write_over};
+
 use super::{
     Menu, SAVE_AFTER, SCANCODE_A, SCANCODE_BACKSPACE, SCANCODE_DELETE, SCANCODE_DOWN, SCANCODE_END,
     SCANCODE_ESCAPE, SCANCODE_HOME, SCANCODE_KP_ENTER, SCANCODE_LEFT, SCANCODE_PAGE_DOWN,
@@ -220,6 +222,10 @@ pub(super) struct Mods {
     path: Option<PathBuf>,
     /// What the file holds (or would hold): saving is skipped when nothing changed.
     saved: Profile,
+    /// What was wrong with the file, until the player is told.
+    trouble: Option<Trouble>,
+    /// The file is broken and a copy of it is kept: the next save goes over it.
+    over_broken: bool,
     /// When the profile last changed, while that change may not be saved.
     changed: Option<Instant>,
     editor: Editor,
@@ -344,6 +350,8 @@ impl Mods {
             profile: Profile::default(),
             path: None,
             saved: Profile::default(),
+            trouble: None,
+            over_broken: false,
             changed: None,
             editor: Editor::new(),
             preview_at: None,
@@ -457,27 +465,41 @@ impl Mods {
     }
 
     /// Reads the profile in `path` and keeps it there. A missing file gives the default
-    /// profile, and so does a broken one (it is kept as `<name>_old` when the profile is
-    /// next written). A newer version's file, or one that cannot be read, is left alone:
-    /// the default profile is used and not written.
+    /// profile. A broken one is kept as `<name>_broken`, and gives what was saved before it,
+    /// or else the default. A newer version's file, or one that cannot be read, is left
+    /// alone: the default profile is used and not written.
     fn load(&mut self, path: Option<PathBuf>) {
+        self.trouble = None;
+        let mut broken = |p: &Path, why: &str| {
+            let (before, trouble) = recover(p, |t| Profile::parse(t).ok());
+            let then = if before.is_some() {
+                "using the HUD saved before"
+            } else {
+                "using the default HUD"
+            };
+            eprintln!("[ruthenium] {}: {why}; {then}", p.display());
+            self.trouble = Some(trouble);
+            (before.unwrap_or_default(), true)
+        };
         let (profile, keep) = match &path {
             None => (Profile::default(), false),
             Some(p) => match std::fs::read_to_string(p) {
+                Ok(text) if text.trim().is_empty() => broken(p, "it is empty"),
                 Ok(text) => match Profile::parse(&text) {
                     Ok(profile) => (profile, true),
-                    Err(e) => {
-                        let newer = matches!(e, ParseError::Newer(_));
-                        let then = if newer {
-                            "it is left as it is, and changes to the HUD are not saved"
-                        } else {
-                            "using the default HUD"
-                        };
-                        eprintln!("[ruthenium] {}: {e}; {then}", p.display());
-                        (Profile::default(), !newer)
+                    Err(e @ ParseError::Newer(_)) => {
+                        eprintln!(
+                            "[ruthenium] {}: {e}; it is left as it is, and changes to the HUD \
+                             are not saved",
+                            p.display()
+                        );
+                        (Profile::default(), false)
                     }
+                    Err(e) => broken(p, &e.to_string()),
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Profile::default(), true),
+                // (Not text.)
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => broken(p, &e.to_string()),
                 Err(e) => {
                     eprintln!(
                         "[ruthenium] could not read {}: {e}; changes to the HUD are not saved",
@@ -487,10 +509,17 @@ impl Mods {
                 }
             },
         };
+        self.over_broken = matches!(self.trouble, Some(Trouble::Damaged { kept: true, .. }));
         self.path = path.filter(|_| keep);
         self.saved = profile.clone();
         self.profile = profile;
         self.changed = None;
+    }
+
+    /// What to tell the player of a damaged file, once.
+    pub(super) fn take_trouble(&mut self) -> Option<(String, String)> {
+        let name = self.path.as_ref()?.file_name()?.to_string_lossy();
+        Some(self.trouble.take()?.told("HUD profile", &name))
     }
 
     /// Draws the editor's card and panel, lit where the pointer (UI units) is, with the
@@ -565,8 +594,11 @@ impl Mods {
             self.saved = self.profile.clone();
             return;
         };
-        match crate::settings::write_atomically(path, &self.profile.to_toml()) {
-            Ok(()) => self.saved = self.profile.clone(),
+        match write_over(path, &self.profile.to_toml(), !self.over_broken) {
+            Ok(()) => {
+                self.saved = self.profile.clone();
+                self.over_broken = false;
+            }
             Err(e) => eprintln!("[ruthenium] could not save {}: {e}", path.display()),
         }
     }
@@ -3897,8 +3929,26 @@ mod tests {
         mods.profile.state_mut(1).enabled = true;
         mods.save();
         assert!(Profile::parse(&std::fs::read_to_string(&path).unwrap()).is_ok());
-        let old = path.with_file_name("default.toml_old");
-        assert_eq!(std::fs::read_to_string(old).unwrap(), "[hud\n");
+        let read = |name: &str| std::fs::read_to_string(path.with_file_name(name)).unwrap();
+        assert_eq!(read("default.toml_broken"), "[hud\n");
+        let told = mods.take_trouble().unwrap().1;
+        assert!(told.contains("default.toml_broken"), "{told}");
+        assert_eq!(mods.take_trouble(), None);
+        // Later saves leave that copy, and a broken file gives the profile before it.
+        mods.profile.state_mut(2).enabled = true;
+        mods.save();
+        mods.profile.state_mut(3).enabled = true;
+        mods.save();
+        assert_eq!(read("default.toml_broken"), "[hud\n");
+        std::fs::write(&path, "").unwrap();
+        let mut mods = Mods::new();
+        mods.load(Some(path.clone()));
+        let on = |i| mods.profile.state(i).enabled;
+        assert!(on(1) && on(2) && !on(3), "the one saved before");
+        let before = read("default.toml_old");
+        mods.profile.state_mut(4).enabled = true;
+        mods.save();
+        assert_eq!(read("default.toml_old"), before);
     }
 
     #[test]
