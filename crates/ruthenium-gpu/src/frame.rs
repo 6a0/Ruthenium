@@ -142,26 +142,27 @@ impl Handover {
 #[derive(Clone, Copy, Debug, Default)]
 struct SleepLate {
     recent: LeadEstimator,
-    /// Sleeps left out only because of the margin since the last one taken.
+    /// Waits without a sleep only because of the margin since the last one taken.
     skipped: u32,
 }
 
 impl SleepLate {
     /// The longest margin: the most of a frame that is polled through instead of slept.
     const MOST: Duration = Duration::from_millis(1);
-    /// After this many sleeps left out the margin is learnt anew, so a few late wakes don't
+    /// After this many waits without a sleep the margin is learnt anew, so a few late wakes don't
     /// keep a core awake for good.
     const FORGET: u32 = 2048;
 
     /// How long to sleep when `left` remains, `spin` of which is polled in any case.
-    /// `None`: no sleep, poll.
-    fn sleep(&mut self, left: Duration, spin: Duration) -> Option<Duration> {
+    /// `None`: no sleep, poll. `first`: this wait has not been asked about yet (the
+    /// polling asks again and again).
+    fn sleep(&mut self, left: Duration, spin: Duration, first: bool) -> Option<Duration> {
         let margin = spin.max(self.recent.estimate().min(Self::MOST));
         if left > margin {
             self.skipped = 0;
             return Some(left - margin);
         }
-        if left > spin {
+        if left > spin && first {
             self.skipped += 1;
             if self.skipped >= Self::FORGET {
                 *self = SleepLate::default();
@@ -1281,6 +1282,7 @@ impl FrameLoop {
         // moment it is found done the moment it ended. After a sleep it is not, and a time
         // taken then would say the GPU needs longer than it does ([`Self::seen_done`]).
         let mut watched = true;
+        let mut first = true;
         // The frame before took `last_gpu` on the GPU (read back just now), and this one
         // will take about as long, after the time a frame needs to start there.
         let end = sub + self.last_gpu + self.beyond_gpu.estimate();
@@ -1298,7 +1300,7 @@ impl FrameLoop {
             // 0.4 ms wait came back when the frame was done, 1.3 ms later). Seeing the GPU
             // finish after it means the start came late: it is idle from now on, and the
             // time it took corrects the next start.
-            if self.sleep_before_start(left) {
+            if self.sleep_before_start(left, std::mem::take(&mut first)) {
                 if self.gpu_spin.is_zero() {
                     return Ok(());
                 }
@@ -1327,13 +1329,13 @@ impl FrameLoop {
     /// Sleeps through what is long of the `left` until a frame's start, less the margin for
     /// polling and for how late the system wakes the thread ([`SleepLate`]). `false`: there
     /// was too little left to sleep.
-    fn sleep_before_start(&self, left: Duration) -> bool {
+    fn sleep_before_start(&self, left: Duration, first: bool) -> bool {
         if self.gpu_spin.is_zero() {
             std::thread::sleep(left);
             return true;
         }
         let mut late = self.sleep_late.get();
-        let asked = late.sleep(left, self.gpu_spin);
+        let asked = late.sleep(left, self.gpu_spin, first);
         if let Some(asked) = asked {
             let from = Instant::now();
             std::thread::sleep(asked);
@@ -1375,6 +1377,7 @@ impl FrameLoop {
         let began = before_done.map_or(sub, |done| done.max(sub));
         let end = began + QUEUED_START + self.gpu_recent.estimate();
         let start = start_before(end, self.lead.estimate() + ahead, sub);
+        let mut first = true;
         let is_igpu = self.gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
         loop {
             let Some(left) = start
@@ -1383,7 +1386,7 @@ impl FrameLoop {
             else {
                 return Ok(());
             };
-            if self.sleep_before_start(left) {
+            if self.sleep_before_start(left, std::mem::take(&mut first)) {
                 if self.gpu_spin.is_zero() {
                     return Ok(());
                 }
@@ -2926,24 +2929,25 @@ mod tests {
         let spin = us(300);
         let mut late = SleepLate::default();
         // Woken on time (Linux): only the time polled in any case is left.
-        assert_eq!(late.sleep(us(1000), spin), Some(us(700)));
+        assert_eq!(late.sleep(us(1000), spin, true), Some(us(700)));
         late.record(us(700), us(705));
         late.record(us(700), us(708));
-        assert_eq!(late.sleep(us(1000), spin), Some(us(700)));
-        assert_eq!(late.sleep(us(300), spin), None);
+        assert_eq!(late.sleep(us(1000), spin, true), Some(us(700)));
+        assert_eq!(late.sleep(us(300), spin, true), None);
         // Woken up to half a millisecond late (Windows): that much sooner.
         late.record(us(700), us(1190));
         late.record(us(700), us(1200));
-        assert_eq!(late.sleep(us(1000), spin), Some(us(510)));
-        assert_eq!(late.sleep(us(400), spin), None);
+        assert_eq!(late.sleep(us(1000), spin, true), Some(us(510)));
+        assert_eq!(late.sleep(us(400), spin, true), None);
         // Two hitches don't take the sleep away for good.
         late.record(us(700), us(9000));
         late.record(us(700), us(9000));
-        assert_eq!(late.sleep(us(1001), spin), Some(us(1)));
+        assert_eq!(late.sleep(us(1001), spin, true), Some(us(1)));
         for _ in 0..SleepLate::FORGET {
-            assert_eq!(late.sleep(us(900), spin), None);
+            assert_eq!(late.sleep(us(900), spin, false), None);
+            assert_eq!(late.sleep(us(900), spin, true), None);
         }
-        assert_eq!(late.sleep(us(900), spin), Some(us(600)));
+        assert_eq!(late.sleep(us(900), spin, true), Some(us(600)));
     }
 
     #[test]
