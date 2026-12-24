@@ -21,6 +21,8 @@ workflows:
         - 'dtolnay/rust-toolchain@stable'
     '.github/workflows/update-list.yml':
         - 'actions/checkout@v4.4.0'
+        - 'actions/download-artifact@v4.3.0'
+        - 'actions/upload-artifact@v4.6.2'
 dependencies:
     'actions/cache@v4.3.0':
         ref: 'v4.3.0'

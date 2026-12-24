@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -15,6 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo xtask check-content
 
@@ -25,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Check Signed-off-by on every commit
         run: |
@@ -42,6 +48,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -56,6 +64,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -94,6 +104,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       # Only the glslc binary from the pinned Vulkan SDK (Apache-2.0), not the SDK.
       - uses: actions/cache@v4.3.0
@@ -120,6 +132,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       # Microsoft's OpenJDK build, as in Mojang's own Java runtime.
       - uses: actions/setup-java@v4.9.1
@@ -154,6 +168,8 @@ jobs:
       RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -182,6 +198,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2.9.3
       - name: SDL3 build dependencies, lavapipe and a virtual display
@@ -213,6 +231,8 @@ jobs:
     needs: exporters
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: actions/download-artifact@v4.3.0
@@ -236,6 +256,8 @@ jobs:
     needs: exporters
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2.9.3
       - name: SDL3 build dependencies

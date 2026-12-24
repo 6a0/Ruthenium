@@ -55,6 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: The version
         id: version
@@ -105,6 +106,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-java@v4.9.1
         with:
@@ -134,6 +137,8 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4.3.0
         with:
@@ -174,6 +179,8 @@ jobs:
             libegl1-mesa-dev libdrm-dev libgbm-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev \
             libasound2-dev
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4.3.0
         with:
@@ -202,12 +209,34 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  tool:
+    # On a machine of its own, that has neither the key nor a token that can write: this runs
+    # the build scripts of everything the tool is made from.
+    name: Signing tool
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked -p xtask
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: signing-tool
+          path: target/debug/xtask
+          if-no-files-found: error
+          retention-days: 1
+
   release:
     # The only job that is given the signing key, and the only one that may write to the
-    # repository. It runs GitHub's own actions and the tools in this repository, nothing
-    # else, and the key is in the environment of one step.
+    # repository. It runs GitHub's own actions and the tool built above, builds nothing, and
+    # the key is in the environment of one step.
     name: Sign and release
-    needs: [check, windows, linux]
+    needs: [check, windows, linux, tool]
     # Not for a build of another branch: the environment would refuse it.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -218,6 +247,8 @@ jobs:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4.3.0
         with:
           pattern: ruthenium-*-x86_64
@@ -240,18 +271,18 @@ jobs:
           cp ruthenium-licences.txt pack/LICENCES.txt
           tar -C pack --owner=0 --group=0 -czf ruthenium-linux-x86_64.tar.gz ruthenium LICENCES.txt
           rm -r pack
-      # Built before the key is anywhere: no build script runs with it.
-      - name: Build the signing tool
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          cargo build --locked -p xtask
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: signing-tool
+          path: tool
       - name: Sign the update list
         env:
           RUTHENIUM_UPDATE_KEY: ${{ secrets.RUTHENIUM_UPDATE_KEY }}
         run: |
           at="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
-          target/debug/xtask update-list --version "$VERSION" --out dist/update-list.txt \
+          # (An artifact loses the right to run.)
+          chmod +x tool/xtask
+          tool/xtask update-list --version "$VERSION" --out dist/update-list.txt \
             --build "windows-x86_64=dist/ruthenium-windows-x86_64.exe=$at/ruthenium-windows-x86_64.exe" \
             --build "linux-x86_64=dist/ruthenium-linux-x86_64=$at/ruthenium-linux-x86_64"
       - name: Checksums

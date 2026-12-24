@@ -48,7 +48,7 @@ To try a change on other machines before it is on `main`, push it to the `experi
 Update lists are signed with an Ed25519 key. `KEYS` in `crates/ruthenium-update/src/lib.rs` holds the public halves installed copies accept: the releases' key and a spare.
 
 - The releases' key is the secret `RUTHENIUM_UPDATE_KEY` of the repository's `release` environment. That environment must let `main` use it, and needs to let nothing else.
-- Only the workflows' signing jobs name that environment. They run GitHub's own actions and this repository's tools, and the key is in the environment of the one step that signs.
+- Only the workflows' signing jobs name that environment. They run GitHub's own actions and `xtask`, which another job builds, without the key or a token that can write: no crate's build script runs beside either. The key is in the environment of the one step that signs.
 - `cargo xtask update-key <file>` makes a key and prints its public half. Keep the file somewhere that outlasts a restart, and a copy offline.
 - To change keys: add the new public half to `KEYS`, release that (signed with the old key), wait until installed copies have it, then put the new key in the secret. A copy that never got that release can no longer update itself.
 

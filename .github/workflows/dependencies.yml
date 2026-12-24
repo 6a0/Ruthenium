@@ -25,6 +25,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - name: Get cargo-audit
         env:
           VERSION: 0.23.0
@@ -44,6 +46,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - name: Get gh actions-lock
         env:
           VERSION: 0.5.1
