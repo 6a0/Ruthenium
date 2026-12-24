@@ -96,19 +96,82 @@ fn device(_engine: &Mutex<Engine>, _listener: &Arc<ListenerCell>, _stop: &Atomic
     eprintln!("[sound] built without a sound device: the game is silent");
 }
 
+/// How long to wait before opening an output again that opened and then failed: not at all
+/// after one that worked for a while (headphones pulled out: the sounds go on through the
+/// speakers), longer each time after one that keeps failing at once.
+#[cfg(any(feature = "device", test))]
+#[derive(Debug, Default)]
+struct Reopen {
+    wait: Duration,
+}
+
+#[cfg(any(feature = "device", test))]
+impl Reopen {
+    const FIRST: Duration = Duration::from_millis(250);
+    const MOST: Duration = Duration::from_secs(5);
+    /// An output that lasted this long worked.
+    const WORKED: Duration = Duration::from_secs(10);
+
+    fn after(&mut self, lasted: Duration) -> Duration {
+        self.wait = if lasted >= Self::WORKED {
+            Duration::ZERO
+        } else {
+            (self.wait * 2).clamp(Self::FIRST, Self::MOST)
+        };
+        self.wait
+    }
+
+    /// It has failed so often that the log need not hear of it each time.
+    fn hopeless(&self) -> bool {
+        self.wait >= Self::MOST
+    }
+}
+
+/// Waits, unless asked to stop: then it says so by `false`.
+#[cfg(feature = "device")]
+fn pause(time: Duration, stop: &AtomicBool) -> bool {
+    let until = Instant::now() + time;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
 #[cfg(feature = "device")]
 fn device(engine: &Mutex<Engine>, listener: &Arc<ListenerCell>, stop: &AtomicBool) {
     let mut said = false;
+    let mut reopen = Reopen::default();
     while !stop.load(Ordering::Acquire) {
         match cpal_out::open(engine, listener) {
             Ok(open) => {
                 said = false;
-                eprintln!("[sound] output: {}", open.describe());
-                let mut checked = Instant::now();
+                if !reopen.hopeless() {
+                    eprintln!("[sound] output: {}", open.describe());
+                }
+                let opened = Instant::now();
+                let mut wait = Duration::ZERO;
+                let mut checked = opened;
                 while !stop.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(100));
                     if open.failed() {
-                        eprintln!("[sound] the output device went away");
+                        let quiet = reopen.hopeless();
+                        wait = reopen.after(opened.elapsed());
+                        if !quiet {
+                            eprintln!(
+                                "[sound] the output device went away{}",
+                                if reopen.hopeless() {
+                                    "; it keeps failing: tried again every few seconds"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
                         break;
                     }
                     if checked.elapsed() > Duration::from_secs(2) {
@@ -121,6 +184,9 @@ fn device(engine: &Mutex<Engine>, listener: &Arc<ListenerCell>, stop: &AtomicBoo
                 }
                 lock(engine).detach();
                 drop(open);
+                if !pause(wait, stop) {
+                    return;
+                }
             }
             Err(e) => {
                 if !said {
@@ -128,11 +194,8 @@ fn device(engine: &Mutex<Engine>, listener: &Arc<ListenerCell>, stop: &AtomicBoo
                     said = true;
                 }
                 // Try again in a while, unless asked to stop.
-                for _ in 0..30 {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                if !pause(Duration::from_secs(3), stop) {
+                    return;
                 }
             }
         }
@@ -281,5 +344,24 @@ mod cpal_out {
                 None,
             )
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An output that opens and fails at once is not opened again in a tight loop (a
+    /// player's headless machine did so 8 times a second), one that worked is at once.
+    #[test]
+    fn an_output_that_keeps_failing_is_opened_ever_less_often() {
+        let ms = Duration::from_millis;
+        let mut r = Reopen::default();
+        let waits: Vec<Duration> = (0..7).map(|_| r.after(ms(100))).collect();
+        assert_eq!(waits, [250, 500, 1000, 2000, 4000, 5000, 5000].map(ms));
+        assert!(r.hopeless());
+        assert_eq!(r.after(Duration::from_secs(60)), Duration::ZERO);
+        assert!(!r.hopeless());
+        assert_eq!(r.after(ms(100)), ms(250));
     }
 }
