@@ -5525,6 +5525,7 @@ mod tests {
                         m.mouse_moved(x, y, dx, dy);
                     }
                     Step::Text(text) => m.text_input(&text),
+                    Step::Wheel(notches) => m.wheel(notches, (0.0, notches)),
                     Step::Shot | Step::Size(..) => {}
                 }
             }

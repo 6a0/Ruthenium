@@ -13,7 +13,7 @@
 //! `type=<text>@<ms>` types text (`_` for a space, `%XX` for any byte),
 //! `move=<x>,<y>@<ms>` moves the pointer there (window coordinates; the left button
 //! presses where it is), `size=<w>x<h>@<ms>` asks for the window to be that large (as a
-//! resize by hand); each waits so many milliseconds after the step before it.
+//! resize by hand), `wheel=<notches>@<ms>` turns the wheel (up if above 0); each waits so many milliseconds after the step before it.
 
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,8 @@ pub enum Step {
     Move(f32, f32),
     /// The window is asked to be this large (points), as when it is resized by hand.
     Size(u32, u32),
+    /// The wheel turns by so many notches, up if above 0.
+    Wheel(f32),
 }
 
 /// See the module docs.
@@ -225,6 +227,8 @@ impl InputScript {
                     wait,
                     Step::Size(w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?),
                 ));
+            } else if let Some(notches) = what.strip_prefix("wheel=") {
+                steps.push((wait, Step::Wheel(notches.parse().map_err(|_| bad())?)));
             } else if let Some(target) = what.strip_prefix("hold=") {
                 let key = parse_key_target(target, true).ok_or_else(bad)?;
                 steps.push((
@@ -363,6 +367,9 @@ mod tests {
         );
         let mut r = InputScript::parse("size=1600x900@0").unwrap();
         assert_eq!(r.due(Instant::now(), true), [Step::Size(1600, 900)]);
+        let mut r = InputScript::parse("wheel=-1@0").unwrap();
+        assert_eq!(r.due(Instant::now(), true), [Step::Wheel(-1.0)]);
+        assert!(InputScript::parse("wheel=up@5").is_err());
         assert!(InputScript::parse("size=1600@5").is_err());
         assert!(InputScript::parse("type=%Z@5").is_err());
         assert!(InputScript::parse("key.keyboard.i@5").is_err());

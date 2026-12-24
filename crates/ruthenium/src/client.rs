@@ -2240,6 +2240,7 @@ fn run_inner(
                     Step::Button { button, down, .. } => menu.other_mouse_button(button, down),
                     Step::Text(text) => typed.push_str(&text),
                     Step::Size(w, h) => window.request_size(w, h),
+                    Step::Wheel(notches) => menu.wheel(notches, (0.0, notches)),
                     Step::Shot => {
                         renderer.request_screenshot();
                         screenshot_requested = true;
