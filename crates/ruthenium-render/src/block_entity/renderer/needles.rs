@@ -129,7 +129,6 @@ pub(super) struct ItemWorld {
     pub shift: bool,
     /// The player, and the stacks it has selected, on the cursor, and a line out with.
     pub player: Option<Owner>,
-    player_id: i32,
     selected: u64,
     pub carried: u64,
     rod: u64,
@@ -153,7 +152,6 @@ impl Default for ItemWorld {
             moon: 0.0,
             shift: false,
             player: None,
-            player_id: 0,
             selected: 0,
             carried: 0,
             rod: 0,
@@ -203,11 +201,11 @@ impl ItemWorld {
                 .map_or(0, |s| s.identity),
             None => 0,
         };
-        self.player_id = p.entity_id;
         self.player = Some(Owner {
             seed: p.entity_id,
             at: p.position,
-            yaw: r.body_yaw,
+            // (`LocalPlayer.getVisualRotationYInDegrees`: where it looks, not its body.)
+            yaw: p.y_rot,
             living: Some(EntityType::Player.name()),
             local: true,
             cast_left,
@@ -220,12 +218,18 @@ impl ItemWorld {
 
     /// A player or a mannequin as an owner.
     pub fn avatar(&self, e: &EntityRecord, r: &AvatarRecord) -> Owner {
+        if let Some(player) = self.player.filter(|p| p.seed == e.id) {
+            return Owner {
+                cast_left: self.cast_left(e.id, r),
+                ..player
+            };
+        }
         Owner {
             seed: e.id,
             at: e.position,
             yaw: r.body_rot.1,
             living: name_of(e.entity_type),
-            local: self.player_id == e.id,
+            local: false,
             cast_left: self.cast_left(e.id, r),
         }
     }
@@ -523,6 +527,26 @@ mod tests {
             to: NeedleTo::MoonPhase,
         };
         assert_eq!(world.needle(moon, &me, None, 0), 0.625);
+    }
+
+    /// Not by the body, which trails the head (`LocalPlayer.getVisualRotationYInDegrees`).
+    #[test]
+    fn the_players_own_compass_goes_by_where_the_player_looks() {
+        let env = std::sync::Arc::new(ruthenium_sim::environment::Environment::default());
+        let mut f = Frame::new(std::time::Instant::now(), env, "minecraft:overworld".into());
+        f.player.entity_id = 9;
+        f.player.y_rot = 77.0;
+        let mut world = world();
+        world.update(&f, 0.25, 0.5);
+        let me = world.player.unwrap();
+        assert_eq!((me.yaw, me.seed, me.local), (77.0, 9, true));
+        // So too as the player sees itself.
+        let mut e = crate::block_entity::avatar::tests::entity();
+        let mut r = crate::block_entity::avatar::tests::record();
+        r.body_rot = (12.0, 12.0);
+        assert_eq!(world.avatar(&e, &r).yaw, 12.0);
+        e.id = 9;
+        assert_eq!(world.avatar(&e, &r), me);
     }
 
     /// `ItemFrame.getVisualRotationYInDegrees` by `Direction.get2DDataValue`.

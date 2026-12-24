@@ -16,7 +16,8 @@ use ruthenium_sim::session::{ContainerView, ItemTooltip};
 
 use super::text::{HudMemory, Wrap};
 use super::{
-    BLACK, COOLDOWN_COLOUR, HudItem, HudLayout, HudSprites, WHITE, decimal, hsv_to_rgb, text_width,
+    BLACK, COOLDOWN_COLOUR, HudItem, HudItemOwner, HudLayout, HudSprites, WHITE, decimal,
+    hsv_to_rgb, text_width,
 };
 use crate::draw::SpriteInfo;
 use ruthenium_assets::meta::GuiScaling;
@@ -349,12 +350,25 @@ impl HudLayout {
     }
 
     fn item(&mut self, stacks: &mut Vec<Stack>, stack: Stack, x: i32, y: i32, z: f32) {
+        self.item_of(HudItemOwner::Player, stacks, stack, x, y, z);
+    }
+
+    fn item_of(
+        &mut self,
+        owner: HudItemOwner,
+        stacks: &mut Vec<Stack>,
+        stack: Stack,
+        x: i32,
+        y: i32,
+        z: f32,
+    ) {
         self.items.push(HudItem {
             slot: stacks.len(),
             x,
             y,
             squeeze: None,
             z,
+            owner,
         });
         stacks.push(stack);
     }
@@ -709,7 +723,7 @@ impl HudLayout {
             if !shown.is_empty() {
                 let (x, y) = (d.mouse.0 - 8, d.mouse.1 - 8);
                 self.decorations(font, &shown, x, y, None, 0.0);
-                self.item(stacks, shown, x, y, 0.0);
+                self.item_of(HudItemOwner::Cursor, stacks, shown, x, y, 0.0);
             }
         }
         self.work_front(sprites, d);

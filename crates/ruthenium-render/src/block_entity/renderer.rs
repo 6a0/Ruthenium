@@ -35,7 +35,7 @@ use ruthenium_sim::scoreboard::{NameRecord, NameText};
 use ruthenium_ui::NO_TEXTURE;
 use ruthenium_ui::Quad;
 use ruthenium_ui::hud::font_of;
-use ruthenium_ui::hud::{ExtraItem, HudFace, HudItem, HudLayout, HudText};
+use ruthenium_ui::hud::{ExtraItem, HudFace, HudItem, HudItemOwner, HudLayout, HudText};
 
 use super::FastMap;
 use super::affine::Affine;
@@ -3354,6 +3354,8 @@ struct HeldSlotKey {
     item: i32,
     count: i32,
     patch: Arc<ruthenium_protocol::item::ComponentPatch>,
+    /// The stack picked in a bundle, which is not of the patch.
+    picked: i32,
 }
 
 impl HeldSlotKey {
@@ -3361,6 +3363,7 @@ impl HeldSlotKey {
     fn matches(&self, stack: &Stack) -> bool {
         self.item == stack.item
             && self.count == stack.count
+            && self.picked == stack.bundle_selected()
             && (Arc::ptr_eq(&self.patch, &stack.patch) || self.patch == stack.patch)
     }
 
@@ -3369,6 +3372,7 @@ impl HeldSlotKey {
             item: stack.item,
             count: stack.count,
             patch: Arc::clone(&stack.patch),
+            picked: stack.bundle_selected(),
         }
     }
 }
@@ -9797,6 +9801,10 @@ impl BlockEntityRenderer {
             .item_model
             .as_deref()
             .filter(|_| !stack.is_empty())?;
+        // (What goes by its holder is drawn anew: gathered once, not here first.)
+        if self.items.as_ref().is_some_and(|i| i.is_live(id)) {
+            return None;
+        }
         let uses_time = self.items.as_ref().is_some_and(|i| i.uses_local_time(id));
         let side = if left { -1.0 } else { 1.0 };
         let hand_local = Affine::IDENTITY
@@ -10537,6 +10545,7 @@ impl BlockEntityRenderer {
         let light = record_light(15, 15);
         std::mem::swap(&mut self.instances, &mut self.activation);
         std::mem::swap(&mut self.sorted, &mut self.activation_sorted);
+        self.owner = None;
         let _ = self.add_stack_in_context(
             &a.item,
             at,
@@ -12983,14 +12992,18 @@ impl BlockEntityRenderer {
             let Some(stack) = slots.get(item.slot) else {
                 continue;
             };
-            // The player's, whatever slot it is in, with needles of the slot's own; the
-            // one before the others is on the cursor.
-            self.owner = player.map(|p| Owner {
-                seed: item.slot as i32,
-                ..p
-            });
+            // The player's, whatever slot it is in, with needles of the slot's own.
+            self.owner = player
+                .filter(|_| item.owner != HudItemOwner::Nobody)
+                .map(|p| Owner {
+                    seed: item.slot as i32,
+                    ..p
+                });
             if let Some(w) = &mut self.item_world {
-                w.carried = if item.z > 0.0 { stack.identity } else { 0 };
+                w.carried = match item.owner {
+                    HudItemOwner::Cursor => stack.identity,
+                    _ => 0,
+                };
             }
             // Pixels from the target's corner: the slot's middle, the model a slot wide
             // and upright, towards the eyes.

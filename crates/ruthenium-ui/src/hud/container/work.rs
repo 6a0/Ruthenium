@@ -471,20 +471,14 @@ impl HudLayout {
             };
             let s = stonecutter::display_stack(&a.w.data, &e.display);
             if !s.is_empty() {
-                self.item_at(stacks, s, px, py);
+                self.item(stacks, s, px, py, 0.0);
             }
         }
     }
 
+    /// An offer's (`fakeItem`).
     fn item_at(&mut self, stacks: &mut Vec<Stack>, s: Stack, x: i32, y: i32) {
-        self.items.push(super::super::HudItem {
-            slot: stacks.len(),
-            x,
-            y,
-            squeeze: None,
-            z: 0.0,
-        });
-        stacks.push(s);
+        self.item_of(super::super::HudItemOwner::Nobody, stacks, s, x, y, 0.0);
     }
 
     fn loom(&mut self, sprites: &HudSprites, a: &At<'_>, l: &work::loom::Loom) {

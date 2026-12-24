@@ -20,7 +20,7 @@ use ruthenium_sim::item::Stack;
 
 use super::dialog::{DialogLayers, UiEvent, clip_quad, item_shows};
 use super::text::{HudMemory, TextLine, Wrap};
-use super::{HudItem, HudLayout, HudSprites, WHITE};
+use super::{HudItem, HudItemOwner, HudLayout, HudSprites, WHITE};
 use crate::{DrawList, SpriteInfo};
 
 /// `WINDOW_WIDTH`, `WINDOW_HEIGHT`, `WINDOW_INSIDE_X`, `WINDOW_INSIDE_Y`,
@@ -1070,6 +1070,7 @@ fn push_item(layout: &mut HudLayout, stacks: &mut Vec<Stack>, stack: &Stack, x: 
         y,
         squeeze: None,
         z: 0.0,
+        owner: HudItemOwner::Nobody,
     });
 }
 

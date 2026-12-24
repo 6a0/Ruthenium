@@ -20,7 +20,7 @@ use ruthenium_sim::item::Stack;
 
 use super::dialog::DialogLayers;
 use super::text::{HudMemory, Wrap};
-use super::{HudItem, HudSprites, WHITE};
+use super::{HudItem, HudItemOwner, HudSprites, WHITE};
 
 /// `ToastManager.SLOT_COUNT`.
 pub const TOAST_SLOTS: usize = 5;
@@ -624,6 +624,7 @@ impl ToastManager {
                     y: y + iy,
                     squeeze,
                     z: 0.0,
+                    owner: HudItemOwner::Nobody,
                 })
             };
             match &t.toast {

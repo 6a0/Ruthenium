@@ -1367,6 +1367,8 @@ const HOTBAR_CELL_PAD: i32 = 2;
 struct HotbarSlotKey {
     item: i32,
     patch: Arc<ComponentPatch>,
+    /// The stack picked in a bundle, which shows open with it and is not of the patch.
+    picked: i32,
 }
 
 impl HotbarSlotKey {
@@ -1374,11 +1376,13 @@ impl HotbarSlotKey {
         Self {
             item: stack.item,
             patch: stack.patch.clone(),
+            picked: stack.bundle_selected(),
         }
     }
 
     fn matches(&self, stack: &Stack) -> bool {
         self.item == stack.item
+            && self.picked == stack.bundle_selected()
             && (Arc::ptr_eq(&self.patch, &stack.patch) || self.patch == stack.patch)
     }
 }

@@ -1780,6 +1780,7 @@ impl DialogScreen {
                         y,
                         squeeze: None,
                         z: 0.0,
+                        owner: crate::hud::HudItemOwner::Player,
                     });
                 }
                 if *show_decorations {
