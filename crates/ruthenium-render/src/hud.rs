@@ -2907,6 +2907,7 @@ impl Hud {
     pub fn continue_from(&mut self, old: &Hud) {
         self.vignette = old.vignette;
         self.health = old.health;
+        self.cache_stats = old.cache_stats;
         self.camera_overlays.continue_from(&old.camera_overlays);
     }
 

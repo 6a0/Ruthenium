@@ -554,7 +554,6 @@ struct HudTickFingerprint {
     experience_progress: f32,
     selected_slot: i32,
     attack_strength: f32,
-    position: [f64; 3],
     using: bool,
     scoping: bool,
     dead: bool,
@@ -3429,7 +3428,6 @@ impl Game {
             experience_progress: p.experience_progress,
             selected_slot: p.inventory.selected,
             attack_strength: p.attack_strength_scale(0.0),
-            position: p.position,
             using: p.is_using_item(),
             scoping: p.is_scoping(),
             dead: p.is_dead_or_dying(),
@@ -10967,6 +10965,13 @@ mod tests {
         let after = r.scene.frame().unwrap();
         assert!(after.ticks > ticks);
         assert_eq!(after.hud_revision, rev);
+
+        // Nor would walking: nothing on the HUD says where the player is, so a tick that
+        // moves it looks the same to what decides that.
+        let at_rest = r.game.hud_tick_fingerprint();
+        assert!(at_rest.is_some());
+        r.game.world.as_mut().unwrap().player.position[0] += 1.0;
+        assert!(r.game.hud_tick_fingerprint() == at_rest);
 
         // A message over the hotbar changes the HUD as it comes, as it fades (its last
         // second) and as it goes, and not in between.
