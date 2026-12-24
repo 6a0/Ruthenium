@@ -55,7 +55,7 @@ Ruthenium only joins servers. It has no singleplayer.
 
 You need:
 
-- Windows or Linux on x86-64 (macOS works from source), and a GPU with a Vulkan 1.2 driver;
+- Windows or Linux on x86-64 (macOS works from source), and a GPU whose driver has Vulkan 1.3, or 1.2 with dynamic rendering and synchronization2 (NVIDIA's Kepler cards, whose last driver is 470, don't);
 - a Microsoft account that owns Minecraft: Java Edition.
 
 [Download the latest release](https://github.com/6a0/Ruthenium/releases/latest) and open it: its page says how on each system. It installs itself for your user and keeps itself up to date.

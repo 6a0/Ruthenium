@@ -520,6 +520,8 @@ pub struct Menu {
     setup_screen: Option<SetupScreen>,
     /// The setup installed Ruthenium: a toast says so, and whether the started file went.
     installed_toast: Option<bool>,
+    /// The processor draws the game: a toast says so, with why no graphics card does.
+    software_gpu_toast: Option<(&'static str, String)>,
     /// The setup has just finished: the client starts what needs the game files.
     game_files_ready: bool,
     /// The title's buttons coming in around the logo after the setup.
@@ -857,6 +859,12 @@ impl Menu {
         Menu::new_with_cache(servers_path, accounts, settings, None)
     }
 
+    /// The processor draws the game, not a graphics card: a notice says so, and why the
+    /// cards there are (`skipped`) were passed over.
+    pub fn notice_software_gpu(&mut self, skipped: &[ruthenium_gpu::Rejected]) {
+        self.software_gpu_toast = Some(crate::cannot_draw::drawn_by_processor(skipped));
+    }
+
     /// As [`Self::new`], caching the startup MSDF glyph atlas in `cache_dir` when set.
     pub fn new_with_cache(
         servers_path: Option<PathBuf>,
@@ -889,6 +897,7 @@ impl Menu {
             setup: None,
             setup_screen: None,
             installed_toast: None,
+            software_gpu_toast: None,
             game_files_ready: false,
             title_reveal: None,
             update: None,
@@ -4461,6 +4470,9 @@ impl Menu {
         if let Some(s) = &mut self.servers {
             s.poll();
             s.prepare(renderer, &self.fonts);
+        }
+        if let Some((title, message)) = self.software_gpu_toast.take() {
+            self.system_toast(SystemToastId::SoftwareGpu, title, Some(&message));
         }
         if let Some(removed) = self.installed_toast.take() {
             let message = if removed {

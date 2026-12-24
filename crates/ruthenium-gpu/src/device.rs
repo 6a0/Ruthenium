@@ -404,6 +404,7 @@ pub struct Gpu {
     retired: std::sync::Mutex<Retired<Buffer>>,
     pub(crate) pretend_srgb: PretendSrgb,
     caps: DeviceCaps,
+    skipped: Vec<Rejected>,
     pub(crate) instance: Instance,
 }
 
@@ -434,6 +435,8 @@ struct Candidate {
     dynamic_indexing: bool,
     /// The transfer family to create a queue from (`caps.transfer_family` unless disabled).
     use_transfer: Option<u32>,
+    /// The GPUs passed over in choosing this one.
+    skipped: Vec<Rejected>,
 }
 
 /// Features nothing needs yet, enabled wherever the driver has them so that their first
@@ -812,6 +815,7 @@ impl Gpu {
         for r in &rejected {
             eprintln!("[gpu] skipped {}: {}", r.name, r.reasons.join(", "));
         }
+        chosen.skipped = rejected;
         let device = create_device(instance, &chosen)?;
         Ok((chosen, device))
     }
@@ -884,6 +888,7 @@ impl Gpu {
             retired: std::sync::Mutex::default(),
             pretend_srgb,
             caps: c.caps,
+            skipped: c.skipped,
             instance,
         }
     }
@@ -916,6 +921,11 @@ impl Gpu {
 
     pub fn caps(&self) -> &DeviceCaps {
         &self.caps
+    }
+
+    /// The GPUs passed over for this one because they miss part of the baseline.
+    pub fn skipped(&self) -> &[Rejected] {
+        &self.skipped
     }
 
     /// Whether this device can draw from vertices of `bytes` bytes with `attributes`:
@@ -1390,6 +1400,7 @@ fn evaluate(
         core13,
         dynamic_indexing: sampled_image_dynamic_indexing,
         use_transfer: None,
+        skipped: Vec::new(),
     })
 }
 
@@ -1611,6 +1622,7 @@ mod tests {
             core13: true,
             dynamic_indexing: true,
             use_transfer: None,
+            skipped: Vec::new(),
         }
     }
 

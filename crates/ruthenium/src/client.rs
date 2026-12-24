@@ -1662,6 +1662,13 @@ fn run_inner(
             && opts.quality_tier.is_none()
             && applied.quality_tier == QualityPreset::Auto);
     menu.set_detected_quality_tier(detected_quality_tier, apply_detected_to_game);
+    // (Not where it was asked for, nor in the timed checks, which run on llvmpipe too.)
+    if renderer.gpu().caps().device_type == ruthenium_gpu::vk::PhysicalDeviceType::CPU
+        && opts.gpu.is_none()
+        && opts.quit_after.is_none()
+    {
+        menu.notice_software_gpu(renderer.gpu().skipped());
+    }
     if apply_detected_to_game {
         menu.update_game_options(|g| apply_cli_game_overrides(g, opts));
         applied = menu.settings().clone();
@@ -2898,7 +2905,11 @@ fn run_inner(
                 let (f, c, g) = (interval.summary(), cpu.summary(), gpu_times.summary());
                 let mode = renderer.frames().present_mode();
                 if opts.stats {
-                    print_line(&f, &c, &g, mode);
+                    let memory = (
+                        ruthenium_platform::resident_bytes(),
+                        renderer.gpu().allocated_bytes(),
+                    );
+                    print_line(&f, &c, &g, mode, memory);
                 }
                 if f.samples > 0 {
                     menu.set_fps(f.fps() as f32, f.low_1_percent_fps() as f32);
@@ -3465,16 +3476,19 @@ fn print_line(
     cpu: &Summary,
     gpu: &Summary,
     mode: Option<ruthenium_gpu::vk::PresentModeKHR>,
+    (resident, gpu_allocated): (Option<u64>, u64),
 ) {
     eprintln!(
-        "[stats] {:7.1} fps | frame p50 {:6.3} ms, 1% low {:7.1}, 0.1% low {:7.1} | cpu p50 {:.3} ms | gpu p50 {:.3} ms | {:?}",
+        "[stats] {:7.1} fps | frame p50 {:6.3} ms, 1% low {:7.1}, 0.1% low {:7.1} | cpu p50 {:.3} ms | gpu p50 {:.3} ms | {:?} | memory {} MiB, graphics {} MiB",
         frame.fps(),
         frame.p50_ms,
         frame.low_1_percent_fps(),
         frame.low_01_percent_fps(),
         cpu.p50_ms,
         gpu.p50_ms,
-        mode.unwrap_or_default()
+        mode.unwrap_or_default(),
+        resident.map_or_else(|| "?".to_owned(), |b| (b >> 20).to_string()),
+        gpu_allocated >> 20,
     );
 }
 

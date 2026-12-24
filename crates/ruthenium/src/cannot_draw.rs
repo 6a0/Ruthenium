@@ -84,10 +84,10 @@ impl CannotDraw {
         let detail = self.detail.trim();
         match &self.why {
             Why::NoVulkan => format!(
-                "Ruthenium needs a graphics card that supports Vulkan 1.2, and this computer's graphics driver offers none.\n\n{fix}"
+                "Ruthenium needs a graphics card that supports Vulkan, and this computer's graphics driver offers none that is recent enough.\n\n{fix}"
             ),
             Why::NoCard(cards) => format!(
-                "This computer's graphics card can't run Ruthenium: it needs Vulkan 1.2 with a few features the driver doesn't offer.\n\n{fix}\n\n{}",
+                "This computer's graphics card can't run Ruthenium: it needs Vulkan 1.3, or 1.2 with a few features the driver doesn't offer.\n\n{fix}\n\n{}",
                 cards.join("\n")
             ),
             Why::NoWindow => format!("Ruthenium couldn't open its window.\n\n{detail}"),
@@ -104,6 +104,25 @@ impl CannotDraw {
             eprintln!("ruthenium: no dialog to say so: {e}");
         }
     }
+}
+
+/// What a notice says when no graphics card is in use and the processor draws the game (a
+/// software driver such as llvmpipe): the title, and why the cards there are were passed
+/// over.
+pub fn drawn_by_processor(skipped: &[ruthenium_gpu::Rejected]) -> (&'static str, String) {
+    let why = match skipped {
+        [] => "No graphics card with a Vulkan driver was found.".to_owned(),
+        cards => {
+            let cards: Vec<String> = (cards.iter())
+                .map(|r| format!("{} ({})", r.name, r.reasons.join(", ")))
+                .collect();
+            format!("Can't use {}.", cards.join(" or "))
+        }
+    };
+    (
+        "Your graphics card isn't being used",
+        format!("The processor draws the game, which is slow. {why}"),
+    )
 }
 
 impl fmt::Display for CannotDraw {
@@ -138,6 +157,20 @@ mod tests {
             assert!(c.message().starts_with("Ruthenium needs a graphics card"));
             assert!(c.message().contains("usually fixes this."));
         }
+    }
+
+    #[test]
+    fn a_game_drawn_by_the_processor_says_which_card_was_passed_over() {
+        let (_, none) = drawn_by_processor(&[]);
+        assert!(none.ends_with("No graphics card with a Vulkan driver was found."));
+        let (_, kepler) = drawn_by_processor(&[Rejected {
+            name: "NVIDIA GeForce GT 710".into(),
+            reasons: vec!["no dynamicRendering".into()],
+        }]);
+        assert!(
+            kepler.ends_with("Can't use NVIDIA GeForce GT 710 (no dynamicRendering)."),
+            "{kepler}"
+        );
     }
 
     #[test]

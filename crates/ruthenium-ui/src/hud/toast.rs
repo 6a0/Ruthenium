@@ -85,6 +85,8 @@ pub enum SystemToastId {
     UnsecureServerWarning,
     /// Ruthenium's own: the downloaded program installed itself.
     Installed,
+    /// Ruthenium's own: no graphics card is in use, the processor draws the game.
+    SoftwareGpu,
 }
 
 impl SystemToastId {
@@ -100,6 +102,7 @@ impl SystemToastId {
     pub fn display_ms(self) -> f64 {
         match self {
             SystemToastId::UnsecureServerWarning => 10_000.0,
+            SystemToastId::SoftwareGpu => 20_000.0,
             _ => 5000.0,
         }
     }

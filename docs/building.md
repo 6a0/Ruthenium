@@ -13,7 +13,7 @@ For what the first run does with the game's files, see [game-files.md](game-file
 
 On a Linux without an SDL3 package (Ubuntu 24.04, for one), build SDL3 from source with `--features ruthenium/sdl-static`. That needs CMake and the X11 and Wayland development headers; `.github/workflows/ci.yml` has the list CI installs on Ubuntu.
 
-The window and input use SDL3. Rendering uses Vulkan 1.2; on macOS, Vulkan runs on Metal through MoltenVK. Sound goes out through ALSA on Linux (PipeWire and PulseAudio take it through their ALSA plugins).
+The window and input use SDL3. Rendering uses Vulkan 1.2 with dynamic rendering and synchronization2 (both in 1.3); on macOS, Vulkan runs on Metal through MoltenVK. Sound goes out through ALSA on Linux (PipeWire and PulseAudio take it through their ALSA plugins).
 
 Building needs no game files, no shader compiler and no Vulkan SDK: the per-version tables and the compiled shaders are committed.
 

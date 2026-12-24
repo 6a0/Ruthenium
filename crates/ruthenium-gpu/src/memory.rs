@@ -351,6 +351,14 @@ impl Gpu {
         result
     }
 
+    /// Every byte allocated now, whatever its use, without asking the driver
+    /// ([`MemoryReport::allocated`]).
+    pub fn allocated_bytes(&self) -> u64 {
+        (self.allocated.iter())
+            .map(|a| a.load(Ordering::Relaxed))
+            .sum()
+    }
+
     /// Monotonic count of successful `vkAllocateMemory` calls on this device so far.
     pub fn total_allocations(&self) -> u64 {
         self.allocations_total.load(Ordering::Relaxed)
