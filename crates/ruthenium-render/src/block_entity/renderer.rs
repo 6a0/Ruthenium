@@ -2460,6 +2460,18 @@ fn weave(
     }
 }
 
+/// Cuts the quads from `first` on to `clip` (x0, y0, x1, y1): what is outside goes.
+fn cut_from(quads: &mut Vec<Quad>, first: usize, clip: [i32; 4]) {
+    let mut kept = first;
+    for i in first..quads.len() {
+        if let Some(q) = ruthenium_ui::hud::dialog::clip_quad(&quads[i], clip) {
+            quads[kept] = q;
+            kept += 1;
+        }
+    }
+    quads.truncate(kept);
+}
+
 /// A player's face on its skin's picture, and what is worn over it.
 fn face_quads(face: &HudFace, skin: TextureId) -> impl Iterator<Item = Quad> {
     let (x, y, size) = (face.x, face.y, face.size);
@@ -13030,8 +13042,10 @@ impl BlockEntityRenderer {
     }
 
     /// A line of text as a GUI's quads, in the game's font (`Font.prepareText`,
-    /// `BakedSheetGlyph.renderChar`): each glyph over its shadow, then the bars.
+    /// `BakedSheetGlyph.renderChar`): each glyph over its shadow, then the bars; cut to
+    /// the text's own rectangle, if it has one.
     fn gui_text(&mut self, text: &HudText, out: &mut Vec<Quad>) {
+        let before = out.len();
         let random = &mut self.random;
         let mut pick = |below: usize| next_random(random, below);
         let font = if text.alt { &self.alt_font } else { &self.font };
@@ -13062,6 +13076,9 @@ impl BlockEntityRenderer {
             None => text.text.chars().for_each(|c| put(c, Style::default())),
         }
         out.append(&mut pen.bars);
+        if let Some(clip) = text.clip {
+            cut_from(out, before, clip);
+        }
     }
 
     /// Draws what is seen through everything else, into `pass`: the names over heads,
@@ -17621,6 +17638,16 @@ mod tests {
         // Less than a tenth is not seen.
         assert_eq!(written(plain, 0x1AFF_FFFF, true, 1.0, 1).len(), 2);
         assert!(written(plain, 0x19FF_FFFF, true, 1.0, 1).is_empty());
+    }
+
+    #[test]
+    fn a_text_is_cut_to_its_rectangle_and_nothing_before_it() {
+        let mut q = written(Style::default(), RED, false, 1.0, 3);
+        let all = places(&q);
+        assert_eq!(all[0].0, [100.0, 50.0, 105.0, 58.0]);
+        // The first is before the text; of the text's two, one is cut and one outside.
+        cut_from(&mut q, 1, [108, 0, 111, 100]);
+        assert_eq!(places(&q), [all[0], ([108.0, 50.0, 111.0, 58.0], RED)]);
     }
 
     #[test]

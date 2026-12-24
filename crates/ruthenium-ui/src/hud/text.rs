@@ -521,6 +521,8 @@ pub struct HudText {
     pub alt: bool,
     /// It lies under the items, among the layout's `under`: a container's labels.
     pub under: bool,
+    /// What it is cut to (x0, y0, x1, y1, in GUI units): a label scrolling in its button.
+    pub clip: Option<[i32; 4]>,
 }
 
 /// A player's face (`PlayerFaceExtractor`): eight by eight units, unless its part was
@@ -733,6 +735,7 @@ impl HudLayout {
         t.at = at;
         t.alt = false;
         t.under = false;
+        t.clip = None;
         t
     }
 
@@ -747,6 +750,32 @@ impl HudLayout {
             let at = self.under.quads().len();
             let t = &mut self.texts[before];
             (t.under, t.at) = (true, at);
+        }
+    }
+
+    /// A label between `left` and `right`, and `top` and `bottom`
+    /// (`ActiveTextCollector.defaultScrollingHelper`): centred if it fits, else scrolling
+    /// to and fro in its room, by the clock's `millis`.
+    pub(super) fn scrolling_label(
+        &mut self,
+        line: &Arc<TextLine>,
+        [left, top, right, bottom]: [i32; 4],
+        color: u32,
+        millis: i64,
+    ) {
+        let y = (top + bottom - 9) / 2 + 1;
+        let excess = line.width - (right - left);
+        if excess <= 0 {
+            let half = line.width / 2;
+            let centre = ((left + right) / 2).clamp(left + half, right - half);
+            self.styled(line, [0, 0], 1, centre - half, y, color, true);
+            return;
+        }
+        let before = self.texts_used;
+        let x = left - super::dialog::scrolled(excess, millis);
+        self.styled(line, [0, 0], 1, x, y, color, true);
+        if self.texts_used > before {
+            self.texts[before].clip = Some([left, top, right, bottom]);
         }
     }
 

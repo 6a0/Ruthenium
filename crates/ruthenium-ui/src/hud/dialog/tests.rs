@@ -837,6 +837,19 @@ fn the_screen_says_how_far_to_blur_under_it() {
 }
 
 #[test]
+fn a_long_label_scrolls_to_its_end_and_back() {
+    // At least three seconds there and back, from its end (a whole pixel is cut to).
+    let at = |millis| super::scrolled(4, millis);
+    assert_eq!(
+        [at(0), at(600), at(900), at(1500), at(3000)],
+        [4, 2, 1, 0, 4]
+    );
+    // Half a second a pixel otherwise.
+    let at = |millis| super::scrolled(20, millis);
+    assert_eq!([at(0), at(5000), at(10_000)], [20, 0, 20]);
+}
+
+#[test]
 fn a_scrolled_body_text_is_found_where_it_is_drawn() {
     let f = font();
     let link = serde_json::json!({"text": "link",
