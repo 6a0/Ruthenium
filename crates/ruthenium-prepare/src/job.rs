@@ -253,7 +253,7 @@ pub fn run(
     };
     go_on()?;
     // With downloads allowed, a launcher short of some files still gives what it has.
-    let install = discover::first_install(&found).or_else(|| {
+    let mut install = discover::first_install(&found).or_else(|| {
         request
             .download
             .as_ref()
@@ -268,16 +268,39 @@ pub fn run(
             tell(Event::Imported(&imported, None));
             imported
         }
-        (None, Some(install)) => match &request.download {
+        (None, Some(first)) => match &request.download {
             None => {
-                let (imported, stats) = import::import(install, version, &request.cache, monitor)?;
+                // One launcher's files may be damaged or incomplete where the next's are not.
+                let mut others = found
+                    .iter()
+                    .filter_map(|c| c.outcome.as_ref().ok())
+                    .filter(|&other| !std::ptr::eq(other, first));
+                let mut using = first;
+                let mut failed = None;
+                let (imported, stats) = loop {
+                    match import::import(using, version, &request.cache, monitor) {
+                        Ok(done) => break done,
+                        Err(ImportError::Cancelled) => return Err(Error::Cancelled),
+                        Err(e) => {
+                            eprintln!("[ruthenium] {}: {e}", using.client_jar.display());
+                            let first_error = failed.take().unwrap_or(e);
+                            let Some(next) = others.next() else {
+                                return Err(first_error.into());
+                            };
+                            failed = Some(first_error);
+                            using = next;
+                            tell(Event::Using(next));
+                        }
+                    }
+                };
+                install = Some(using);
                 tell(Event::Imported(&imported, Some(stats)));
                 imported
             }
             // What the launcher lacks comes from Mojang; the rest is its.
             Some(source) => {
                 let (imported, stats) =
-                    import::import_what_is_there(install, version, &request.cache, monitor)?;
+                    import::import_what_is_there(first, version, &request.cache, monitor)?;
                 tell(Event::Imported(&imported, Some(stats)));
                 if stats.missing == 0 {
                     imported
