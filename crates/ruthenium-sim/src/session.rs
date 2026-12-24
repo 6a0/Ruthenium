@@ -4960,6 +4960,10 @@ impl Game {
                 player_knockback,
                 particle_effects,
             } => {
+                if particle_effects.play_sound && self.world.is_some() {
+                    self.sounds
+                        .explosion(&particle_effects.sound, particle_effects.center);
+                }
                 self.particle_explosion(&particle_effects);
                 // `pushFromExplosion`: added to the velocity, if finite.
                 if let Some(w) = &mut self.world
@@ -9525,6 +9529,45 @@ mod tests {
         assert!(plain.iter().all(|f| f.particles.records.is_empty()));
         assert!(!sent.is_empty());
         assert_eq!(sent, sent_plain);
+    }
+
+    /// An explosion's sound comes with its packet and no other; the server can leave it out.
+    #[test]
+    fn explosions_are_heard() {
+        use ruthenium_data::v26_3::registries::{ParticleType, SoundEvent};
+        let mut r = start(None);
+        r.frame(50);
+        let mut played = |play_sound, sound| {
+            r.game.sounds.local_played.clear();
+            r.packet(play::Clientbound::Explode {
+                player_knockback: None,
+                particle_effects: Box::new(play::ExplosionEffects {
+                    center: [8.5, 75.0, 8.5],
+                    radius: 4.0,
+                    block_count: 0,
+                    particle: ruthenium_protocol::particle::Particle::simple(
+                        ParticleType::Explosion,
+                    ),
+                    sound,
+                    block_particles: Vec::new(),
+                    play_sound,
+                }),
+            });
+            r.frame(0);
+            std::mem::take(&mut r.game.sounds.local_played)
+        };
+        let generic = play::SoundEventRef::Registry(SoundEvent::EntityGenericExplode as i32);
+        assert_eq!(
+            played(true, generic.clone()),
+            ["minecraft:entity.generic.explode"]
+        );
+        assert!(played(false, generic).is_empty());
+        // One a server's pack brings.
+        let own = play::SoundEventRef::Direct {
+            id: "server:boom".into(),
+            range: None,
+        };
+        assert_eq!(played(true, own), ["server:boom"]);
     }
 
     /// A critical hit throws its stars out of the entity for three ticks, an enchanted
