@@ -161,16 +161,7 @@ pub(super) fn hover_tooltip(
 
 /// `Util.getPlatform().openUri`.
 fn open_uri(url: &str) {
-    let opener = if cfg!(target_os = "windows") {
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(url).spawn()
-    };
-    if let Err(e) = opener {
+    if let Err(e) = ruthenium_auth::open_browser(url) {
         eprintln!("[dialog] couldn't open {url}: {e}");
     }
 }
@@ -469,6 +460,25 @@ impl Menu {
                 }
                 None => self.enter_game(),
             },
+        }
+    }
+
+    /// Whether the dialog that is up came before the player was in the world.
+    pub(super) fn dialog_while_joining(&self) -> bool {
+        matches!(self.screen, Screen::Dialog) && self.dialogs.base == Back::Connecting
+    }
+
+    /// A dialog as the configuration's are, over the joining screen.
+    #[cfg(test)]
+    pub(super) fn dialog_shown_while_joining(&mut self) {
+        self.screen = Screen::Dialog;
+        self.dialogs.base = Back::Connecting;
+    }
+
+    /// The level is in while a dialog shows: the world comes after it.
+    pub(super) fn dialog_over_world(&mut self) {
+        if self.dialogs.base == Back::Connecting {
+            self.dialogs.base = Back::World;
         }
     }
 
@@ -949,25 +959,57 @@ impl Menu {
     }
 }
 
-/// The address `url` as the confirmation shows it: what would colour or hide the words
-/// after it (`§`, which starts a formatting code) or turn their order round is shown
-/// percent-encoded, as a browser's address bar does. What opens is the address itself.
+/// The address `url` as the confirmation shows it. What would colour or hide the words
+/// after it (`§`, which starts a formatting code), turn their order round or pass for an
+/// empty place is shown percent-encoded, as a browser's address bar does; so is all of
+/// the server's name that is not ASCII. The prompt has 15 lines, so of a name too long
+/// for it the end is shown, which says whose it is, and of the rest the beginning. What
+/// opens is the address itself.
 fn shown_url(url: &str) -> String {
-    let mut shown = String::with_capacity(url.len());
-    for c in url.chars() {
-        let hides = matches!(
-            c,
-            '§' | '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}'
-        );
-        if hides {
-            for b in c.encode_utf8(&mut [0; 4]).bytes() {
-                shown.push_str(&format!("%{b:02X}"));
+    const NAME: usize = 100;
+    const REST: usize = 300;
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[start..]
+        .find(['/', '?', '#', '\\'])
+        .map_or(url.len(), |i| start + i);
+    let encoded = |part: &str, name: bool| {
+        let mut shown = String::with_capacity(part.len());
+        for c in part.chars() {
+            let hides = matches!(
+                c,
+                '§' | '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}'
+                    | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+                    | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
+                    | '\u{FFF0}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}'
+            );
+            if hides || name && !c.is_ascii() {
+                for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                    shown.push_str(&format!("%{b:02X}"));
+                }
+            } else {
+                shown.push(c);
             }
-        } else {
-            shown.push(c);
         }
+        shown
+    };
+    let mut shown = url[..start].to_owned();
+    // (All ASCII by now.)
+    let name = encoded(&url[start..end], true);
+    if name.len() > NAME {
+        shown.push('…');
+        shown.push_str(&name[name.len() - NAME..]);
+    } else {
+        shown.push_str(&name);
+    }
+    let rest = encoded(&url[end..], false);
+    match rest.char_indices().nth(REST) {
+        Some((cut, _)) => {
+            shown.push_str(&rest[..cut]);
+            shown.push('…');
+        }
+        None => shown.push_str(&rest),
     }
     shown
 }
@@ -1063,6 +1105,15 @@ mod tests {
             super::shown_url("http://a.b/c?d=e%20f"),
             "http://a.b/c?d=e%20f"
         );
+        // Whose it is shows however much comes before or after it.
+        let filler = "\u{FFA0}\u{2800}".repeat(400);
+        let shown = super::shown_url(&format!("https://google.com{filler}@evil.com/{filler}"));
+        assert!(shown.starts_with("https://…") && shown.contains("@evil.com/%EF%BE%A0"));
+        assert!(
+            shown.ends_with('…') && shown.chars().count() < 450,
+            "{shown}"
+        );
+        assert_eq!(super::shown_url("https://ä.b?ä"), "https://%C3%A4.b?ä");
     }
 
     #[test]

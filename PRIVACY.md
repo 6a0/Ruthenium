@@ -26,6 +26,7 @@ Ruthenium is pre-alpha. This document describes how the client is designed to wo
 - The Microsoft sign-in token of each account, in your operating system's credential store (Credential Manager on Windows, Keychain on macOS, Secret Service on Linux). Minecraft tokens are kept in memory only.
 - The accounts you signed in with, in the data folder's `accounts.json`: each one's profile id, name, skin address and when it was last used. Nothing in it is secret.
 - Settings, HUD profiles, the server list, screenshots, your play time on each server, and the game files and what is built from them, in Ruthenium's data folder.
+- The last 50 commands you sent, in the data folder's `command_history.txt`, as the game keeps them: private messages and passwords sent as commands are among them.
 - Crash reports, in the data folder's `crash-reports`: when Ruthenium breaks, what broke and where in its code, its version, your system and your graphics card. They are never sent anywhere.
 - Skins and capes that were shown, and Mojang's list of its services' addresses, in Ruthenium's cache folder.
 - Resource packs downloaded from servers, in the `server-packs` folder of Ruthenium's cache folder (`~/.cache/ruthenium` on Linux, `~/Library/Caches/Ruthenium` on macOS, `%LOCALAPPDATA%\Ruthenium\cache` on Windows), one folder per pack. They are only ever read as resource packs: nothing in them is run. Delete the folder to clear them; a server's pack is downloaded again the next time you accept it.

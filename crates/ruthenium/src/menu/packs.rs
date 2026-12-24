@@ -267,13 +267,16 @@ impl Menu {
         let in_world = match self.packs.prompt {
             Some((in_world, _)) => in_world,
             // (Joining, or a level loading: that goes on after the answer.)
-            None => !matches!(
-                self.screen,
-                Screen::Form(
-                    FormKind::Connecting | FormKind::CodeOfConduct | FormKind::Playing,
-                    ..
-                ) | Screen::Respawning
-            ),
+            None => {
+                !self.dialog_while_joining()
+                    && !matches!(
+                        self.screen,
+                        Screen::Form(
+                            FormKind::Connecting | FormKind::CodeOfConduct | FormKind::Playing,
+                            ..
+                        ) | Screen::Respawning
+                    )
+            }
         };
         if in_world {
             self.game.release(self.session.as_ref());

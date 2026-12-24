@@ -38,11 +38,12 @@ struct State {
 
 impl State {
     /// Adds `text` to the run's report, which starts with what the client runs on.
-    fn add(&mut self, text: &str) -> std::io::Result<()> {
+    /// `ends`: it ends the client or the session, and is written however many came before.
+    fn add(&mut self, text: &str, ends: bool) -> std::io::Result<()> {
         let Some(folder) = &self.folder else {
             return Ok(());
         };
-        if self.written >= MOST {
+        if self.written >= MOST && !ends {
             return Ok(());
         }
         let mut whole = String::new();
@@ -108,7 +109,8 @@ pub fn install(started: Instant) {
             std::backtrace::Backtrace::force_capture(),
         );
         let mut s = state();
-        let said = match s.add(&text) {
+        let ends = matches!(thread.name(), Some("main" | "game"));
+        let said = match s.add(&text, ends) {
             Ok(()) => s.file.as_ref().map(|f| f.display().to_string()),
             Err(e) => Some(format!("not written: {e}")),
         };
@@ -218,12 +220,13 @@ mod tests {
             written: 0,
         };
         // (The folder isn't known yet.)
-        s.add("too early\n").unwrap();
+        s.add("too early\n", true).unwrap();
         assert_eq!((s.written, &s.file), (0, &None));
         s.folder = Some(dir.join(FOLDER));
         for i in 0..MOST + 3 {
-            s.add(&format!("panic {i}.\n")).unwrap();
+            s.add(&format!("panic {i}.\n"), false).unwrap();
         }
+        s.add("the end.\n", true).unwrap();
         let files: Vec<_> = std::fs::read_dir(dir.join(FOLDER)).unwrap().collect();
         assert_eq!(files.len(), 1);
         let text = std::fs::read_to_string(s.file.unwrap()).unwrap();
@@ -231,6 +234,7 @@ mod tests {
         assert_eq!(text.matches("Graphics: A card\n").count(), 1);
         assert_eq!(text.matches("panic ").count(), MOST as usize, "{text}");
         assert!(text.contains("panic 0.") && !text.contains("too early"));
+        assert!(text.ends_with("the end.\n"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

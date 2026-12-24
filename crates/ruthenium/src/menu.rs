@@ -1074,6 +1074,8 @@ impl Menu {
             | Screen::Respawning
             | Screen::Game => self.enter_game(),
             Screen::Form(FormKind::PackPrompt, ..) => self.pack_prompt_over_world(),
+            // (One that came while the player was joining goes back to the world now.)
+            Screen::Dialog => self.dialog_over_world(),
             _ => {}
         }
     }
@@ -1975,7 +1977,7 @@ impl Menu {
     /// the player is back in the world. After the death screen that is the world under
     /// the veil as it goes, with nothing to click (the connecting form, titled with the
     /// server's name, flashed for a split second there); in the level it was in, alive,
-    /// the world as it is, as that is ready within ticks (servers do it to a player
+    /// the world as it is (but over a level that is still loading), as that is ready within ticks (servers do it to a player
     /// beaten in a fight), with the form only if it does take longer
     /// ([`RESPAWN_FORM_AFTER`]); else (another dimension) the form.
     fn respawned(&mut self, same_level: bool) {
@@ -1984,7 +1986,7 @@ impl Menu {
         let died = self.death.take().is_some();
         self.bed = false;
         self.respawned_at = None;
-        if !died && same_level {
+        if !died && same_level && !self.level_loading_shows() {
             self.preserve_chat();
             self.screen = Screen::Respawning;
             self.respawned_at = Some(Instant::now());
@@ -5649,6 +5651,10 @@ mod tests {
         assert!(matches!(m.screen, Screen::Container));
         m.container_closed();
         assert!(matches!(m.screen, Screen::Game));
+        // Respawned before the level was in: it is still loading.
+        let mut m = menu();
+        m.respawned(true);
+        assert!(m.level_loading_shows());
         // The player was killed.
         let mut m = menu();
         m.died(None, false, 0);
@@ -5684,6 +5690,16 @@ mod tests {
         assert!(matches!(m.screen, Screen::Form(FormKind::Connecting, ..)));
         m.level_loaded();
         assert!(matches!(m.screen, Screen::Game));
+        // Asked over a dialog that came while the player was joining: joining goes on.
+        m.level_loading();
+        m.dialog_shown_while_joining();
+        m.pack_prompt_arrived(prompt());
+        m.answer_pack_prompt(true);
+        assert!(matches!(m.screen, Screen::Form(FormKind::Connecting, ..)));
+        // The level came in under such a dialog: the world after it.
+        m.dialog_shown_while_joining();
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Dialog) && !m.dialog_while_joining());
         // Asked over a server's dialog: the world after it, not the joining screen, which
         // nothing would take down.
         m.screen = Screen::Dialog;
