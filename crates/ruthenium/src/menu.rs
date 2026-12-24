@@ -3662,9 +3662,17 @@ impl Menu {
                 let nf = form.field_count();
                 let in_field = form.focused_field().is_some();
                 match scancode {
-                    // (`CodeOfConductScreen.shouldCloseOnEsc` is false.)
+                    // (`shouldCloseOnEsc` is false for `CodeOfConductScreen`,
+                    // `ConnectScreen`, `ServerReconfigScreen` and `LevelLoadingScreen`: they
+                    // can come up under a key meant for the screen before, and Cancel leaves
+                    // the server.)
                     SCANCODE_ESCAPE
-                        if down && !repeat && !matches!(kind, FormKind::CodeOfConduct) =>
+                        if down
+                            && !repeat
+                            && !matches!(
+                                kind,
+                                FormKind::CodeOfConduct | FormKind::Connecting | FormKind::Playing
+                            ) =>
                     {
                         Some(Action::Cancel)
                     }
@@ -6622,6 +6630,34 @@ mod tests {
         s.swap(0, 1);
         assert_eq!(names(&m), ["C", "B", "A"]);
         assert_eq!(ServerList::load(&path).servers[0].name, "C");
+    }
+
+    /// The connecting, reconfiguring and level loading forms come up by themselves, in
+    /// play too (a proxy's switch, a portal): an Escape meant for the inventory or the
+    /// Game Menu doesn't leave the server. Their button still does.
+    #[test]
+    fn escape_does_not_leave_a_server_that_is_loading() {
+        let clip = FakeClipboard::default();
+        type Open = fn(&mut Menu);
+        let forms: [(&str, Open); 3] = [
+            ("connecting", |m| m.connecting_form(NetStage::Connecting)),
+            ("reconfiguring", |m| m.reconfiguring()),
+            ("a level loading", |m| m.level_loading()),
+        ];
+        for (name, open) in forms {
+            let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+            m.layout((1280, 720));
+            open(&mut m);
+            let action = press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+            assert_eq!(action, None, "{name}");
+            let Screen::Form(FormKind::Connecting | FormKind::Playing, f, _) = &m.screen else {
+                panic!("{name}: the form is gone")
+            };
+            assert!(
+                f.buttons.iter().any(|b| b.action == Action::Cancel),
+                "{name}"
+            );
+        }
     }
 
     /// A long code of conduct scrolls with the keys, an arrow at its end goes on to the
