@@ -266,18 +266,14 @@ impl Menu {
     pub(super) fn pack_prompt_arrived(&mut self, p: PackPrompt) {
         let in_world = match self.packs.prompt {
             Some((in_world, _)) => in_world,
-            None => {
-                matches!(
-                    self.screen,
-                    Screen::Game
-                        | Screen::Chat(_)
-                        | Screen::Container
-                        | Screen::Book
-                        | Screen::Advancements
-                        | Screen::HudEditor
-                        | Screen::Paused
-                ) || self.game_menu_open()
-            }
+            // (Joining, or a level loading: that goes on after the answer.)
+            None => !matches!(
+                self.screen,
+                Screen::Form(
+                    FormKind::Connecting | FormKind::CodeOfConduct | FormKind::Playing,
+                    ..
+                ) | Screen::Respawning
+            ),
         };
         if in_world {
             self.game.release(self.session.as_ref());
@@ -349,6 +345,13 @@ impl Menu {
             self.enter_game();
         } else {
             self.connecting_form(ruthenium_net::connection::Stage::Joining);
+        }
+    }
+
+    /// The level is in while the prompt shows: the world comes after the answer.
+    pub(super) fn pack_prompt_over_world(&mut self) {
+        if let Some((in_world, _)) = &mut self.packs.prompt {
+            *in_world = true;
         }
     }
 

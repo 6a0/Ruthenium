@@ -1065,6 +1065,19 @@ impl Menu {
         );
     }
 
+    /// The player is in the world: the level loading screen goes
+    /// (`LevelLoadingScreen.tick`, which closes only itself). A screen that came over it
+    /// meanwhile stays: the server's packs, a dialog, a container, the death screen.
+    fn level_loaded(&mut self) {
+        match &self.screen {
+            Screen::Form(FormKind::Connecting | FormKind::Playing, ..)
+            | Screen::Respawning
+            | Screen::Game => self.enter_game(),
+            Screen::Form(FormKind::PackPrompt, ..) => self.pack_prompt_over_world(),
+            _ => {}
+        }
+    }
+
     /// Whether the level loading screen is up: the world is not drawn under it, as
     /// vanilla's is not (the sky of a level with no terrain yet, and the HUD over it).
     fn level_loading_shows(&self) -> bool {
@@ -2220,7 +2233,7 @@ impl Menu {
                     self.code_of_conduct_arrived(&text);
                 }
                 SessionEvent::Playing if !self.leaving => self.level_loading(),
-                SessionEvent::Loaded if !self.leaving => self.enter_game(),
+                SessionEvent::Loaded if !self.leaving => self.level_loaded(),
                 SessionEvent::Died {
                     cause,
                     hardcore,
@@ -5600,6 +5613,72 @@ mod tests {
         m.leave();
         m.screen = Screen::Game;
         m.enter_game();
+        assert!(matches!(m.screen, Screen::Game));
+    }
+
+    /// The level being in closes the loading screen, not what came over it meanwhile.
+    #[test]
+    fn a_level_that_is_in_closes_only_its_loading_screen() {
+        let menu = || {
+            let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+            m.layout((1600, 900));
+            m.level_loading();
+            m
+        };
+        let mut m = menu();
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Game));
+        m.respawned(true);
+        assert!(matches!(m.screen, Screen::Respawning));
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Game));
+        // The server opened a container.
+        let mut m = menu();
+        m.container_opened();
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Container));
+        m.container_closed();
+        assert!(matches!(m.screen, Screen::Game));
+        // The player was killed.
+        let mut m = menu();
+        m.died(None, false, 0);
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Form(FormKind::Died, ..)) && m.death.is_some());
+    }
+
+    /// The server's packs are asked about while the level loads (a plugin's join event):
+    /// the prompt stays until it is answered, and the world comes after it.
+    #[test]
+    fn a_pack_prompt_outlives_the_level_loading() {
+        let prompt = || ruthenium_sim::session::PackPrompt {
+            required: false,
+            prompt: None,
+            packs: 1,
+        };
+        let shows = |m: &Menu| matches!(m.screen, Screen::Form(FormKind::PackPrompt, ..));
+        let (session, _remote) = Session::advancement_test_session();
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.session = Some(session);
+        m.layout((1600, 900));
+        m.level_loading();
+        m.pack_prompt_arrived(prompt());
+        m.level_loaded();
+        m.check_pack_prompt();
+        assert!(shows(&m) && m.packs.prompt.is_some());
+        m.answer_pack_prompt(true);
+        assert!(matches!(m.screen, Screen::Game));
+        // Answered before the level is in: the level's end of loading brings the world.
+        m.level_loading();
+        m.pack_prompt_arrived(prompt());
+        m.answer_pack_prompt(true);
+        assert!(matches!(m.screen, Screen::Form(FormKind::Connecting, ..)));
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Game));
+        // Asked over a server's dialog: the world after it, not the joining screen, which
+        // nothing would take down.
+        m.screen = Screen::Dialog;
+        m.pack_prompt_arrived(prompt());
+        m.answer_pack_prompt(true);
         assert!(matches!(m.screen, Screen::Game));
     }
 
