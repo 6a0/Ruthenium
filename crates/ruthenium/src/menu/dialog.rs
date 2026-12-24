@@ -558,7 +558,7 @@ impl Menu {
                 self.click_over_chat(from);
                 let screen = self.dialog_new_screen(ScreenKind::Confirm {
                     title: d::translatable("chat.link.confirm"),
-                    message: d::literal(&url),
+                    message: d::literal(&shown_url(&url)),
                     warning: Some(d::translatable("chat.link.warning")),
                     buttons: vec![
                         (d::translatable("gui.yes"), 100),
@@ -949,6 +949,29 @@ impl Menu {
     }
 }
 
+/// The address `url` as the confirmation shows it: what would colour or hide the words
+/// after it (`§`, which starts a formatting code) or turn their order round is shown
+/// percent-encoded, as a browser's address bar does. What opens is the address itself.
+fn shown_url(url: &str) -> String {
+    let mut shown = String::with_capacity(url.len());
+    for c in url.chars() {
+        let hides = matches!(
+            c,
+            '§' | '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}'
+        );
+        if hides {
+            for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                shown.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -1022,6 +1045,25 @@ mod tests {
     }
 
     const ON: (f64, f64) = (10.0, 195.0);
+
+    /// Black words, or words turned round, would hide where a link goes.
+    #[test]
+    fn a_links_address_is_shown_whole_and_plain() {
+        let url = "https://example.com/§0\u{202E}a\u{200B}ä";
+        let mut m = chat_with(click(ClickEvent::OpenUrl(url.into())));
+        assert!(m.chat_click(ON, false, Instant::now()));
+        let top = m.dialogs.stack.last().unwrap();
+        let shown = format!("{:?}", top.screen);
+        let plain = "https://example.com/%C2%A70%E2%80%AEa%E2%80%8Bä";
+        assert!(shown.contains(plain), "{shown}");
+        // What is copied, or opened, is the address.
+        m.dialog_outcome(Outcome::Pressed(1));
+        assert_eq!(m.dialog_take_clipboard().as_deref(), Some(url));
+        assert_eq!(
+            super::shown_url("http://a.b/c?d=e%20f"),
+            "http://a.b/c?d=e%20f"
+        );
+    }
 
     #[test]
     fn a_link_asks_first_in_vanillas_words_and_goes_back_to_the_chat() {
