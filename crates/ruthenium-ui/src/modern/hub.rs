@@ -49,7 +49,7 @@ use std::sync::Arc;
 use super::colour_picker::{ColourPicker, Part, PickerEvent, PickerKey, remember};
 use super::form::TextField;
 use super::form::wrap_to;
-use super::item_picker::{HubIcon, ItemPicker, ItemPickerEvent, PickerItem};
+use super::item_picker::{HubIcon, ItemPart, ItemPicker, ItemPickerEvent, PickerItem};
 use super::search::{Query, Rank, SearchField, Searched};
 use super::settings::{
     ACCENT, CONFLICT_TEXT, GRID_SWITCH_H, GRID_SWITCH_W, HAIRLINE, SEGMENT_ON, TRACK_OFF,
@@ -3280,6 +3280,15 @@ impl HubScreen {
             || self.editing_value()
             || self.searching()
             || self.listing()
+    }
+
+    /// Whether a field for words has the keys: the item picker's search while it shows,
+    /// else the search field or a slider's value.
+    pub fn typing(&self) -> bool {
+        match &self.item_picker {
+            Some(picker) => picker.focus().0 == ItemPart::Search,
+            None => self.searching() || self.editing_value(),
+        }
     }
 
     /// Whether a slider's value on the page that shows is being typed.

@@ -59,7 +59,7 @@ use chat::{ChatHistory, ChatMethod, ChatOutcome, ChatScreen, Drafts, ExitReason}
 
 pub use mods::HubView;
 
-type HudOptionsKey = (u64, u64, bool, bool, usize);
+type HudOptionsKey = (u64, u64, [bool; 4], usize);
 
 mod advancements;
 mod book;
@@ -1305,8 +1305,12 @@ impl Menu {
         (
             self.mods.profile.revision(),
             self.settings.revision(),
-            self.crosshair,
-            self.debug_crosshair(),
+            [
+                self.crosshair,
+                self.debug_crosshair(),
+                self.hud,
+                self.shift_held(),
+            ],
             std::sync::Arc::as_ptr(&self.mods.server) as usize,
         )
     }

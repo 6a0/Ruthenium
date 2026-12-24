@@ -1571,15 +1571,15 @@ impl Menu {
                 }
                 return;
             }
-            SCANCODE_V if shortcut && (hub.searching() || hub.editing_value()) => {
+            SCANCODE_V if shortcut && hub.typing() => {
                 if down && let Some(text) = clipboard.get() {
                     let line = text.lines().next().unwrap_or_default().to_owned();
                     hub.text_input(&line, &self.fonts);
                 }
                 return;
             }
-            // (Space types a space into the search or a value: its text comes on its own.)
-            SCANCODE_SPACE if hub.searching() || hub.editing_value() => return,
+            // (Space types a space into a search or a value: its text comes on its own.)
+            SCANCODE_SPACE if hub.typing() => return,
             _ => {}
         }
         let key = match scancode {
@@ -4639,6 +4639,49 @@ mod tests {
         assert!(hub.searching() && m.wants_text_input());
     }
 
+    /// Space in the item picker's search is a letter of it, and picks nothing.
+    #[test]
+    fn space_types_into_the_item_pickers_search() {
+        let mut m = menu();
+        let scale = m.scale.unwrap();
+        m.open_hub(scale, HubView::Profiles);
+        let mut spec = m.hub_spec();
+        let item = |id, name: &str| ruthenium_ui::modern::PickerItem {
+            id,
+            key: name.to_lowercase().replace(' ', "_"),
+            name: name.into(),
+        };
+        spec.items = std::sync::Arc::new(vec![item(1, "Stone"), item(2, "Diamond Sword")]);
+        let mut hub = HubScreen::new(scale, &m.fonts, spec);
+        hub.show_tab(HubTab::Profiles);
+        hub.open_profile(Some(0), &m.fonts);
+        // (The name's row, then the icon's.)
+        for k in [HubKey::Down, HubKey::Down] {
+            hub.key(k, true, &m.fonts);
+        }
+        hub.key(HubKey::Activate, true, &m.fonts);
+        hub.key(HubKey::Activate, false, &m.fonts);
+        assert!(hub.item_picker().is_some() && hub.typing());
+        m.mods.hub = Some(hub);
+        fn picker(m: &Menu) -> Option<&ruthenium_ui::modern::ItemPicker> {
+            m.mods.hub.as_ref().unwrap().item_picker()
+        }
+        // Enter before anything is typed picks nothing either.
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert!(picker(&m).is_some());
+        m.text_input("diamond");
+        key(&mut m, SCANCODE_SPACE, false, false);
+        m.text_input(" ");
+        m.text_input("sword");
+        assert_eq!(picker(&m).unwrap().query(), "diamond sword");
+        assert_eq!(picker(&m).unwrap().found(), [2]);
+        // On the grid, Space picks as Enter does.
+        key(&mut m, SCANCODE_DOWN, false, false);
+        assert!(!m.mods.hub.as_ref().unwrap().typing());
+        key(&mut m, SCANCODE_SPACE, false, false);
+        assert!(picker(&m).is_none());
+    }
+
     #[test]
     fn settings_tab_has_grid_rows_that_update_persist_and_sync_with_the_editor() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5052,8 +5095,16 @@ mod tests {
             (0, true)
         );
 
-        // Left Shift down: preview slots shown, game's item list suppressed.
+        // Left Shift down: preview slots shown, game's item list suppressed; and the options
+        // the last frame kept are not used again for it, nor for a hidden HUD.
+        let kept = (m.hud_options_key(), m.compute_hud_options());
+        m.hud_options_cache = Some(kept);
+        assert_eq!(m.hud_options().container_preview, None);
         key_ev(&mut m, SHIFT[0], true);
+        let shown = m.hud_options_key();
+        m.hud = !m.hud;
+        assert_ne!(m.hud_options_key(), shown);
+        m.hud = !m.hud;
         assert!(m.shift_held());
         assert_eq!(
             m.hud_options().container_preview,
