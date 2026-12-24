@@ -931,6 +931,13 @@ struct Sorted {
 enum Done {
     Meshed(Box<Meshed>),
     Sorted(Sorted),
+    /// Meshing the section broke (a bug, or blocks nobody thought of).
+    MeshBroke {
+        session: u64,
+        stamp: Box<Stamp>,
+    },
+    /// Sorting a mesh's quads broke: they keep the order they have.
+    SortBroke,
 }
 
 #[derive(Default)]
@@ -1052,8 +1059,12 @@ impl Workers {
     fn try_recv(&mut self) -> Option<Done> {
         let done = self.results.try_recv().ok()?;
         match &done {
-            Done::Meshed(_) => self.jobs_out = self.jobs_out.saturating_sub(1),
-            Done::Sorted(_) => self.sorts_out = self.sorts_out.saturating_sub(1),
+            Done::Meshed(_) | Done::MeshBroke { .. } => {
+                self.jobs_out = self.jobs_out.saturating_sub(1);
+            }
+            Done::Sorted(_) | Done::SortBroke => {
+                self.sorts_out = self.sorts_out.saturating_sub(1);
+            }
         }
         Some(done)
     }
@@ -1084,9 +1095,7 @@ fn work(
     results: &mpsc::Sender<Done>,
     table: Arc<BlockTable>,
 ) {
-    let mut mesher = Mesher::new(table);
-    let mut sorter = Sorter::default();
-    let mut sort_buf = Vec::new();
+    let mut tools = MeshTools::new(table.clone());
     loop {
         let next = {
             let mut q = lock(&shared.0);
@@ -1106,58 +1115,22 @@ fn work(
                 q = shared.1.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        match next {
+        // A job that breaks costs its own section, not the thread: with every thread gone
+        // no section would be meshed again.
+        let done = match next {
             Work::Mesh {
                 job,
                 options,
                 biomes,
                 camera,
                 session,
-            } => {
-                profiling::scope!("mesh_section");
-                let started = Instant::now();
-                let mut mesh = mesher.mesh(&job.neighbourhood, &options, &biomes);
-                let section = job.neighbourhood.section();
-                let mut bytes = std::mem::take(&mut mesh.vertices);
-                let vertex_bytes = bytes.len() as u64;
-                let index_count = if !mesh.centres.is_empty() {
-                    sort_buf.clear();
-                    let n = sorter.indices(
-                        &mesh.centres,
-                        &mesh.sides,
-                        sort::eye(camera, section),
-                        &mut sort_buf,
-                    );
-                    bytes.extend_from_slice(&sort_buf);
-                    n
-                } else {
-                    0
-                };
-                let centres: Arc<[[f32; 3]]> = std::mem::take(&mut mesh.centres).into();
-                let sides: Arc<[u8]> = std::mem::take(&mut mesh.sides).into();
-                let block_entities: Box<SectionEntities> =
-                    std::mem::take(&mut mesh.block_entities).into_boxed_slice();
-                let done = Meshed {
+            } => contained(|| tools.mesh(&job, &options, &biomes, camera, session)).map_or_else(
+                || Done::MeshBroke {
                     session,
-                    stamp: job.neighbourhood.stamp().clone(),
-                    mesh,
-                    bytes,
-                    vertex_bytes,
-                    centres,
-                    sides,
-                    block_entities,
-                    index_count,
-                    sorted_at: camera.map(ruthenium_javamath::mth::floor),
-                    sorted_from: sort::point_of_view(camera, section),
-                    urgent: job.urgent,
-                    first: job.first,
-                    since: job.since,
-                    micros: started.elapsed().as_micros() as u64,
-                };
-                if results.send(Done::Meshed(Box::new(done))).is_err() {
-                    return;
-                }
-            }
+                    stamp: Box::new(job.neighbourhood.stamp().clone()),
+                },
+                |m| Done::Meshed(Box::new(m)),
+            ),
             Work::Sort {
                 session,
                 key,
@@ -1165,12 +1138,14 @@ fn work(
                 centres,
                 sides,
                 camera,
-            } => {
+            } => contained(|| {
                 profiling::scope!("sort_section");
                 let mut indices = Vec::new();
                 let index_count =
-                    sorter.indices(&centres, &sides, sort::eye(camera, key), &mut indices);
-                let done = Sorted {
+                    tools
+                        .sorter
+                        .indices(&centres, &sides, sort::eye(camera, key), &mut indices);
+                Sorted {
                     session,
                     key,
                     mesh,
@@ -1178,18 +1153,102 @@ fn work(
                     index_count,
                     sorted_at: camera.map(ruthenium_javamath::mth::floor),
                     sorted_from: sort::point_of_view(camera, key),
-                };
-                if results.send(Done::Sorted(done)).is_err() {
-                    return;
                 }
-            }
+            })
+            .map_or(Done::SortBroke, Done::Sorted),
             Work::Fill { mut writer, bytes } => {
                 profiling::scope!("fill_staging");
                 // A writer dropped without finishing gives its slice up.
                 if writer.push(&bytes) {
                     writer.finish();
                 }
+                continue;
             }
+        };
+        if matches!(done, Done::MeshBroke { .. } | Done::SortBroke) {
+            // Whatever state they were left in.
+            tools = MeshTools::new(table.clone());
+        }
+        if results.send(done).is_err() {
+            return;
+        }
+    }
+}
+
+/// What `job` makes, or nothing if it panics (the panic is reported as any is).
+fn contained<T>(job: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok()
+}
+
+/// What a meshing thread keeps from one job to the next.
+struct MeshTools {
+    mesher: Mesher,
+    sorter: Sorter,
+    sort_buf: Vec<u8>,
+}
+
+/// The session whose jobs break, for the test of what is left after one.
+#[cfg(test)]
+const BROKEN_SESSION: u64 = u64::MAX;
+
+impl MeshTools {
+    fn new(table: Arc<BlockTable>) -> MeshTools {
+        MeshTools {
+            mesher: Mesher::new(table),
+            sorter: Sorter::default(),
+            sort_buf: Vec::new(),
+        }
+    }
+
+    fn mesh(
+        &mut self,
+        job: &Job,
+        options: &MeshOptions,
+        biomes: &BiomeTints,
+        camera: [f64; 3],
+        session: u64,
+    ) -> Meshed {
+        profiling::scope!("mesh_section");
+        #[cfg(test)]
+        assert_ne!(session, BROKEN_SESSION, "broken on purpose");
+        let started = Instant::now();
+        let mut mesh = self.mesher.mesh(&job.neighbourhood, options, biomes);
+        let section = job.neighbourhood.section();
+        let mut bytes = std::mem::take(&mut mesh.vertices);
+        let vertex_bytes = bytes.len() as u64;
+        let index_count = if !mesh.centres.is_empty() {
+            self.sort_buf.clear();
+            let n = self.sorter.indices(
+                &mesh.centres,
+                &mesh.sides,
+                sort::eye(camera, section),
+                &mut self.sort_buf,
+            );
+            bytes.extend_from_slice(&self.sort_buf);
+            n
+        } else {
+            0
+        };
+        let centres: Arc<[[f32; 3]]> = std::mem::take(&mut mesh.centres).into();
+        let sides: Arc<[u8]> = std::mem::take(&mut mesh.sides).into();
+        let block_entities: Box<SectionEntities> =
+            std::mem::take(&mut mesh.block_entities).into_boxed_slice();
+        Meshed {
+            session,
+            stamp: job.neighbourhood.stamp().clone(),
+            mesh,
+            bytes,
+            vertex_bytes,
+            centres,
+            sides,
+            block_entities,
+            index_count,
+            sorted_at: camera.map(ruthenium_javamath::mth::floor),
+            sorted_from: sort::point_of_view(camera, section),
+            urgent: job.urgent,
+            first: job.first,
+            since: job.since,
+            micros: started.elapsed().as_micros() as u64,
         }
     }
 }
@@ -1713,6 +1772,8 @@ pub(crate) struct WorldRenderer {
     /// Entity hurt overlay tint written into the frame's WORLD record (packed ABGR).
     hurt_colour: u32,
     warned_dropped: bool,
+    /// Sections whose meshing broke.
+    broken_sections: u32,
     /// The sections whose last mesh found no room, and the [`Room`] there was then.
     starved: Vec<SectionKey>,
     starved_with: Room,
@@ -2316,6 +2377,7 @@ impl WorldRenderer {
             visibility_invalidations: 0,
             hurt_colour: VANILLA_HURT_COLOUR,
             warned_dropped: false,
+            broken_sections: 0,
             starved: Vec::new(),
             starved_with: Room::default(),
             warned_envelope: false,
@@ -2741,6 +2803,13 @@ impl WorldRenderer {
             at: Instant::now(),
             frame,
         });
+        if self.visibility.as_ref().is_some_and(Visibility::is_gone) {
+            // Nothing says any more what the camera reaches: without the graph every
+            // section is meshed, and drawn if it is in view.
+            eprintln!("[render] the visibility graph's thread is gone; cave culling is off");
+            self.visibility = None;
+            self.remesh_all(uploads, frame);
+        }
         // What the graph reaches now, before work is handed out by it.
         if let Some(v) = &self.visibility {
             while let Some(delta) = v.poll() {
@@ -2828,6 +2897,14 @@ impl WorldRenderer {
                     }
                     continue;
                 }
+                Done::MeshBroke { session, stamp } => {
+                    if session == self.session && self.tracker.accept(scene, &stamp) {
+                        self.mesh_broke(*stamp);
+                    }
+                    continue;
+                }
+                // (The mesh stays marked as being sorted: trying again would break again.)
+                Done::SortBroke => continue,
             };
             if done.session != self.session {
                 continue;
@@ -3198,6 +3275,22 @@ impl WorldRenderer {
         // of the level: trying again would only fail again.
         let stamp = self.pending[p].stamp.clone();
         self.tracker.keep(stamp);
+    }
+
+    /// A section's job broke: it keeps what it draws now and is not meshed again for this
+    /// state of the level, where it would only break again. What lies behind it is not
+    /// left out for the want of its mesh.
+    fn mesh_broke(&mut self, stamp: Stamp) {
+        /// Sections named in the log at most.
+        const NAMED: u32 = 20;
+        self.broken_sections = self.broken_sections.saturating_add(1);
+        let key = stamp.section;
+        if self.broken_sections <= NAMED {
+            let [x, y, z] = key.map(|s| s * 16);
+            eprintln!("[render] the section at {x} {y} {z} could not be meshed");
+        }
+        self.tracker.keep(stamp);
+        self.tracker.connect(key, Connectivity::default(), true);
     }
 
     /// Allocates a mesh range from the lowest terrain buffer page with room, preserving
@@ -6825,6 +6918,63 @@ mod tests {
         }
         assert!(matches!(received, Some(Done::Meshed(m)) if m.session == 2));
         assert_eq!(workers.jobs_out(), 0);
+        workers.stop();
+    }
+
+    /// A job that breaks is counted as come back, says which section it was for, and
+    /// leaves the thread to mesh the next.
+    #[test]
+    fn a_job_that_breaks_costs_its_section_and_not_the_thread() {
+        let table = super::super::testing::table();
+        let chunks: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|cz| (-1..=1).map(move |cx| (cx, cz)))
+            .collect();
+        let mut world = super::super::testing::World::new(&chunks);
+        world.set(0, 0, 0, super::super::testing::stone());
+        world.publish();
+        let neighbourhood = world
+            .scene
+            .pin_if_surrounded([0, 0, 0])
+            .expect("surrounded section");
+        let mut workers = Workers::start(&table, 1);
+        let mesh = |workers: &mut Workers, session| {
+            workers.push(Work::Mesh {
+                job: Box::new(Job {
+                    neighbourhood: neighbourhood.clone(),
+                    urgent: false,
+                    first: true,
+                    since: Since {
+                        at: Instant::now(),
+                        frame: 0,
+                    },
+                }),
+                options: MeshOptions {
+                    shades: [1.0; 6],
+                    smooth_lighting: true,
+                    biome_blend: 2,
+                    cutout_leaves: true,
+                    greedy_merge: false,
+                },
+                biomes: Arc::new(BiomeTints::default()),
+                camera: [0.0; 3],
+                session,
+            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(done) = workers.try_recv() {
+                    break done;
+                }
+                assert!(Instant::now() < deadline, "no answer to session {session}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let broke = mesh(&mut workers, BROKEN_SESSION);
+        assert!(matches!(
+            broke,
+            Done::MeshBroke { session: BROKEN_SESSION, stamp } if stamp.section == [0, 0, 0]
+        ));
+        assert_eq!(workers.jobs_out(), 0);
+        assert!(matches!(mesh(&mut workers, 2), Done::Meshed(m) if m.session == 2));
         workers.stop();
     }
 

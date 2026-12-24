@@ -959,6 +959,11 @@ impl Visibility {
         self.deltas.try_recv().ok()
     }
 
+    /// Whether nothing will answer any more: the thread broke, or never started.
+    pub fn is_gone(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     pub fn stop(&mut self) {
         self.batches = None;
         if let Some(t) = self.thread.take() {
@@ -1000,6 +1005,31 @@ mod tests {
         let mut c = Connectivity::NONE;
         c.join(faces.iter().fold(0, |m, f| m | 1 << f));
         c
+    }
+
+    /// A thread that breaks is noticed (its numbers overflow here), and one that waits
+    /// for work is not taken for one.
+    #[test]
+    fn a_walk_that_breaks_is_noticed() {
+        let mut v = Visibility::start();
+        assert!(!v.is_gone());
+        let mut wide = camera([0, 0, 0]);
+        wide.view_distance = i32::MAX;
+        v.send(Batch {
+            seq: 1,
+            camera: wide,
+            events: vec![Event::Level {
+                lowest: 0,
+                count: 24,
+            }],
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !v.is_gone() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(v.poll(), None);
+        v.stop();
     }
 
     #[test]
