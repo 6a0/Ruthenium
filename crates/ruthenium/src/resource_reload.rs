@@ -825,6 +825,12 @@ mod tests {
         );
         let mut r = Reloader::with_build(build, Duration::ZERO, Duration::from_secs(60));
         r.request(request(7), 1024);
+        // (A busy machine can take its time to start a thread.)
+        let until = Instant::now() + Duration::from_secs(30);
+        while starts.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < until, "the first reload never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         r.cancel_session(7, 1024);
         assert_eq!(err(answer(&mut r)).0, 7);
         r.request(request(0), 1024);
