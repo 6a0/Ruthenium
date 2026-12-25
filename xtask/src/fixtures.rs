@@ -151,13 +151,20 @@ fn run_inner(root: &Path, args: &[String]) -> Result<bool, String> {
             ],
         ),
     );
+    // The first launch to draw with every world pipeline, which a software driver compiles
+    // then: on a slow CI runner its first frame has come after 7 to 8 seconds, and a run
+    // that ends before it has compared nothing.
+    let cold_seconds = match o.seconds.parse::<f64>() {
+        Ok(s) => (s + 14.0).to_string(),
+        Err(_) => o.seconds.clone(),
+    };
     check(
         "terrain pipeline",
         launch(
             &binary,
             &o,
             "terrain",
-            &o.seconds,
+            &cold_seconds,
             &["--exercise-terrain", "--terrain-draws", "direct"],
         ),
     );
