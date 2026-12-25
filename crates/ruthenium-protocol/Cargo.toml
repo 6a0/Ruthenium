@@ -11,6 +11,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 ruthenium-data = { path = "../ruthenium-data" }
 serde_json = "1.0.154"
