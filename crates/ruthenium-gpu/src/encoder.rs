@@ -1385,15 +1385,12 @@ impl Pass<'_> {
                         None
                     };
                     if shot.is_none() {
-                        let to_present = [vk::ImageMemoryBarrier2::default()
-                            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::NONE)
-                            .dst_access_mask(vk::AccessFlags2::NONE)
-                            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                            .image(target.image)
-                            .subresource_range(COLOR_RANGE)];
+                        let to_present = [target.release_barrier(
+                            gpu.queue_family,
+                            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        )];
                         gpu.cmd_pipeline_barrier2(
                             cmd,
                             &vk::DependencyInfo::default().image_memory_barriers(&to_present),

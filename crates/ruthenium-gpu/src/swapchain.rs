@@ -5,6 +5,57 @@ use crate::device::Gpu;
 use crate::instance::Instance;
 use crate::{Error, VkContext};
 
+/// Which presentation backend the user asked for (`--present-backend`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresentBackendChoice {
+    /// Best available for this platform: on Windows 11 with D3D11/Vulkan interop,
+    /// zero-copy Composition presentation (`IPresentationManager`); else DXGI
+    /// flip-discard (`IDXGISwapChain3`); else Vulkan WSI. Always Vulkan WSI elsewhere.
+    #[default]
+    Auto,
+    /// Windows 11 zero-copy Composition presentation (`IPresentationManager`).
+    Composition,
+    /// Windows DXGI flip-discard (`IDXGISwapChain3`, with tearing support).
+    Dxgi,
+    /// Standard Vulkan WSI (`VkSwapchainKHR`).
+    Vulkan,
+}
+
+impl PresentBackendChoice {
+    pub fn name(self) -> &'static str {
+        match self {
+            PresentBackendChoice::Auto => "auto",
+            PresentBackendChoice::Composition => "comp",
+            PresentBackendChoice::Dxgi => "dxgi",
+            PresentBackendChoice::Vulkan => "vulkan",
+        }
+    }
+}
+
+/// The presentation backend currently driving the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresentBackend {
+    #[default]
+    Vulkan,
+    Composition,
+    Dxgi,
+}
+
+impl PresentBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            PresentBackend::Vulkan => "vulkan",
+            PresentBackend::Composition => "composition",
+            PresentBackend::Dxgi => "dxgi",
+        }
+    }
+
+    /// Whether this backend presents through Windows' flip model (no GDI Blt copy).
+    pub fn is_windows_flip(self) -> bool {
+        matches!(self, PresentBackend::Composition | PresentBackend::Dxgi)
+    }
+}
+
 /// The user-facing presentation choice; the frame limiter and governor sit on top of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentPolicy {

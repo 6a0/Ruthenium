@@ -61,6 +61,10 @@ With no command, opens the game window. Options:
                          VSync when a VRR display is detected)
   --present-timing <on|off>
                          use VK_EXT_present_timing when supported (default on)
+  --present-backend <auto|comp|dxgi|vulkan>
+                         Windows presentation path: auto (Win11 zero-copy Composition,
+                         else DXGI flip-discard, else Vulkan WSI), comp, dxgi, or
+                         vulkan (other platforms always use vulkan)
   --anti-lag <on|off>    use VK_AMD_anti_lag when supported (default on)
   --quality-tier <auto|low|balanced|high>
                          graphics quality tier for this run (default: saved preset,

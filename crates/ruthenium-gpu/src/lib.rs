@@ -38,6 +38,8 @@ mod transfer;
 mod upload;
 mod upload_check;
 mod users;
+#[cfg(windows)]
+mod win_present;
 
 pub use ash::vk;
 pub use budget::{Pacing, PacingConfig, UploadPhase};
@@ -70,7 +72,9 @@ pub use readback::Readback;
 pub use reserve::{Reservation, ReservationState, StagingWriter};
 pub use screenshot::Screenshot;
 pub use stream_check::{StreamCheck, StreamCheckReport};
-pub use swapchain::{COLOR_RANGE, DisplayTiming, PresentPolicy};
+pub use swapchain::{
+    COLOR_RANGE, DisplayTiming, PresentBackend, PresentBackendChoice, PresentPolicy,
+};
 pub use textures::{
     Arrival, MAX_MIP_LEVELS, SAMPLER_COUNT, SamplerId, TextureDesc, TextureId, TextureTable,
     TextureTableStats,

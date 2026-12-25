@@ -195,6 +195,9 @@ pub struct Options {
     pub swapchain_images: Option<u32>,
     /// Override Vulkan present mode when supported (`immediate`, `mailbox`, `fifo`).
     pub present_mode: Option<ruthenium_gpu::vk::PresentModeKHR>,
+    /// Presentation backend (`auto`, `comp`, `dxgi`, `vulkan`; Windows flip-model interop
+    /// vs standard Vulkan WSI).
+    pub present_backend: ruthenium_gpu::PresentBackendChoice,
     /// Development: pretend the window's surface offers only sRGB formats.
     pub pretend_srgb: PretendSrgb,
     /// Development: with `--screenshot`, resize the window to this size in points once
@@ -431,6 +434,7 @@ impl Options {
             gpu_spin: None,
             swapchain_images: None,
             present_mode: None,
+            present_backend: ruthenium_gpu::PresentBackendChoice::Auto,
             pretend_srgb: PretendSrgb::Never,
             screenshot_resize: None,
             texture_slots: None,
@@ -591,6 +595,20 @@ impl Options {
                             })?,
                         )),
                     });
+                }
+                "--present-backend" => {
+                    let v = value("auto, comp, dxgi or vulkan")?;
+                    o.present_backend = match v.as_str() {
+                        "auto" => ruthenium_gpu::PresentBackendChoice::Auto,
+                        "comp" | "composition" => ruthenium_gpu::PresentBackendChoice::Composition,
+                        "dxgi" => ruthenium_gpu::PresentBackendChoice::Dxgi,
+                        "vulkan" | "wsi" => ruthenium_gpu::PresentBackendChoice::Vulkan,
+                        _ => {
+                            return Err(format!(
+                                "--present-backend: not auto, comp, dxgi or vulkan: {v}"
+                            ));
+                        }
+                    };
                 }
                 "--empty-window" => o.empty_window = true,
                 "--frame-log" => o.frame_log = Some(value("a file")?.into()),
@@ -1606,6 +1624,7 @@ fn run_inner(
     let mut applied: Settings = menu.settings().clone();
     let mut applied_settings_rev = menu.settings_revision();
     let mut last_keys_ptr: usize = 0;
+    let _render_thread_boost = ruthenium_platform::boost_render_thread();
     let mut platform = Platform::init(env!("CARGO_PKG_VERSION"))
         .map_err(crate::cannot_draw::CannotDraw::platform)?;
     menu.set_key_names(Box::new(ruthenium_platform::key_name));
@@ -1690,10 +1709,12 @@ fn run_inner(
         .flatten();
     let gpu_display = gpu.caps().name.clone();
     let gpu_name = gpu_display.to_uppercase();
-    let mut renderer = Renderer::new(
+    let mut renderer = Renderer::new_with_window(
         gpu,
         window.pixel_size(),
         policy(applied.vsync),
+        window.win32_hwnd(),
+        opts.present_backend,
         cache_dir.as_deref(),
     )
     .map_err(|e| crate::cannot_draw::CannotDraw::gpu(Box::new(e)))?;

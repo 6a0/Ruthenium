@@ -825,6 +825,7 @@ impl Telemetry {
                 "height": s.extent.height,
                 "format": format!("{:?}", s.format),
                 "images": s.images,
+                "backend": s.backend.name(),
             })),
             "window": {
                 "points": [run.window_points.0, run.window_points.1],
@@ -1121,6 +1122,9 @@ pub fn adapter_report(
             "calibrated_timestamps": caps.calibrated_timestamps,
             "low_latency2": caps.low_latency2,
             "anti_lag": caps.anti_lag,
+            "external_memory_win32": caps.external_memory_win32,
+            "external_semaphore_win32": caps.external_semaphore_win32,
+            "win32_d3d11_interop": caps.win32_d3d11_interop,
         },
         "swapchain": swapchain.map(|s| json!({
             "width": s.extent.width,
@@ -1128,6 +1132,7 @@ pub fn adapter_report(
             "format": format!("{:?}", s.format),
             "present_mode": format!("{:?}", s.present_mode),
             "images": s.images,
+            "backend": s.backend.name(),
         })),
         // What shapes the answers from outside: a driver filter for the Vulkan loader,
         // and whether MoltenVK was told to use Metal argument buffers (which is what

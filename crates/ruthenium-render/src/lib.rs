@@ -107,10 +107,10 @@ use std::sync::Arc;
 
 use ruthenium_gpu::{
     Arrival, DepthTarget, Encoder, FrameData, FrameLoop, Gpu, GpuOptions, GpuTime, Instance,
-    InstanceDesc, Occlusion, PipelineCache, PipelineLayout, Pipelines, PoolStats, PresentPolicy,
-    Presented, Screenshot, StreamCheck, StreamCheckReport, SwapchainInfo, TextureDesc, TextureId,
-    TextureTable, TextureTableStats, UploadCheck, UploadCheckReport, UploadPhase, UploadRing,
-    UploadStats, Validation, vk,
+    InstanceDesc, Occlusion, PipelineCache, PipelineLayout, Pipelines, PoolStats,
+    PresentBackendChoice, PresentPolicy, Presented, Screenshot, StreamCheck, StreamCheckReport,
+    SwapchainInfo, TextureDesc, TextureId, TextureTable, TextureTableStats, UploadCheck,
+    UploadCheckReport, UploadPhase, UploadRing, UploadStats, Validation, vk,
 };
 use ruthenium_platform::{Platform, Window};
 use ruthenium_sim::avatar::SkinSource;
@@ -1290,7 +1290,33 @@ impl Renderer {
         policy: PresentPolicy,
         cache_dir: Option<&Path>,
     ) -> Result<Renderer, ruthenium_gpu::Error> {
-        let frames = FrameLoop::new(gpu.clone(), pixel_size, policy)?;
+        Self::new_with_window(
+            gpu,
+            pixel_size,
+            policy,
+            None,
+            PresentBackendChoice::Auto,
+            cache_dir,
+        )
+    }
+
+    /// Creates the frame loop with an optional native Win32 `HWND` and presentation backend
+    /// preference, then builds every pipeline through the on-disk pipeline cache.
+    pub fn new_with_window(
+        gpu: Arc<Gpu>,
+        pixel_size: (u32, u32),
+        policy: PresentPolicy,
+        window_hwnd: Option<isize>,
+        present_backend: PresentBackendChoice,
+        cache_dir: Option<&Path>,
+    ) -> Result<Renderer, ruthenium_gpu::Error> {
+        let frames = FrameLoop::new_with_window(
+            gpu.clone(),
+            pixel_size,
+            policy,
+            window_hwnd,
+            present_backend,
+        )?;
         let ring_bytes = if gpu.caps().unified_memory
             || gpu.caps().device_type == ruthenium_gpu::vk::PhysicalDeviceType::INTEGRATED_GPU
         {
