@@ -21,7 +21,7 @@ ruthenium-audio = { path = "../crates/ruthenium-audio" }
 ruthenium-javamath = { path = "../crates/ruthenium-javamath" }
 serde_json = "1.0.154"
 # The seed pack's zip writer; the version the client has.
-miniz_oxide = "0.8.9"
+miniz_oxide = "0.9.1"
 
 [[bin]]
 name = "zip_container"
