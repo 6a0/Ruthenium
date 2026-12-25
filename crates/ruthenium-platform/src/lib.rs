@@ -57,14 +57,11 @@ pub fn lower_thread_priority() {
         libc::setpriority(libc::PRIO_PROCESS, 0, 5);
     }
     #[cfg(target_os = "macos")]
-    {
-        const QOS_CLASS_USER_INITIATED: u32 = 0x19;
-        unsafe extern "C" {
-            fn pthread_set_qos_class_self_np(class: u32, priority: libc::c_int) -> libc::c_int;
-        }
-        unsafe {
-            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-        }
+    // The class a thread is started with (`QOS_CLASS_DEFAULT`, sys/qos.h), a few steps
+    // down in it: below the game's thread and the others that stay as they were started.
+    // SAFETY: the call is about the calling thread alone.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, -5);
     }
 }
 
