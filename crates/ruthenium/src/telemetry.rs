@@ -485,7 +485,7 @@ impl SlowFrameCapture {
         let frames: Vec<Value> = self.sorted().into_iter().map(SlowFrame::to_json).collect();
         json!({
             "capacity": SLOW_FRAME_CAP,
-            "threshold_ms": (self.threshold_ns > 0).then(|| self.threshold_ns as f64 / 1e6),
+            "threshold_ms": (self.threshold_ns > 0).then_some(self.threshold_ns as f64 / 1e6),
             "over_threshold": (self.threshold_ns > 0).then_some(self.over_threshold),
             "frames": frames,
         })

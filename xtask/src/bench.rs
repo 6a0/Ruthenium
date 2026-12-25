@@ -822,7 +822,7 @@ pub(crate) fn summarize(v: &Value) -> Value {
             v[a].as_f64().unwrap_or(-1.0),
             v["jvmStartEpochMs"].as_f64().unwrap_or(0.0),
         );
-        (t > 0.0).then(|| (t - j) / 1000.0)
+        (t > 0.0).then_some((t - j) / 1000.0)
     };
     json!({
         "frames": ms.len(),

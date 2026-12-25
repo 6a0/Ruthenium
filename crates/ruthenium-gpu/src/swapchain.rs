@@ -166,7 +166,7 @@ impl DisplayTiming {
 
     /// Nominal (or VRR maximum) refresh rate in hertz, if known.
     pub fn refresh_hz(self) -> Option<f64> {
-        (self.refresh_duration_ns > 0).then(|| 1e9 / self.refresh_duration_ns as f64)
+        (self.refresh_duration_ns > 0).then_some(1e9 / self.refresh_duration_ns as f64)
     }
 }
 

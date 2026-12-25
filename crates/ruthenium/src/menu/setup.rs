@@ -123,7 +123,8 @@ impl Speed {
 
     /// Seconds left for `remaining` bytes, once there is enough to go by.
     fn left(&self, remaining: usize) -> Option<f32> {
-        (self.measured >= 2.0 && self.per_second > 0.0).then(|| remaining as f32 / self.per_second)
+        (self.measured >= 2.0 && self.per_second > 0.0)
+            .then_some(remaining as f32 / self.per_second)
     }
 }
 

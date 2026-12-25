@@ -4190,7 +4190,7 @@ impl Entities {
         let (guardian_target_eye, wither_targets) =
             match self.entities.get(&id).and_then(|e| e.mob.as_deref()) {
                 Some(m) => (
-                    m.guardian_target().and_then(&resolve_eye),
+                    m.guardian_target().and_then(resolve_eye),
                     m.wither_targets()
                         .map(|[b, c]| [resolve_eye(b), resolve_eye(c)])
                         .unwrap_or([None, None]),

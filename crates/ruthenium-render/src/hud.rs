@@ -484,678 +484,6 @@ fn moving_parts(
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Nothing laid out is left naming the menus' glyph texture, which may be gone by the
-    /// next frame that looks.
-    #[test]
-    fn a_cleared_space_layer_names_no_texture() {
-        let mut layer = SpaceLayer {
-            atlas: Some(TextureId::MISSING),
-            ..SpaceLayer::default()
-        };
-        layer.clear();
-        assert!(layer.atlas.is_none());
-    }
-
-    /// Modules that mark or show something now and then keep the HUD from being drawn again
-    /// as it was only while they do.
-    #[test]
-    fn only_what_moves_has_the_hud_laid_out_again() {
-        use ruthenium_sim::hud_text::{Overlay, Title};
-        use ruthenium_ui::hud::{HitMarkerStyle, SaturationStyle};
-        let mut frame = Frame::new(Instant::now(), Arc::default(), Arc::from("x"));
-        let mut params = HudParams {
-            gui_scale: 0,
-            force_unicode: false,
-            options: HudOptions::default(),
-            vignette: true,
-            millis: 0,
-            now: Instant::now(),
-        };
-        let moving = |frame: &Frame, params: &HudParams| {
-            let mut out = Vec::new();
-            moving_parts(frame, 0.5, params, &HudHealth::default(), |r| out.push(r));
-            out
-        };
-        params.options.hit_marker = Some(HitMarkerStyle::default());
-        params.options.saturation = Some(SaturationStyle {
-            rim: true,
-            held_food: true,
-            colour: 0xFFFF_AA00,
-        });
-        assert_eq!(moving(&frame, &params), []);
-        // A hit marked, and its mark gone again (6 ticks).
-        frame.hud.ticks = 100;
-        frame.hud.hits.last = Some(ruthenium_sim::hits::Landed {
-            tick: 98,
-            target: 1,
-            killed: false,
-        });
-        assert_eq!(moving(&frame, &params), [LaidOut::HitMarker]);
-        frame.hud.ticks = 104;
-        assert_eq!(moving(&frame, &params), []);
-        // The action bar, whole and then fading, or in the colours of a song.
-        let text = Arc::new(ruthenium_protocol::nbt::Tag::String("bar".into()));
-        let bar = |time, animated| {
-            Some(Overlay {
-                text: text.clone(),
-                time,
-                animated,
-            })
-        };
-        frame.hud.texts.overlay = bar(60, false);
-        assert_eq!(moving(&frame, &params), []);
-        frame.hud.texts.overlay = bar(20, false);
-        assert_eq!(moving(&frame, &params), [LaidOut::ActionBar]);
-        frame.hud.texts.overlay = bar(60, true);
-        assert_eq!(moving(&frame, &params), [LaidOut::ActionBar]);
-        frame.hud.texts.overlay = None;
-        // A title fading in, there, and fading out.
-        for (time, fades) in [(95, true), (90, false), (21, false), (20, true)] {
-            frame.hud.texts.title = Some(Title {
-                title: text.clone(),
-                subtitle: None,
-                time,
-                fade_in: 10,
-                stay: 70,
-                fade_out: 20,
-            });
-            let expected: &[LaidOut] = if fades { &[LaidOut::Title] } else { &[] };
-            assert_eq!(moving(&frame, &params), expected, "{time}");
-        }
-    }
-
-    fn hud() -> Hud {
-        let atlas = Atlas {
-            def: ruthenium_assets::atlas::ATLASES[0],
-            width: 0,
-            height: 0,
-            max_level: 0,
-            levels: Vec::new(),
-            sprites: Default::default(),
-            animated: Vec::new(),
-            warnings: Vec::new(),
-        };
-        Hud::new(atlas, None, Vec::new())
-    }
-
-    /// Of the screens' pictures those shown long ago go, oldest first, and are wanted again
-    /// when their screen next opens; the last few stay.
-    #[test]
-    fn screens_not_shown_lately_give_up_their_pictures() {
-        let resources = std::sync::Arc::new(ruthenium_assets::Resources::new(Vec::new()));
-        let mut hud = hud().with_resources(Some(resources));
-        hud.containers = (0..8u64)
-            .map(|i| ContainerPicture {
-                name: i.to_string(),
-                texture: TextureId::MISSING,
-                used: std::cell::Cell::new(i),
-            })
-            .collect();
-        hud.now = crate::UNUSED_FRAMES + 1;
-        assert_eq!(hud.take_unused_containers().len(), 2);
-        assert!(hud.containers.iter().all(|c| c.used.get() >= 2));
-        hud.now += 100;
-        assert_eq!(hud.take_unused_containers().len(), 2);
-        assert_eq!(hud.containers.len(), CONTAINERS_KEPT);
-    }
-
-    /// The space look switched off, then the window resized: what was drawn for the old
-    /// size is not laid over the new one, nor when the look is on again before its target
-    /// is made anew.
-    #[test]
-    fn a_space_layer_of_another_size_shows_nothing() {
-        for on in [false, true] {
-            let mut hud = hud();
-            let quad = Quad {
-                rect: [0.0, 0.0, 10.0, 10.0],
-                uv: [0.0, 0.0, 1.0, 1.0],
-                color: !0,
-                texture: 0,
-                slant: [0.0; 2],
-            };
-            let mut cache =
-                SpaceLayerCache::new(TextureId::MISSING, vk::Format::UNDEFINED, [64, 32]);
-            cache.blit_quads.push(quad);
-            cache.baked = true;
-            hud.space_cache = Some(cache);
-            if on {
-                hud.space.shapes.push(ruthenium_ui::modern::Shape {
-                    rect: quad.rect,
-                    fill: [1.0; 4],
-                    radius: 0.0,
-                    glass: false,
-                    highlight: 0.0,
-                    refraction: 0.0,
-                    bevel: 0.0,
-                    image: None,
-                    ring: 0.0,
-                    paint: None,
-                    clip: ruthenium_ui::Clip::NONE,
-                });
-            }
-            hud.update_space_cache([128, 64], 1.0);
-            assert!(hud.space_cache.as_ref().unwrap().blit_quads.is_empty());
-            assert_eq!(hud.space_live_shapes.len(), usize::from(on));
-        }
-    }
-
-    #[test]
-    fn disjoint_rect_merger_unions_transitively_and_sorts() {
-        let mut rects = vec![
-            [100, 100, 140, 120],
-            [10, 10, 30, 30],
-            [25, 25, 50, 50],
-            [45, 10, 60, 30],
-        ];
-        merge_disjoint_rects(&mut rects);
-        assert_eq!(rects, vec![[10, 10, 60, 50], [100, 100, 140, 120]]);
-        assert_eq!(
-            pad_clamp_rect([0.2, 0.2, 10.1, 10.1], 100, 100),
-            Some([0, 0, 12, 12])
-        );
-        assert_eq!(pad_clamp_rect([100.0, 100.0, 120.0, 120.0], 50, 50), None);
-    }
-
-    const DAY: EyeLight = EyeLight {
-        level: 15,
-        ambient: 0.0,
-    };
-
-    #[test]
-    fn light_is_as_bright_as_the_games_curve_says() {
-        assert_eq!(brightness(0.0, 15), 1.0);
-        assert_eq!(brightness(0.0, 0), 0.0);
-        // 4 of 15: v / (4 - 3v).
-        assert!((brightness(0.0, 4) - 1.0 / 12.0).abs() < 1e-6);
-        // The Nether's ambient light lifts the dark a tenth of the way.
-        assert_eq!(brightness(0.1, 0), 0.1);
-        assert_eq!(brightness(0.1, 15), 1.0);
-    }
-
-    #[test]
-    fn the_vignette_follows_the_light_a_hundredth_a_tick() {
-        let mut v = Vignette {
-            darkness: 1.0,
-            at: None,
-        };
-        // The first frame of a level only notes its tick.
-        v.update(1, 100, DAY);
-        assert_eq!(v.darkness, 1.0);
-        assert_eq!(v.colour(), 0xFFFF_FFFF);
-        // In daylight it fades: a hundredth of what is left with each tick.
-        v.update(1, 101, DAY);
-        assert_eq!(v.darkness, 0.99);
-        assert_eq!(v.colour(), 0xFFFC_FCFC);
-        v.update(1, 103, DAY);
-        assert!((v.darkness - 0.99f32.powi(3)).abs() < 1e-6);
-        // Frames within a tick change nothing.
-        let before = v;
-        v.update(1, 103, DAY);
-        assert_eq!(v, before);
-        // In the dark it comes back, towards what the light there leaves.
-        let night = EyeLight {
-            level: 4,
-            ambient: 0.0,
-        };
-        for tick in 104..2000 {
-            v.update(1, tick, night);
-        }
-        assert!((v.darkness - 11.0 / 12.0).abs() < 1e-4);
-        assert_eq!(v.colour(), 0xFFE9_E9E9);
-        // Another level's ticks are not counted from this one's, and a long pause is not
-        // caught up with for ever.
-        let before = v.darkness;
-        v.update(2, 5000, DAY);
-        assert_eq!(v.darkness, before);
-        v.update(2, 5000 + 1_000_000, DAY);
-        assert!((v.darkness - before * 0.99f32.powi(200)).abs() < 1e-4);
-    }
-
-    /// A tick that took the eyes from a lit block up into a dark one: the vignette
-    /// takes the dark one's light whenever in the tick the frame is drawn, as the game
-    /// reads it at the player's eyes and not at the camera drawn between the ticks.
-    #[test]
-    fn the_vignette_takes_the_light_where_the_tick_left_the_eyes() {
-        use crate::terrain::testing::{self, World};
-        let mut w = World::new(&[(0, 0)]);
-        // Blocks 16 to 31 high: no sky, block light 4 (as the server sends it for a
-        // section with a block in it).
-        w.set(0, 30, 0, testing::stone());
-        w.light(0, 1, 0, 0, 4);
-        w.publish();
-        let mut frame = Frame::new(
-            std::time::Instant::now(),
-            Arc::default(),
-            Arc::from("minecraft:overworld"),
-        );
-        frame.player.old_position = [8.5, 14.0, 8.5];
-        frame.player.position = [8.5, 14.5, 8.5];
-        frame.player.eye_height = 1.62;
-        let light = w.scene.with_terrain(|t| EyeLight::at_eyes(t, &frame, 3));
-        assert_eq!(
-            light,
-            EyeLight {
-                level: 4,
-                ambient: 0.0
-            }
-        );
-        // Where the tick began, the sky's 15 less the 3 it lacks now.
-        frame.player.position = frame.player.old_position;
-        let light = w.scene.with_terrain(|t| EyeLight::at_eyes(t, &frame, 3));
-        assert_eq!(light.level, 12);
-    }
-
-    #[test]
-    fn inventory_preview_matches_survival_and_creative_boxes() {
-        use ruthenium_sim::menu::Kind;
-        use ruthenium_sim::menu::creative::CreativeView;
-        use ruthenium_sim::menu::screen;
-
-        let make = |kind, iw, ih, creative| ContainerView {
-            serial: 0,
-            kind,
-            title: None,
-            image_width: iw,
-            image_height: ih,
-            slots: Vec::new(),
-            stacks: Vec::new(),
-            carried: Stack::empty(),
-            screen: screen::View {
-                left: 0,
-                top: 0,
-                hovered: None,
-                quick_craft: None,
-            },
-            data: Vec::new(),
-            work: None,
-            cooldowns: Vec::new(),
-            creative,
-            station: None,
-            tooltip: None,
-            recipe_book: None,
-        };
-
-        // Survival inventory: 176x166 centered in 480x270 -> left=152, top=52.
-        let inv = make(Kind::Inventory, 176, 166, None);
-        let p = inventory_preview(&inv, 480, 270, (200.5, 90.25)).unwrap();
-        assert_eq!(p.rect, [152 + 26, 52 + 8, 152 + 75, 52 + 78]);
-        assert_eq!(p.size, 30.0);
-        assert_eq!(p.y_offset, 0.0625);
-        assert_eq!(p.mouse, (200.5, 90.25));
-
-        // Creative survival inventory tab: 195x136 centered in 480x270 -> left=142, top=67.
-        let tab = |inventory_tab| {
-            Arc::new(CreativeView {
-                tabs: Vec::new(),
-                selected: None,
-                background: String::new(),
-                title: None,
-                search: None,
-                scroller: None,
-                inventory_tab,
-            })
-        };
-        let creative_inv = make(Kind::Creative, 195, 136, Some(tab(true)));
-        let p = inventory_preview(&creative_inv, 480, 270, (220.0, 95.0)).unwrap();
-        assert_eq!(p.rect, [142 + 73, 67 + 6, 142 + 105, 67 + 49]);
-        assert_eq!(p.size, 20.0);
-        assert_eq!(p.y_offset, 0.0625);
-
-        // Other creative tabs and other container kinds have no player preview.
-        let creative_other = make(Kind::Creative, 195, 136, Some(tab(false)));
-        assert_eq!(
-            inventory_preview(&creative_other, 480, 270, (0.0, 0.0)),
-            None
-        );
-        let chest = make(Kind::Chest(3), 176, 168, None);
-        assert_eq!(inventory_preview(&chest, 480, 270, (0.0, 0.0)), None);
-    }
-
-    /// `EnchantmentScreen.extractBook`: the box at 14, 14 of the window, 38 by 31, and
-    /// the book between the screen's last two ticks.
-    #[test]
-    fn the_enchanting_tables_book_is_in_its_box() {
-        use ruthenium_sim::menu::{Kind, screen};
-        use ruthenium_sim::session::{EnchantBook, StationView};
-
-        let view = |kind, station| ContainerView {
-            serial: 0,
-            kind,
-            title: None,
-            image_width: 176,
-            image_height: 166,
-            slots: Vec::new(),
-            stacks: Vec::new(),
-            carried: Stack::empty(),
-            screen: screen::View {
-                left: 0,
-                top: 0,
-                hovered: None,
-                quick_craft: None,
-            },
-            data: Vec::new(),
-            work: None,
-            cooldowns: Vec::new(),
-            creative: None,
-            station,
-            tooltip: None,
-            recipe_book: None,
-        };
-        let station = StationView {
-            book: EnchantBook {
-                flip: 1.5,
-                o_flip: 1.0,
-                open: 0.6,
-                o_open: 0.4,
-                ..EnchantBook::default()
-            },
-            ..StationView::default()
-        };
-        // 176 by 166 in 480 by 270: the window's corner is at 152, 52.
-        let table = view(Kind::Enchantment, Some(station.clone()));
-        let (rect, (open, flip)) = gui_book(&table, 480, 270, 0.25).unwrap();
-        assert_eq!(rect, [166, 66, 204, 97]);
-        assert!((open - 0.45).abs() < 1e-6 && (flip - 1.125).abs() < 1e-6);
-        // Only the enchanting table's screen has one, and only with its state.
-        assert_eq!(
-            gui_book(&view(Kind::Enchantment, None), 480, 270, 0.0),
-            None
-        );
-        assert_eq!(
-            gui_book(&view(Kind::Lectern, Some(station)), 480, 270, 0.0),
-            None
-        );
-    }
-
-    #[test]
-    fn mount_and_smithing_screens_draw_their_entities_in_vanillas_boxes() {
-        use ruthenium_sim::menu::Kind;
-        use ruthenium_sim::menu::mount::{Mount, MountState};
-        use ruthenium_sim::menu::screen;
-        use ruthenium_sim::menu::work::Station;
-
-        let make = |kind, stacks| ContainerView {
-            serial: 0,
-            kind,
-            title: None,
-            image_width: 176,
-            image_height: 166,
-            slots: Vec::new(),
-            stacks,
-            carried: Stack::empty(),
-            screen: screen::View {
-                left: 0,
-                top: 0,
-                hovered: None,
-                quick_craft: None,
-            },
-            data: Vec::new(),
-            work: None,
-            cooldowns: Vec::new(),
-            creative: None,
-            station: None,
-            tooltip: None,
-            recipe_book: None,
-        };
-        let state = MountState {
-            alive: true,
-            baby: false,
-            tamed: true,
-        };
-        let mut horse = Mount::new("minecraft:horse", 70, 0, state, &Default::default()).unwrap();
-        // 176x166 centred in 480x270: left 152, top 52. The pointer is taken whole.
-        let mount = make(Kind::Mount(horse), Vec::new());
-        assert_eq!(gui_entity_preview(&mount, 480, 270, (10.0, 10.0)), None);
-        horse.entity_id = Some(42);
-        let mount = make(Kind::Mount(horse), Vec::new());
-        assert_eq!(
-            gui_entity_preview(&mount, 480, 270, (200.75, 90.5)),
-            Some(GuiEntityPreview::Mount {
-                entity_id: 42,
-                preview: InventoryPreview {
-                    rect: [152 + 26, 52 + 18, 152 + 78, 52 + 70],
-                    size: 17.0,
-                    y_offset: 0.25,
-                    mouse: (200.0, 90.0),
-                },
-            })
-        );
-        // The result is the fourth slot's stack (marked by its count here).
-        let mut stacks = vec![Stack::empty(); 4];
-        stacks[3].count = 7;
-        let smithing = make(Kind::Station(Station::Smithing), stacks.clone());
-        assert_eq!(
-            gui_entity_preview(&smithing, 480, 270, (0.0, 0.0)),
-            Some(GuiEntityPreview::Stand {
-                rect: [152 + 121, 52 + 20, 152 + 161, 52 + 80],
-                result: &stacks[3],
-            })
-        );
-        // Other screens draw none.
-        let anvil = make(Kind::Station(Station::Anvil), stacks);
-        assert_eq!(gui_entity_preview(&anvil, 480, 270, (0.0, 0.0)), None);
-        let inventory = make(Kind::Inventory, Vec::new());
-        assert_eq!(gui_entity_preview(&inventory, 480, 270, (0.0, 0.0)), None);
-    }
-
-    #[test]
-    fn vignette_tile_grid_skips_zero_interior_and_respects_halo() {
-        // 256x256 vignette: outer 16-texel ring has RGB=128, interior is 0.
-        let mut rgba = vec![0u8; 256 * 256 * 4];
-        for y in 0..256 {
-            for x in 0..256 {
-                let border = !(16..240).contains(&x) || !(16..240).contains(&y);
-                if border {
-                    let at = (y * 256 + x) * 4;
-                    rgba[at] = 128;
-                    rgba[at + 1] = 128;
-                    rgba[at + 2] = 128;
-                    rgba[at + 3] = 255;
-                }
-            }
-        }
-        let image = SkyImage {
-            width: 256,
-            height: 256,
-            rgba,
-        };
-        let tiles = vignette_tile_maxima(&image);
-        // Deep interior cells must be 0; outer 4 cells (16 texels) + 1 bilinear halo cell must be 128.
-        let mid = VIGNETTE_GRID / 2;
-        assert_eq!(tiles[mid * VIGNETTE_GRID + mid], 0);
-        assert_eq!(tiles[0], 128);
-        assert_eq!(tiles[4 * VIGNETTE_GRID + 4], 128);
-        assert_eq!(tiles[5 * VIGNETTE_GRID + 5], 0);
-        let mut quads = Vec::new();
-        build_vignette_quads(&tiles, 640.0, 360.0, 3, 0xFFFF_FFFF, 7, &mut quads);
-        // Empty interior spans 54x54 cells (>65% of area), emitted as 4 border quads.
-        assert_eq!(quads.len(), 4);
-        let covered_area: f32 = quads
-            .iter()
-            .map(|q| (q.rect[2] - q.rect[0]) * (q.rect[3] - q.rect[1]))
-            .sum();
-        assert!(covered_area < 640.0 * 360.0 * 0.40);
-        // Every quad edge in physical pixels (scale=3 -> 1920x1080) is even-pixel aligned
-        // and matches its linear UV `px / px_size`.
-        for q in &quads {
-            for (c, span) in [
-                (q.rect[0] * 3.0, 1920.0),
-                (q.rect[2] * 3.0, 1920.0),
-                (q.rect[1] * 3.0, 1080.0),
-                (q.rect[3] * 3.0, 1080.0),
-            ] {
-                let rounded = c.round();
-                assert!((c - rounded).abs() < 1e-3, "non-integer pixel edge {c}");
-                assert_eq!(rounded as u32 % 2, 0, "odd pixel edge {rounded}");
-                assert!((0.0..=span).contains(&rounded));
-            }
-            assert!((q.uv[0] - q.rect[0] / 640.0).abs() < 1e-6);
-            assert!((q.uv[1] - q.rect[1] / 360.0).abs() < 1e-6);
-            assert!((q.uv[2] - q.rect[2] / 640.0).abs() < 1e-6);
-            assert!((q.uv[3] - q.rect[3] / 360.0).abs() < 1e-6);
-        }
-        // Full coverage at 0..width / 0..height when all tiles are active.
-        let full = [255u8; VIGNETTE_GRID * VIGNETTE_GRID];
-        build_vignette_quads(&full, 640.0, 360.0, 3, 0xFFFF_FFFF, 7, &mut quads);
-        assert_eq!(quads.len(), 1);
-        assert_eq!(quads[0].rect, [0.0, 0.0, 640.0, 360.0]);
-        assert_eq!(quads[0].uv, [0.0, 0.0, 1.0, 1.0]);
-        // Zero darkness emits nothing.
-        build_vignette_quads(&tiles, 640.0, 360.0, 3, 0xFF00_0000, 7, &mut quads);
-        assert!(quads.is_empty());
-    }
-
-    #[test]
-    fn vignette_needs_light_only_when_tick_advances_in_same_epoch() {
-        let mut v = Vignette {
-            darkness: 1.0,
-            at: None,
-        };
-        // First frame of a level discards light (elapsed == 0).
-        assert!(!v.needs_light(1, 100));
-        v.update(1, 100, DAY);
-        // Sub-tick frames of the same tick discard light.
-        assert!(!v.needs_light(1, 100));
-        // Next tick consumes light.
-        assert!(v.needs_light(1, 101));
-        v.update(1, 101, DAY);
-        assert!(!v.needs_light(1, 101));
-        // Epoch change resets elapsed to 0, discarding light.
-        assert!(!v.needs_light(2, 200));
-    }
-
-    #[test]
-    fn packed_quads_coalesces_non_overlapping_runs_and_merges_adjacent_chat_fills() {
-        let flat = |x0: f32, y0: f32, x1: f32, y1: f32, color: u32| Quad {
-            rect: [x0, y0, x1, y1],
-            uv: [0.0; 4],
-            color,
-            texture: NO_TEXTURE,
-            slant: [0.0; 2],
-        };
-        let tex = |x0: f32, y0: f32, x1: f32, y1: f32, texture: u32| Quad {
-            rect: [x0, y0, x1, y1],
-            uv: [0.0, 0.0, 1.0, 1.0],
-            color: 0xFFFF_FFFF,
-            texture,
-            slant: [0.0; 2],
-        };
-        // Lobby-like layout: gui atlas at bottom/top, bossbar text at top, sidebar bg+text on
-        // right, 5 stacked chat bg lines + chat text at bottom-left, plus a zero-alpha flat quad.
-        let mut quads = vec![
-            tex(200.0, 300.0, 290.0, 310.0, 10), // hearts (gui atlas)
-            tex(220.0, 12.0, 400.0, 17.0, 10),   // bossbar (gui atlas)
-            tex(260.0, 3.0, 360.0, 11.0, 20),    // bossbar text (font page)
-            flat(500.0, 100.0, 600.0, 110.0, 0x6600_0000), // sidebar title bg
-            flat(500.0, 110.0, 600.0, 200.0, 0x4C00_0000), // sidebar body bg
-            tex(504.0, 101.0, 580.0, 109.0, 20), // sidebar title text
-            tex(504.0, 112.0, 590.0, 120.0, 20), // sidebar row text
-        ];
-        // 5 vertically-adjacent chat background fills with identical colour (bottom-left).
-        for row in 0..5 {
-            let y0 = 200.0 + row as f32 * 9.0;
-            quads.push(flat(0.0, y0, 332.0, y0 + 9.0, 0x7F00_0000));
-        }
-        // Zero-alpha flat quad should be dropped.
-        quads.push(flat(0.0, 245.0, 332.0, 254.0, 0x0000_0000));
-        // Chat text over the chat backgrounds.
-        quads.push(tex(4.0, 201.0, 200.0, 209.0, 20));
-        quads.push(tex(4.0, 210.0, 200.0, 218.0, 20));
-
-        let mut packed = PackedQuads::default();
-        packed.pack(&quads, |t, _| t == 10 || t == 20);
-
-        // Coalesces to 3 runs: flat bg (3: 2 sidebar + 1 merged chat), font (5), gui_atlas (2),
-        // with flat bg strictly preceding font text (and zero-alpha quad dropped).
-        assert_eq!(packed.runs.len(), 3, "runs: {:?}", packed.runs);
-        let flat_pos = packed
-            .runs
-            .iter()
-            .position(|r| r.texture.is_none() && !r.opaque)
-            .expect("flat bg run");
-        let font_pos = packed
-            .runs
-            .iter()
-            .position(|r| r.texture == Some(20) && r.opaque)
-            .expect("font run");
-        let atlas_pos = packed
-            .runs
-            .iter()
-            .position(|r| r.texture == Some(10) && r.opaque)
-            .expect("atlas run");
-        assert!(flat_pos < font_pos, "chat/sidebar bg must precede text");
-        assert_eq!(packed.runs[flat_pos].count, 3);
-        assert_eq!(packed.runs[font_pos].count, 5);
-        assert_eq!(packed.runs[atlas_pos].count, 2);
-        assert_eq!(packed.count, 10);
-    }
-
-    #[test]
-    fn packed_quads_preserves_exact_order_for_all_overlapping_quad_pairs() {
-        let mut seed = 0x1234_5678_9ABC_DEF0u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let mut quads = Vec::new();
-        for idx in 0..80u32 {
-            let kind = next() % 5;
-            let x0 = (next() % 120) as f32;
-            let y0 = (next() % 120) as f32;
-            let w = 8.0 + (next() % 40) as f32;
-            let h = 8.0 + (next() % 40) as f32;
-            let (texture, color, slant) = match kind {
-                // Distinct colours so flat merging doesn't combine tagged quads in this order test.
-                0 => (NO_TEXTURE, 0x8000_0000 | (idx + 1), [0.0; 2]),
-                1 => (NO_TEXTURE, 0xFF00_0000 | (idx + 1), [0.0; 2]),
-                2 => (10, 0xFF00_0000 | (idx + 1), [0.0; 2]),
-                3 => (20, 0xFF00_0000 | (idx + 1), [2.0, -1.0]),
-                _ => (20, 0x8000_0000 | (idx + 1), [0.0; 2]),
-            };
-            quads.push(Quad {
-                rect: [x0, y0, x0 + w, y0 + h],
-                uv: [0.0, 0.0, 1.0, 1.0],
-                color,
-                texture,
-                slant,
-            });
-        }
-        let mut packed = PackedQuads::default();
-        packed.pack(&quads, |t, _| t == 10 || t == 20);
-        assert_eq!(packed.count as usize, quads.len());
-
-        // Recover emitted quad order via unique low-24-bit colour IDs (stored at byte offset 32).
-        let stride = gui::QUAD_BYTES as usize;
-        let mut pos_of = vec![usize::MAX; quads.len()];
-        for emit_pos in 0..packed.count as usize {
-            let off = emit_pos * stride;
-            let argb = u32::from_ne_bytes(packed.bytes[off + 32..off + 36].try_into().unwrap());
-            let id = (argb & 0x00FF_FFFF) as usize - 1;
-            assert_eq!(pos_of[id], usize::MAX, "duplicate quad {id}");
-            pos_of[id] = emit_pos;
-        }
-        for i in 0..quads.len() {
-            let ai = quad_aabb(&quads[i]);
-            for j in (i + 1)..quads.len() {
-                if aabb_overlaps(ai, quad_aabb(&quads[j])) {
-                    assert!(
-                        pos_of[i] < pos_of[j],
-                        "overlapping quads {i} and {j} inverted: {} vs {}",
-                        pos_of[i],
-                        pos_of[j]
-                    );
-                }
-            }
-        }
-    }
-}
-
 /// What of the HUD a draw puts down. Under a dialog vanilla draws the HUD, blurs it with
 /// the world, then draws the dialog's screen (`GuiRenderer`'s "GUI before blur" and "GUI
 /// after blur").
@@ -4653,6 +3981,678 @@ impl Hud {
             self.stats.glyphs += stats.glyphs;
         } else {
             self.stats = stats;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing laid out is left naming the menus' glyph texture, which may be gone by the
+    /// next frame that looks.
+    #[test]
+    fn a_cleared_space_layer_names_no_texture() {
+        let mut layer = SpaceLayer {
+            atlas: Some(TextureId::MISSING),
+            ..SpaceLayer::default()
+        };
+        layer.clear();
+        assert!(layer.atlas.is_none());
+    }
+
+    /// Modules that mark or show something now and then keep the HUD from being drawn again
+    /// as it was only while they do.
+    #[test]
+    fn only_what_moves_has_the_hud_laid_out_again() {
+        use ruthenium_sim::hud_text::{Overlay, Title};
+        use ruthenium_ui::hud::{HitMarkerStyle, SaturationStyle};
+        let mut frame = Frame::new(Instant::now(), Arc::default(), Arc::from("x"));
+        let mut params = HudParams {
+            gui_scale: 0,
+            force_unicode: false,
+            options: HudOptions::default(),
+            vignette: true,
+            millis: 0,
+            now: Instant::now(),
+        };
+        let moving = |frame: &Frame, params: &HudParams| {
+            let mut out = Vec::new();
+            moving_parts(frame, 0.5, params, &HudHealth::default(), |r| out.push(r));
+            out
+        };
+        params.options.hit_marker = Some(HitMarkerStyle::default());
+        params.options.saturation = Some(SaturationStyle {
+            rim: true,
+            held_food: true,
+            colour: 0xFFFF_AA00,
+        });
+        assert_eq!(moving(&frame, &params), []);
+        // A hit marked, and its mark gone again (6 ticks).
+        frame.hud.ticks = 100;
+        frame.hud.hits.last = Some(ruthenium_sim::hits::Landed {
+            tick: 98,
+            target: 1,
+            killed: false,
+        });
+        assert_eq!(moving(&frame, &params), [LaidOut::HitMarker]);
+        frame.hud.ticks = 104;
+        assert_eq!(moving(&frame, &params), []);
+        // The action bar, whole and then fading, or in the colours of a song.
+        let text = Arc::new(ruthenium_protocol::nbt::Tag::String("bar".into()));
+        let bar = |time, animated| {
+            Some(Overlay {
+                text: text.clone(),
+                time,
+                animated,
+            })
+        };
+        frame.hud.texts.overlay = bar(60, false);
+        assert_eq!(moving(&frame, &params), []);
+        frame.hud.texts.overlay = bar(20, false);
+        assert_eq!(moving(&frame, &params), [LaidOut::ActionBar]);
+        frame.hud.texts.overlay = bar(60, true);
+        assert_eq!(moving(&frame, &params), [LaidOut::ActionBar]);
+        frame.hud.texts.overlay = None;
+        // A title fading in, there, and fading out.
+        for (time, fades) in [(95, true), (90, false), (21, false), (20, true)] {
+            frame.hud.texts.title = Some(Title {
+                title: text.clone(),
+                subtitle: None,
+                time,
+                fade_in: 10,
+                stay: 70,
+                fade_out: 20,
+            });
+            let expected: &[LaidOut] = if fades { &[LaidOut::Title] } else { &[] };
+            assert_eq!(moving(&frame, &params), expected, "{time}");
+        }
+    }
+
+    fn hud() -> Hud {
+        let atlas = Atlas {
+            def: ruthenium_assets::atlas::ATLASES[0],
+            width: 0,
+            height: 0,
+            max_level: 0,
+            levels: Vec::new(),
+            sprites: Default::default(),
+            animated: Vec::new(),
+            warnings: Vec::new(),
+        };
+        Hud::new(atlas, None, Vec::new())
+    }
+
+    /// Of the screens' pictures those shown long ago go, oldest first, and are wanted again
+    /// when their screen next opens; the last few stay.
+    #[test]
+    fn screens_not_shown_lately_give_up_their_pictures() {
+        let resources = std::sync::Arc::new(ruthenium_assets::Resources::new(Vec::new()));
+        let mut hud = hud().with_resources(Some(resources));
+        hud.containers = (0..8u64)
+            .map(|i| ContainerPicture {
+                name: i.to_string(),
+                texture: TextureId::MISSING,
+                used: std::cell::Cell::new(i),
+            })
+            .collect();
+        hud.now = crate::UNUSED_FRAMES + 1;
+        assert_eq!(hud.take_unused_containers().len(), 2);
+        assert!(hud.containers.iter().all(|c| c.used.get() >= 2));
+        hud.now += 100;
+        assert_eq!(hud.take_unused_containers().len(), 2);
+        assert_eq!(hud.containers.len(), CONTAINERS_KEPT);
+    }
+
+    /// The space look switched off, then the window resized: what was drawn for the old
+    /// size is not laid over the new one, nor when the look is on again before its target
+    /// is made anew.
+    #[test]
+    fn a_space_layer_of_another_size_shows_nothing() {
+        for on in [false, true] {
+            let mut hud = hud();
+            let quad = Quad {
+                rect: [0.0, 0.0, 10.0, 10.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: !0,
+                texture: 0,
+                slant: [0.0; 2],
+            };
+            let mut cache =
+                SpaceLayerCache::new(TextureId::MISSING, vk::Format::UNDEFINED, [64, 32]);
+            cache.blit_quads.push(quad);
+            cache.baked = true;
+            hud.space_cache = Some(cache);
+            if on {
+                hud.space.shapes.push(ruthenium_ui::modern::Shape {
+                    rect: quad.rect,
+                    fill: [1.0; 4],
+                    radius: 0.0,
+                    glass: false,
+                    highlight: 0.0,
+                    refraction: 0.0,
+                    bevel: 0.0,
+                    image: None,
+                    ring: 0.0,
+                    paint: None,
+                    clip: ruthenium_ui::Clip::NONE,
+                });
+            }
+            hud.update_space_cache([128, 64], 1.0);
+            assert!(hud.space_cache.as_ref().unwrap().blit_quads.is_empty());
+            assert_eq!(hud.space_live_shapes.len(), usize::from(on));
+        }
+    }
+
+    #[test]
+    fn disjoint_rect_merger_unions_transitively_and_sorts() {
+        let mut rects = vec![
+            [100, 100, 140, 120],
+            [10, 10, 30, 30],
+            [25, 25, 50, 50],
+            [45, 10, 60, 30],
+        ];
+        merge_disjoint_rects(&mut rects);
+        assert_eq!(rects, vec![[10, 10, 60, 50], [100, 100, 140, 120]]);
+        assert_eq!(
+            pad_clamp_rect([0.2, 0.2, 10.1, 10.1], 100, 100),
+            Some([0, 0, 12, 12])
+        );
+        assert_eq!(pad_clamp_rect([100.0, 100.0, 120.0, 120.0], 50, 50), None);
+    }
+
+    const DAY: EyeLight = EyeLight {
+        level: 15,
+        ambient: 0.0,
+    };
+
+    #[test]
+    fn light_is_as_bright_as_the_games_curve_says() {
+        assert_eq!(brightness(0.0, 15), 1.0);
+        assert_eq!(brightness(0.0, 0), 0.0);
+        // 4 of 15: v / (4 - 3v).
+        assert!((brightness(0.0, 4) - 1.0 / 12.0).abs() < 1e-6);
+        // The Nether's ambient light lifts the dark a tenth of the way.
+        assert_eq!(brightness(0.1, 0), 0.1);
+        assert_eq!(brightness(0.1, 15), 1.0);
+    }
+
+    #[test]
+    fn the_vignette_follows_the_light_a_hundredth_a_tick() {
+        let mut v = Vignette {
+            darkness: 1.0,
+            at: None,
+        };
+        // The first frame of a level only notes its tick.
+        v.update(1, 100, DAY);
+        assert_eq!(v.darkness, 1.0);
+        assert_eq!(v.colour(), 0xFFFF_FFFF);
+        // In daylight it fades: a hundredth of what is left with each tick.
+        v.update(1, 101, DAY);
+        assert_eq!(v.darkness, 0.99);
+        assert_eq!(v.colour(), 0xFFFC_FCFC);
+        v.update(1, 103, DAY);
+        assert!((v.darkness - 0.99f32.powi(3)).abs() < 1e-6);
+        // Frames within a tick change nothing.
+        let before = v;
+        v.update(1, 103, DAY);
+        assert_eq!(v, before);
+        // In the dark it comes back, towards what the light there leaves.
+        let night = EyeLight {
+            level: 4,
+            ambient: 0.0,
+        };
+        for tick in 104..2000 {
+            v.update(1, tick, night);
+        }
+        assert!((v.darkness - 11.0 / 12.0).abs() < 1e-4);
+        assert_eq!(v.colour(), 0xFFE9_E9E9);
+        // Another level's ticks are not counted from this one's, and a long pause is not
+        // caught up with for ever.
+        let before = v.darkness;
+        v.update(2, 5000, DAY);
+        assert_eq!(v.darkness, before);
+        v.update(2, 5000 + 1_000_000, DAY);
+        assert!((v.darkness - before * 0.99f32.powi(200)).abs() < 1e-4);
+    }
+
+    /// A tick that took the eyes from a lit block up into a dark one: the vignette
+    /// takes the dark one's light whenever in the tick the frame is drawn, as the game
+    /// reads it at the player's eyes and not at the camera drawn between the ticks.
+    #[test]
+    fn the_vignette_takes_the_light_where_the_tick_left_the_eyes() {
+        use crate::terrain::testing::{self, World};
+        let mut w = World::new(&[(0, 0)]);
+        // Blocks 16 to 31 high: no sky, block light 4 (as the server sends it for a
+        // section with a block in it).
+        w.set(0, 30, 0, testing::stone());
+        w.light(0, 1, 0, 0, 4);
+        w.publish();
+        let mut frame = Frame::new(
+            std::time::Instant::now(),
+            Arc::default(),
+            Arc::from("minecraft:overworld"),
+        );
+        frame.player.old_position = [8.5, 14.0, 8.5];
+        frame.player.position = [8.5, 14.5, 8.5];
+        frame.player.eye_height = 1.62;
+        let light = w.scene.with_terrain(|t| EyeLight::at_eyes(t, &frame, 3));
+        assert_eq!(
+            light,
+            EyeLight {
+                level: 4,
+                ambient: 0.0
+            }
+        );
+        // Where the tick began, the sky's 15 less the 3 it lacks now.
+        frame.player.position = frame.player.old_position;
+        let light = w.scene.with_terrain(|t| EyeLight::at_eyes(t, &frame, 3));
+        assert_eq!(light.level, 12);
+    }
+
+    #[test]
+    fn inventory_preview_matches_survival_and_creative_boxes() {
+        use ruthenium_sim::menu::Kind;
+        use ruthenium_sim::menu::creative::CreativeView;
+        use ruthenium_sim::menu::screen;
+
+        let make = |kind, iw, ih, creative| ContainerView {
+            serial: 0,
+            kind,
+            title: None,
+            image_width: iw,
+            image_height: ih,
+            slots: Vec::new(),
+            stacks: Vec::new(),
+            carried: Stack::empty(),
+            screen: screen::View {
+                left: 0,
+                top: 0,
+                hovered: None,
+                quick_craft: None,
+            },
+            data: Vec::new(),
+            work: None,
+            cooldowns: Vec::new(),
+            creative,
+            station: None,
+            tooltip: None,
+            recipe_book: None,
+        };
+
+        // Survival inventory: 176x166 centered in 480x270 -> left=152, top=52.
+        let inv = make(Kind::Inventory, 176, 166, None);
+        let p = inventory_preview(&inv, 480, 270, (200.5, 90.25)).unwrap();
+        assert_eq!(p.rect, [152 + 26, 52 + 8, 152 + 75, 52 + 78]);
+        assert_eq!(p.size, 30.0);
+        assert_eq!(p.y_offset, 0.0625);
+        assert_eq!(p.mouse, (200.5, 90.25));
+
+        // Creative survival inventory tab: 195x136 centered in 480x270 -> left=142, top=67.
+        let tab = |inventory_tab| {
+            Arc::new(CreativeView {
+                tabs: Vec::new(),
+                selected: None,
+                background: String::new(),
+                title: None,
+                search: None,
+                scroller: None,
+                inventory_tab,
+            })
+        };
+        let creative_inv = make(Kind::Creative, 195, 136, Some(tab(true)));
+        let p = inventory_preview(&creative_inv, 480, 270, (220.0, 95.0)).unwrap();
+        assert_eq!(p.rect, [142 + 73, 67 + 6, 142 + 105, 67 + 49]);
+        assert_eq!(p.size, 20.0);
+        assert_eq!(p.y_offset, 0.0625);
+
+        // Other creative tabs and other container kinds have no player preview.
+        let creative_other = make(Kind::Creative, 195, 136, Some(tab(false)));
+        assert_eq!(
+            inventory_preview(&creative_other, 480, 270, (0.0, 0.0)),
+            None
+        );
+        let chest = make(Kind::Chest(3), 176, 168, None);
+        assert_eq!(inventory_preview(&chest, 480, 270, (0.0, 0.0)), None);
+    }
+
+    /// `EnchantmentScreen.extractBook`: the box at 14, 14 of the window, 38 by 31, and
+    /// the book between the screen's last two ticks.
+    #[test]
+    fn the_enchanting_tables_book_is_in_its_box() {
+        use ruthenium_sim::menu::{Kind, screen};
+        use ruthenium_sim::session::{EnchantBook, StationView};
+
+        let view = |kind, station| ContainerView {
+            serial: 0,
+            kind,
+            title: None,
+            image_width: 176,
+            image_height: 166,
+            slots: Vec::new(),
+            stacks: Vec::new(),
+            carried: Stack::empty(),
+            screen: screen::View {
+                left: 0,
+                top: 0,
+                hovered: None,
+                quick_craft: None,
+            },
+            data: Vec::new(),
+            work: None,
+            cooldowns: Vec::new(),
+            creative: None,
+            station,
+            tooltip: None,
+            recipe_book: None,
+        };
+        let station = StationView {
+            book: EnchantBook {
+                flip: 1.5,
+                o_flip: 1.0,
+                open: 0.6,
+                o_open: 0.4,
+                ..EnchantBook::default()
+            },
+            ..StationView::default()
+        };
+        // 176 by 166 in 480 by 270: the window's corner is at 152, 52.
+        let table = view(Kind::Enchantment, Some(station.clone()));
+        let (rect, (open, flip)) = gui_book(&table, 480, 270, 0.25).unwrap();
+        assert_eq!(rect, [166, 66, 204, 97]);
+        assert!((open - 0.45).abs() < 1e-6 && (flip - 1.125).abs() < 1e-6);
+        // Only the enchanting table's screen has one, and only with its state.
+        assert_eq!(
+            gui_book(&view(Kind::Enchantment, None), 480, 270, 0.0),
+            None
+        );
+        assert_eq!(
+            gui_book(&view(Kind::Lectern, Some(station)), 480, 270, 0.0),
+            None
+        );
+    }
+
+    #[test]
+    fn mount_and_smithing_screens_draw_their_entities_in_vanillas_boxes() {
+        use ruthenium_sim::menu::Kind;
+        use ruthenium_sim::menu::mount::{Mount, MountState};
+        use ruthenium_sim::menu::screen;
+        use ruthenium_sim::menu::work::Station;
+
+        let make = |kind, stacks| ContainerView {
+            serial: 0,
+            kind,
+            title: None,
+            image_width: 176,
+            image_height: 166,
+            slots: Vec::new(),
+            stacks,
+            carried: Stack::empty(),
+            screen: screen::View {
+                left: 0,
+                top: 0,
+                hovered: None,
+                quick_craft: None,
+            },
+            data: Vec::new(),
+            work: None,
+            cooldowns: Vec::new(),
+            creative: None,
+            station: None,
+            tooltip: None,
+            recipe_book: None,
+        };
+        let state = MountState {
+            alive: true,
+            baby: false,
+            tamed: true,
+        };
+        let mut horse = Mount::new("minecraft:horse", 70, 0, state, &Default::default()).unwrap();
+        // 176x166 centred in 480x270: left 152, top 52. The pointer is taken whole.
+        let mount = make(Kind::Mount(horse), Vec::new());
+        assert_eq!(gui_entity_preview(&mount, 480, 270, (10.0, 10.0)), None);
+        horse.entity_id = Some(42);
+        let mount = make(Kind::Mount(horse), Vec::new());
+        assert_eq!(
+            gui_entity_preview(&mount, 480, 270, (200.75, 90.5)),
+            Some(GuiEntityPreview::Mount {
+                entity_id: 42,
+                preview: InventoryPreview {
+                    rect: [152 + 26, 52 + 18, 152 + 78, 52 + 70],
+                    size: 17.0,
+                    y_offset: 0.25,
+                    mouse: (200.0, 90.0),
+                },
+            })
+        );
+        // The result is the fourth slot's stack (marked by its count here).
+        let mut stacks = vec![Stack::empty(); 4];
+        stacks[3].count = 7;
+        let smithing = make(Kind::Station(Station::Smithing), stacks.clone());
+        assert_eq!(
+            gui_entity_preview(&smithing, 480, 270, (0.0, 0.0)),
+            Some(GuiEntityPreview::Stand {
+                rect: [152 + 121, 52 + 20, 152 + 161, 52 + 80],
+                result: &stacks[3],
+            })
+        );
+        // Other screens draw none.
+        let anvil = make(Kind::Station(Station::Anvil), stacks);
+        assert_eq!(gui_entity_preview(&anvil, 480, 270, (0.0, 0.0)), None);
+        let inventory = make(Kind::Inventory, Vec::new());
+        assert_eq!(gui_entity_preview(&inventory, 480, 270, (0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn vignette_tile_grid_skips_zero_interior_and_respects_halo() {
+        // 256x256 vignette: outer 16-texel ring has RGB=128, interior is 0.
+        let mut rgba = vec![0u8; 256 * 256 * 4];
+        for y in 0..256 {
+            for x in 0..256 {
+                let border = !(16..240).contains(&x) || !(16..240).contains(&y);
+                if border {
+                    let at = (y * 256 + x) * 4;
+                    rgba[at] = 128;
+                    rgba[at + 1] = 128;
+                    rgba[at + 2] = 128;
+                    rgba[at + 3] = 255;
+                }
+            }
+        }
+        let image = SkyImage {
+            width: 256,
+            height: 256,
+            rgba,
+        };
+        let tiles = vignette_tile_maxima(&image);
+        // Deep interior cells must be 0; outer 4 cells (16 texels) + 1 bilinear halo cell must be 128.
+        let mid = VIGNETTE_GRID / 2;
+        assert_eq!(tiles[mid * VIGNETTE_GRID + mid], 0);
+        assert_eq!(tiles[0], 128);
+        assert_eq!(tiles[4 * VIGNETTE_GRID + 4], 128);
+        assert_eq!(tiles[5 * VIGNETTE_GRID + 5], 0);
+        let mut quads = Vec::new();
+        build_vignette_quads(&tiles, 640.0, 360.0, 3, 0xFFFF_FFFF, 7, &mut quads);
+        // Empty interior spans 54x54 cells (>65% of area), emitted as 4 border quads.
+        assert_eq!(quads.len(), 4);
+        let covered_area: f32 = quads
+            .iter()
+            .map(|q| (q.rect[2] - q.rect[0]) * (q.rect[3] - q.rect[1]))
+            .sum();
+        assert!(covered_area < 640.0 * 360.0 * 0.40);
+        // Every quad edge in physical pixels (scale=3 -> 1920x1080) is even-pixel aligned
+        // and matches its linear UV `px / px_size`.
+        for q in &quads {
+            for (c, span) in [
+                (q.rect[0] * 3.0, 1920.0),
+                (q.rect[2] * 3.0, 1920.0),
+                (q.rect[1] * 3.0, 1080.0),
+                (q.rect[3] * 3.0, 1080.0),
+            ] {
+                let rounded = c.round();
+                assert!((c - rounded).abs() < 1e-3, "non-integer pixel edge {c}");
+                assert_eq!(rounded as u32 % 2, 0, "odd pixel edge {rounded}");
+                assert!((0.0..=span).contains(&rounded));
+            }
+            assert!((q.uv[0] - q.rect[0] / 640.0).abs() < 1e-6);
+            assert!((q.uv[1] - q.rect[1] / 360.0).abs() < 1e-6);
+            assert!((q.uv[2] - q.rect[2] / 640.0).abs() < 1e-6);
+            assert!((q.uv[3] - q.rect[3] / 360.0).abs() < 1e-6);
+        }
+        // Full coverage at 0..width / 0..height when all tiles are active.
+        let full = [255u8; VIGNETTE_GRID * VIGNETTE_GRID];
+        build_vignette_quads(&full, 640.0, 360.0, 3, 0xFFFF_FFFF, 7, &mut quads);
+        assert_eq!(quads.len(), 1);
+        assert_eq!(quads[0].rect, [0.0, 0.0, 640.0, 360.0]);
+        assert_eq!(quads[0].uv, [0.0, 0.0, 1.0, 1.0]);
+        // Zero darkness emits nothing.
+        build_vignette_quads(&tiles, 640.0, 360.0, 3, 0xFF00_0000, 7, &mut quads);
+        assert!(quads.is_empty());
+    }
+
+    #[test]
+    fn vignette_needs_light_only_when_tick_advances_in_same_epoch() {
+        let mut v = Vignette {
+            darkness: 1.0,
+            at: None,
+        };
+        // First frame of a level discards light (elapsed == 0).
+        assert!(!v.needs_light(1, 100));
+        v.update(1, 100, DAY);
+        // Sub-tick frames of the same tick discard light.
+        assert!(!v.needs_light(1, 100));
+        // Next tick consumes light.
+        assert!(v.needs_light(1, 101));
+        v.update(1, 101, DAY);
+        assert!(!v.needs_light(1, 101));
+        // Epoch change resets elapsed to 0, discarding light.
+        assert!(!v.needs_light(2, 200));
+    }
+
+    #[test]
+    fn packed_quads_coalesces_non_overlapping_runs_and_merges_adjacent_chat_fills() {
+        let flat = |x0: f32, y0: f32, x1: f32, y1: f32, color: u32| Quad {
+            rect: [x0, y0, x1, y1],
+            uv: [0.0; 4],
+            color,
+            texture: NO_TEXTURE,
+            slant: [0.0; 2],
+        };
+        let tex = |x0: f32, y0: f32, x1: f32, y1: f32, texture: u32| Quad {
+            rect: [x0, y0, x1, y1],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: 0xFFFF_FFFF,
+            texture,
+            slant: [0.0; 2],
+        };
+        // Lobby-like layout: gui atlas at bottom/top, bossbar text at top, sidebar bg+text on
+        // right, 5 stacked chat bg lines + chat text at bottom-left, plus a zero-alpha flat quad.
+        let mut quads = vec![
+            tex(200.0, 300.0, 290.0, 310.0, 10), // hearts (gui atlas)
+            tex(220.0, 12.0, 400.0, 17.0, 10),   // bossbar (gui atlas)
+            tex(260.0, 3.0, 360.0, 11.0, 20),    // bossbar text (font page)
+            flat(500.0, 100.0, 600.0, 110.0, 0x6600_0000), // sidebar title bg
+            flat(500.0, 110.0, 600.0, 200.0, 0x4C00_0000), // sidebar body bg
+            tex(504.0, 101.0, 580.0, 109.0, 20), // sidebar title text
+            tex(504.0, 112.0, 590.0, 120.0, 20), // sidebar row text
+        ];
+        // 5 vertically-adjacent chat background fills with identical colour (bottom-left).
+        for row in 0..5 {
+            let y0 = 200.0 + row as f32 * 9.0;
+            quads.push(flat(0.0, y0, 332.0, y0 + 9.0, 0x7F00_0000));
+        }
+        // Zero-alpha flat quad should be dropped.
+        quads.push(flat(0.0, 245.0, 332.0, 254.0, 0x0000_0000));
+        // Chat text over the chat backgrounds.
+        quads.push(tex(4.0, 201.0, 200.0, 209.0, 20));
+        quads.push(tex(4.0, 210.0, 200.0, 218.0, 20));
+
+        let mut packed = PackedQuads::default();
+        packed.pack(&quads, |t, _| t == 10 || t == 20);
+
+        // Coalesces to 3 runs: flat bg (3: 2 sidebar + 1 merged chat), font (5), gui_atlas (2),
+        // with flat bg strictly preceding font text (and zero-alpha quad dropped).
+        assert_eq!(packed.runs.len(), 3, "runs: {:?}", packed.runs);
+        let flat_pos = packed
+            .runs
+            .iter()
+            .position(|r| r.texture.is_none() && !r.opaque)
+            .expect("flat bg run");
+        let font_pos = packed
+            .runs
+            .iter()
+            .position(|r| r.texture == Some(20) && r.opaque)
+            .expect("font run");
+        let atlas_pos = packed
+            .runs
+            .iter()
+            .position(|r| r.texture == Some(10) && r.opaque)
+            .expect("atlas run");
+        assert!(flat_pos < font_pos, "chat/sidebar bg must precede text");
+        assert_eq!(packed.runs[flat_pos].count, 3);
+        assert_eq!(packed.runs[font_pos].count, 5);
+        assert_eq!(packed.runs[atlas_pos].count, 2);
+        assert_eq!(packed.count, 10);
+    }
+
+    #[test]
+    fn packed_quads_preserves_exact_order_for_all_overlapping_quad_pairs() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut quads = Vec::new();
+        for idx in 0..80u32 {
+            let kind = next() % 5;
+            let x0 = (next() % 120) as f32;
+            let y0 = (next() % 120) as f32;
+            let w = 8.0 + (next() % 40) as f32;
+            let h = 8.0 + (next() % 40) as f32;
+            let (texture, color, slant) = match kind {
+                // Distinct colours so flat merging doesn't combine tagged quads in this order test.
+                0 => (NO_TEXTURE, 0x8000_0000 | (idx + 1), [0.0; 2]),
+                1 => (NO_TEXTURE, 0xFF00_0000 | (idx + 1), [0.0; 2]),
+                2 => (10, 0xFF00_0000 | (idx + 1), [0.0; 2]),
+                3 => (20, 0xFF00_0000 | (idx + 1), [2.0, -1.0]),
+                _ => (20, 0x8000_0000 | (idx + 1), [0.0; 2]),
+            };
+            quads.push(Quad {
+                rect: [x0, y0, x0 + w, y0 + h],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color,
+                texture,
+                slant,
+            });
+        }
+        let mut packed = PackedQuads::default();
+        packed.pack(&quads, |t, _| t == 10 || t == 20);
+        assert_eq!(packed.count as usize, quads.len());
+
+        // Recover emitted quad order via unique low-24-bit colour IDs (stored at byte offset 32).
+        let stride = gui::QUAD_BYTES as usize;
+        let mut pos_of = vec![usize::MAX; quads.len()];
+        for emit_pos in 0..packed.count as usize {
+            let off = emit_pos * stride;
+            let argb = u32::from_ne_bytes(packed.bytes[off + 32..off + 36].try_into().unwrap());
+            let id = (argb & 0x00FF_FFFF) as usize - 1;
+            assert_eq!(pos_of[id], usize::MAX, "duplicate quad {id}");
+            pos_of[id] = emit_pos;
+        }
+        for i in 0..quads.len() {
+            let ai = quad_aabb(&quads[i]);
+            for j in (i + 1)..quads.len() {
+                if aabb_overlaps(ai, quad_aabb(&quads[j])) {
+                    assert!(
+                        pos_of[i] < pos_of[j],
+                        "overlapping quads {i} and {j} inverted: {} vs {}",
+                        pos_of[i],
+                        pos_of[j]
+                    );
+                }
+            }
         }
     }
 }
