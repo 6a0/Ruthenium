@@ -203,7 +203,15 @@ impl Resolver {
     /// Must be called inside a Tokio runtime. Without a usable DNS configuration, SRV
     /// records are not looked up (vanilla logs and carries on the same way).
     pub fn new() -> Resolver {
-        let srv = match TokioResolver::builder_tokio().and_then(|b| b.build()) {
+        let resolver = TokioResolver::builder_tokio().and_then(|mut b| {
+            // Windows asks the player to let a program through the firewall when it binds
+            // a UDP port of its own choosing, as this library does for every lookup; not
+            // when the system picks the port. (Elsewhere the library's wider choice of
+            // ports stays: it makes an answer harder to forge.)
+            b.options_mut().os_port_selection = cfg!(windows);
+            b.build()
+        });
+        let srv = match resolver {
             Ok(r) => Some(r),
             Err(e) => {
                 eprintln!("[net] no SRV lookups, some servers may not resolve: {e}");
