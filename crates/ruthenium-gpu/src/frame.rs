@@ -1123,10 +1123,12 @@ impl FrameLoop {
             self.wait_wall.set(WallWaitEstimator::default());
             self.lead = LeadEstimator::default();
             #[cfg(windows)]
-            if let SurfacePresenter::Windows(w) = &mut self.presenter {
+            {
                 let ahead = self.image_ring_ahead();
-                w.update_policy(policy, ahead);
-                return;
+                if let SurfacePresenter::Windows(w) = &mut self.presenter {
+                    w.update_policy(policy, ahead);
+                    return;
+                }
             }
             if self.present_mode_override.is_none()
                 && (self.min_images.is_some() || old_default == new_default)

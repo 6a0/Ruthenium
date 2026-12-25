@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ash::vk;
-use ash::vk::TaggedStructure;
+use ash::vk::{Handle, TaggedStructure};
 use windows::Win32::Foundation::{
     CloseHandle, DXGI_STATUS_OCCLUDED, FreeLibrary, GENERIC_ALL, HANDLE, HMODULE, HWND, LUID,
     PRESENTATION_ERROR_LOST, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT,
