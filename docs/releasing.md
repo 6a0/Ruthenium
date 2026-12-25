@@ -11,15 +11,34 @@ The release `v<version>` on GitHub holds:
 | `ruthenium-windows-x86_64.exe` | Windows players to download; also what installed copies fetch |
 | `ruthenium-linux-x86_64.tar.gz` | Linux players to download (a tarball keeps the right to run the file) |
 | `ruthenium-linux-x86_64` | what installed copies on Linux fetch |
+| `ruthenium-macos-universal.zip` | Mac players to download (Apple silicon and Intel); also what installed copies fetch |
 | `update-list.txt` | the signed list installed copies read (`crates/ruthenium-update`) |
 | `ruthenium-licences.txt` | the licences of Ruthenium and of everything in the builds |
 | `SHA256SUMS.txt` | checksums of the files above but the list |
 
 Installed copies read `https://github.com/6a0/Ruthenium/releases/latest/download/update-list.txt`. GitHub's "latest" leaves out drafts and pre-releases, so a release must be a plain one, and the job publishes it only once every file is in it.
 
-Both builds are the self-installing one (`ruthenium/self-install`), carry the exporter bundle and the licences, and are stripped of the release profile's line tables. Each is checked before it goes anywhere (`.github/check-release-build.sh`): no development-only offline login in it, the bundle and the licences in it, the right answer to `version`, and no more than 64 MiB. The Linux build is made in an Ubuntu 22.04 container and refused if it asks for a C library newer than glibc 2.35.
+Every build is the self-installing one (`ruthenium/self-install`), carries the exporter bundle and the licences, and is stripped of the release profile's line tables. Each is checked before it goes anywhere (`.github/check-release-build.sh`): no development-only offline login in it, the bundle and the licences in it, the right answer to `version`, and no more than 64 MiB. The Linux build is made in an Ubuntu 22.04 container and refused if it asks for a C library newer than glibc 2.35.
 
-Not there yet: a signature on the Windows file, and any macOS build (it needs Developer ID signing and notarization).
+The macOS build is one universal program (`aarch64-apple-darwin` and `x86_64-apple-darwin`, joined with `lipo`; each half is checked on its own) in `Ruthenium.app` with the pinned MoltenVK (`cargo xtask bundle`), zipped with `ditto`. The update list names that zip for both `macos-aarch64` and `macos-x86_64`. An installed copy accepts an update only if it is signed like itself: by the same Developer ID, or for an ad hoc copy, by any valid signature (the list's own signature and SHA-256 are what vouch for it then).
+
+Not there yet: a signature on the Windows file, and a Developer ID signature on the macOS app.
+
+## Signing and notarising the macOS build
+
+The macOS build is signed ad hoc and not notarised: it runs, and updates itself, but Gatekeeper asks each player to allow it once (the release notes say how). The Keychain knows an ad hoc program by its exact code, so macOS may ask for the password again after an update before the stored sign-in is read.
+
+With a Developer ID, the `macos-sign` job signs it with the hardened runtime, has it notarised and staples the ticket. Like the update list's key, the certificate is only in the `release` environment, on a machine that builds nothing. The job runs once the repository **variable** `MACOS_SIGNING_IDENTITY` is set to the certificate's name, `Developer ID Application: <name> (<team id>)`. It has never run yet: rehearse it. It needs these secrets in the `release` environment:
+
+| Secret | What |
+| --- | --- |
+| `MACOS_CERTIFICATE` | the "Developer ID Application" certificate and its private key, exported as `.p12`, in base64 |
+| `MACOS_CERTIFICATE_PASSWORD` | that `.p12`'s password |
+| `MACOS_NOTARY_APPLE_ID` | the Apple ID that submits for notarisation |
+| `MACOS_NOTARY_TEAM_ID` | the team id |
+| `MACOS_NOTARY_PASSWORD` | an app-specific password of that Apple ID |
+
+Copies installed from an ad hoc release accept a Developer ID one as an update, but not the other way round: once releases are signed with a Developer ID, keep signing them with it, and take the "Open Anyway" steps out of the release notes.
 
 ## Making one
 

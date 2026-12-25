@@ -128,10 +128,11 @@ tasks:
   moltenvk
       Download the pinned MoltenVK release (checked by SHA-256) and unpack its
       library and licence into cache/moltenvk.
-  bundle [--binary <executable>] [--out <folder>]
+  bundle [--binary <executable>] [--out <folder>] [--sign <identity>]
       Assemble target/bundle/Ruthenium.app with the pinned MoltenVK in
-      Contents/Frameworks, and sign it ad hoc. On macOS the release client is
-      built first; elsewhere --binary wraps an executable to check the layout.
+      Contents/Frameworks, and sign it ad hoc, or with --sign's Developer ID and
+      the hardened runtime. On macOS the release client is built first;
+      elsewhere --binary wraps an executable to check the layout.
   shaders [--glslc <glslc>] [--check]
       Compile crates/ruthenium-shaders/glsl to the committed SPIR-V with the
       glslc of the pinned Vulkan SDK (downloaded once into cache/glslc on Linux

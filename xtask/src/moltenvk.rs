@@ -114,11 +114,13 @@ fn fetch(root: &Path) -> Result<PathBuf, String> {
 fn bundle(root: &Path, args: &[String]) -> Result<PathBuf, String> {
     let mut binary: Option<PathBuf> = None;
     let mut out = root.join("target/bundle");
+    let mut identity = String::from("-");
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--binary" => binary = Some(it.next().ok_or("--binary needs a path")?.into()),
             "--out" => out = it.next().ok_or("--out needs a folder")?.into(),
+            "--sign" => identity = it.next().ok_or("--sign needs an identity")?.clone(),
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -184,10 +186,18 @@ fn bundle(root: &Path, args: &[String]) -> Result<PathBuf, String> {
         // Ad hoc: enough to run on the machine that built it and in CI. A bundle for
         // players needs a Developer ID signature and notarisation on top.
         run(Command::new("codesign")
-            .args(["--force", "--deep", "--sign", "-"])
+            .args(codesign_args(&identity))
             .arg(&app))?;
     }
     Ok(app)
+}
+
+fn codesign_args(identity: &str) -> Vec<&str> {
+    let mut args = vec!["--force", "--deep", "--sign", identity];
+    if identity != "-" {
+        args.extend(["--options", "runtime", "--timestamp"]);
+    }
+    args
 }
 
 /// `ruthenium.icns` from the 1024-pixel PNG, with `sips` and `iconutil`.
@@ -283,6 +293,15 @@ mod tests {
     fn the_build_is_made_for_the_oldest_macos_the_bundle_claims() {
         let config = include_str!("../../.cargo/config.toml");
         assert!(config.contains(&format!("MACOSX_DEPLOYMENT_TARGET = \"{MINIMUM_MACOS}\"")));
+    }
+
+    #[test]
+    fn only_a_real_identity_gets_the_hardened_runtime() {
+        assert_eq!(codesign_args("-"), ["--force", "--deep", "--sign", "-"]);
+        let id = "Developer ID Application: Someone (ABCDE12345)";
+        let args = codesign_args(id);
+        assert_eq!(&args[..4], ["--force", "--deep", "--sign", id]);
+        assert!(args.ends_with(&["--options", "runtime", "--timestamp"]));
     }
 
     #[test]

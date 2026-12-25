@@ -191,8 +191,8 @@ fn clear_quarantine(path: &Path) -> io::Result<()> {
 }
 
 /// macOS: whether `copy` is validly signed by whoever signed `own` (its designated
-/// requirement: the Team ID for a Developer ID build, the exact code for an ad hoc one),
-/// as `codesign` checks it.
+/// requirement: the Team ID for a Developer ID build; for an ad hoc one, any valid
+/// signature), as `codesign` checks it.
 #[cfg(target_os = "macos")]
 pub fn signed_like(own: &Path, copy: &Path) -> Result<(), String> {
     use std::process::Command;
@@ -208,11 +208,14 @@ pub fn signed_like(own: &Path, copy: &Path) -> Result<(), String> {
     );
     let requirement = text
         .lines()
-        .find_map(|l| l.trim().strip_prefix("designated => "))
+        .find_map(designated_requirement)
         .ok_or_else(|| format!("{} is not signed: {}", own.display(), text.trim()))?;
-    let checked = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict", "-R"])
-        .arg(format!("={requirement}"))
+    let mut verify = Command::new("/usr/bin/codesign");
+    verify.args(["--verify", "--deep", "--strict"]);
+    if !is_ad_hoc_requirement(requirement) {
+        verify.arg("-R").arg(format!("={requirement}"));
+    }
+    let checked = verify
         .arg(copy)
         .output()
         .map_err(|e| format!("codesign: {e}"))?;
@@ -224,6 +227,19 @@ pub fn signed_like(own: &Path, copy: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&checked.stderr).trim()
         ))
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn designated_requirement(line: &str) -> Option<&str> {
+    let line = line.trim();
+    line.strip_prefix("# ")
+        .unwrap_or(line)
+        .strip_prefix("designated => ")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_ad_hoc_requirement(requirement: &str) -> bool {
+    requirement.trim_start().starts_with("cdhash ")
 }
 
 #[cfg(test)]
@@ -517,6 +533,24 @@ mod tests {
         bytes[mid] ^= 0xff;
         std::fs::write(&copy, bytes).unwrap();
         assert!(signed_like(&own, &copy).is_err());
+    }
+
+    #[test]
+    fn only_a_cdhash_requirement_is_ad_hoc() {
+        assert!(is_ad_hoc_requirement("cdhash H\"0123456789abcdef\""));
+        assert!(!is_ad_hoc_requirement("anchor apple generic"));
+        assert!(!is_ad_hoc_requirement(""));
+    }
+
+    #[test]
+    fn an_implicit_requirement_is_read_too() {
+        let ad_hoc = "# designated => cdhash H\"905b\" or cdhash H\"aee9\"";
+        let req = designated_requirement(ad_hoc).unwrap();
+        assert_eq!(req, "cdhash H\"905b\" or cdhash H\"aee9\"");
+        assert!(is_ad_hoc_requirement(req));
+        let signed = "designated => anchor apple";
+        assert_eq!(designated_requirement(signed), Some("anchor apple"));
+        assert_eq!(designated_requirement("Executable=/x"), None);
     }
 
     #[test]

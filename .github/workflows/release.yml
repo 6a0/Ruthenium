@@ -209,6 +209,115 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  macos:
+    name: macOS (universal)
+    needs: [check, exporters]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: bundled-files
+          path: target
+      - name: Build for Apple silicon and Intel, as one program
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p ruthenium --features ruthenium/self-install \
+              --target "$target"
+          done
+          mkdir -p target/universal
+          lipo -create -output target/universal/ruthenium \
+            target/aarch64-apple-darwin/release/ruthenium \
+            target/x86_64-apple-darwin/release/ruthenium
+          lipo -info target/universal/ruthenium
+          for arch in arm64 x86_64; do
+            if ! lipo target/universal/ruthenium -verify_arch "$arch"; then
+              echo "::error::the program has no $arch part"
+              exit 1
+            fi
+          done
+      - name: Check the build
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          bash .github/check-release-build.sh target/aarch64-apple-darwin/release/ruthenium "$VERSION"
+          if ! arch -x86_64 /usr/bin/true 2> /dev/null; then
+            export RUTHENIUM_CHECK_NO_RUN=1
+          fi
+          bash .github/check-release-build.sh target/x86_64-apple-darwin/release/ruthenium "$VERSION"
+      - name: Bundle, signed ad hoc
+        run: |
+          cargo xtask bundle --binary target/universal/ruthenium
+          codesign --verify --deep --strict --verbose=2 target/bundle/Ruthenium.app
+          ditto -c -k --keepParent target/bundle/Ruthenium.app ruthenium-macos-universal.zip
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: ruthenium-macos-universal
+          path: ruthenium-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-sign:
+    # Only once there is a certificate: the repository variable MACOS_SIGNING_IDENTITY says
+    # so (docs/releasing.md). On a machine of its own, as the certificate must not be where
+    # the build scripts of the crates run: this uses macOS's own tools and builds nothing.
+    name: Sign and notarise the macOS build
+    needs: macos
+    if: github.ref == 'refs/heads/main' && vars.MACOS_SIGNING_IDENTITY != ''
+    runs-on: macos-15
+    environment: release
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: ruthenium-macos-universal
+      - name: Sign and notarise
+        env:
+          IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          zip=ruthenium-macos-universal.zip
+          ditto -x -k "$zip" .
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" \
+            "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain"
+          # What is inside first, then what holds it.
+          for part in Ruthenium.app/Contents/Frameworks/libMoltenVK.dylib Ruthenium.app; do
+            codesign --force --options runtime --timestamp --sign "$IDENTITY" "$part"
+          done
+          codesign --verify --deep --strict --verbose=2 Ruthenium.app
+          rm "$zip"
+          ditto -c -k --keepParent Ruthenium.app "$zip"
+          xcrun notarytool submit "$zip" --wait --apple-id "$NOTARY_APPLE_ID" \
+            --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
+          # The ticket goes into the app, so that it opens without a network too.
+          xcrun stapler staple Ruthenium.app
+          rm "$zip"
+          ditto -c -k --keepParent Ruthenium.app "$zip"
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: ruthenium-macos-signed
+          path: ruthenium-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 14
+
   tool:
     # On a machine of its own, that has neither the key nor a token that can write: this runs
     # the build scripts of everything the tool is made from.
@@ -236,9 +345,10 @@ jobs:
     # repository. It runs GitHub's own actions and the tool built above, builds nothing, and
     # the key is in the environment of one step.
     name: Sign and release
-    needs: [check, windows, linux, tool]
-    # Not for a build of another branch: the environment would refuse it.
-    if: github.ref == 'refs/heads/main'
+    needs: [check, windows, linux, macos, macos-sign, tool]
+    # Not for a build of another branch: the environment would refuse it. (Without the
+    # functions, macos-sign being skipped would skip this too.)
+    if: ${{ !failure() && !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -258,6 +368,10 @@ jobs:
         with:
           name: bundled-files
           path: bundled
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: ${{ needs.macos-sign.result == 'success' && 'ruthenium-macos-signed' || 'ruthenium-macos-universal' }}
+          path: dist
       - name: The files of the release
         run: |
           cp bundled/licences/ruthenium-licences.txt dist/
@@ -284,7 +398,9 @@ jobs:
           chmod +x tool/xtask
           tool/xtask update-list --version "$VERSION" --out dist/update-list.txt \
             --build "windows-x86_64=dist/ruthenium-windows-x86_64.exe=$at/ruthenium-windows-x86_64.exe" \
-            --build "linux-x86_64=dist/ruthenium-linux-x86_64=$at/ruthenium-linux-x86_64"
+            --build "linux-x86_64=dist/ruthenium-linux-x86_64=$at/ruthenium-linux-x86_64" \
+            --build "macos-aarch64=dist/ruthenium-macos-universal.zip=$at/ruthenium-macos-universal.zip" \
+            --build "macos-x86_64=dist/ruthenium-macos-universal.zip=$at/ruthenium-macos-universal.zip"
       - name: Checksums
         run: |
           cd dist
@@ -310,7 +426,8 @@ jobs:
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
             --title "Ruthenium $VERSION" --notes-file .github/release-notes.md --generate-notes \
             dist/ruthenium-windows-x86_64.exe dist/ruthenium-linux-x86_64.tar.gz \
-            dist/ruthenium-linux-x86_64 dist/ruthenium-licences.txt \
+            dist/ruthenium-linux-x86_64 dist/ruthenium-macos-universal.zip \
+            dist/ruthenium-licences.txt \
             dist/update-list.txt dist/SHA256SUMS.txt
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
       # A rehearsal's list is signed to show that signing works, and goes no further.
