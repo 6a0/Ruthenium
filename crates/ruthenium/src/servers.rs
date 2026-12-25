@@ -1,6 +1,6 @@
 //! The Multiplayer screen's state: the saved servers (`servers.dat` in Ruthenium's data
 //! folder), their pings, favicons and the list screen showing them, and the games found
-//! on the local network while it shows.
+//! on the local network while it shows, if the player lets it look.
 //!
 //! The first time the list is opened and Ruthenium has no `servers.dat`, the official
 //! launcher's list is copied in (read only; Ruthenium never writes to the launcher's
@@ -56,7 +56,7 @@ pub struct Servers {
     pinger: Option<Pinger>,
     entries: Vec<Entry>,
     pub screen: ServerListScreen,
-    /// Listens for games on the local network (none if it couldn't start).
+    /// Listens for games on the local network (none if it couldn't start, or isn't to).
     detector: Option<LanDetector>,
     lan: Vec<Lan>,
     next_id: u64,
@@ -156,8 +156,9 @@ fn vanilla_list() -> Option<(PathBuf, ServerList)> {
 }
 
 impl Servers {
-    /// Loads the list and pings every server.
-    pub fn open(path: Option<PathBuf>, scale: UiScale, fonts: &Fonts) -> Servers {
+    /// Loads the list and pings every server; `look` says whether to look for games on
+    /// the local network at once.
+    pub fn open(path: Option<PathBuf>, scale: UiScale, fonts: &Fonts, look: bool) -> Servers {
         let list = match &path {
             Some(p) if p.exists() => ServerList::load(p),
             Some(p) => match vanilla_list() {
@@ -180,25 +181,39 @@ impl Servers {
         let pinger = Pinger::new()
             .inspect_err(|e| eprintln!("[ruthenium] no server pings: {e}"))
             .ok();
-        let detector = LanDetector::start()
-            .inspect_err(|e| eprintln!("[ruthenium] unable to start LAN server detection: {e}"))
-            .ok();
         let mut servers = Servers {
             path,
             list,
             pinger,
             entries: Vec::new(),
             screen: ServerListScreen::new(scale, fonts),
-            detector,
+            detector: None,
             lan: Vec::new(),
             next_id: 0,
             dirty: true,
             retired: Vec::new(),
         };
+        servers.look_for_lan(look);
         servers.rebuild();
         servers.update_rows(fonts, |_| false);
         servers.dirty = true;
         servers
+    }
+
+    /// Starts looking for games on the local network, or stops and forgets those found.
+    /// The system may ask the player when it starts: the Windows firewall for the port it
+    /// listens on, macOS for the Local Network permission.
+    pub fn look_for_lan(&mut self, on: bool) {
+        if !on {
+            self.detector = None;
+            self.lan.clear();
+        } else if self.detector.is_none() {
+            self.detector = LanDetector::start()
+                .inspect_err(|e| eprintln!("[ruthenium] unable to start LAN server detection: {e}"))
+                .ok();
+        }
+        self.screen.set_looking(on);
+        self.dirty = true;
     }
 
     /// New entries for the list as it is now, each pinged afresh; icons come from the
@@ -256,6 +271,8 @@ impl Servers {
         if let Some(p) = &self.path {
             self.list = ServerList::load(p);
         }
+        // (A search that couldn't start is tried again.)
+        self.look_for_lan(self.screen.looking());
         let selected = self.screen.selected();
         self.rebuild();
         self.screen.select(selected);
@@ -428,6 +445,12 @@ impl Servers {
             })
             .collect();
         self.screen.set_lan(fonts, &lan);
+    }
+
+    /// Whether anything is listening for games on the local network.
+    #[cfg(test)]
+    pub fn listening(&self) -> bool {
+        self.detector.is_some()
     }
 
     /// Development and tests: shows `server` as found on the local network.
@@ -771,7 +794,7 @@ mod tests {
         let path = dir.path().join("servers.dat");
         // (An empty list, so the launcher's isn't copied in.)
         ServerList::default().save(&path).unwrap();
-        let mut s = Servers::open(Some(path.clone()), UiScale::new(1600, 900), &fonts);
+        let mut s = Servers::open(Some(path.clone()), UiScale::new(1600, 900), &fonts, false);
         for name in ["A", "B", "C"] {
             s.add(ServerEntry::new(name, "127.0.0.1:1"));
         }
@@ -799,7 +822,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("servers.dat");
         ServerList::default().save(&path).unwrap();
-        let mut s = Servers::open(Some(path), UiScale::new(1600, 900), &fonts);
+        let mut s = Servers::open(Some(path), UiScale::new(1600, 900), &fonts, false);
         s.add(ServerEntry::new("A", "127.0.0.1:1"));
         s.sync_rows(&fonts);
         s.dirty = false;

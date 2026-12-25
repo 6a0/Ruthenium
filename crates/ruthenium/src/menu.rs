@@ -3064,7 +3064,12 @@ impl Menu {
                 let target = match self.servers.as_ref().and_then(Servers::selection) {
                     Some(Selected::Saved(_, s)) => Some((s.name.clone(), s.ip.clone())),
                     Some(Selected::Lan(l)) => Some((l.motd.clone(), l.address.clone())),
-                    Some(Selected::Scanning) | None => None,
+                    // Enter on the button in the scanning line's place.
+                    Some(Selected::Scanning) => {
+                        self.look_for_lan(true);
+                        None
+                    }
+                    None => None,
                 };
                 if let Some((name, ip)) = target {
                     self.start_join(&name, &ip);
@@ -3171,6 +3176,7 @@ impl Menu {
                     self.open_form(FormKind::Delete(i), scale);
                 }
             }
+            (Screen::Servers, Action::LookForLan) => self.look_for_lan(true),
             (Screen::Servers, Action::Refresh) => {
                 if let Some(s) = &mut self.servers {
                     s.refresh();
@@ -4104,6 +4110,10 @@ impl Menu {
                             s.swap(i, i + 1);
                             None
                         }
+                        None if hit.is_none() && screen.hit_look(ux, uy) => {
+                            screen.click_row(ux, uy, time);
+                            Some(Action::LookForLan)
+                        }
                         None => (hit.is_none() && screen.click_row(ux, uy, time))
                             .then_some(Action::Join),
                     }
@@ -4938,9 +4948,20 @@ impl Menu {
             s.sync_rows(&self.fonts);
             return;
         }
-        let mut s = Servers::open(self.servers_path.clone(), scale, &self.fonts);
+        let look = self.settings.settings.look_for_lan;
+        let mut s = Servers::open(self.servers_path.clone(), scale, &self.fonts, look);
         s.screen.select(self.servers_selected.take());
         self.servers = Some(s);
+    }
+
+    /// Whether the server list looks for games on the local network from now on, kept with
+    /// the settings.
+    pub(super) fn look_for_lan(&mut self, on: bool) {
+        if let Some(s) = &mut self.servers {
+            s.look_for_lan(on);
+        }
+        self.settings.settings.look_for_lan = on;
+        self.settings.save();
     }
 
     /// The server list is there while it shows and while a screen may go back to it as
@@ -6676,6 +6697,49 @@ mod tests {
             (m.server_name.as_str(), m.server_address.as_str()),
             ("§aA ᴡᴏʀʟᴅ", "192.168.1.5:25565")
         );
+    }
+
+    /// Where the player is to ask for it, opening the server list listens for nothing; the
+    /// button starts the search and is remembered, and the switch in Ruthenium Options
+    /// stops it again.
+    #[test]
+    fn the_search_for_lan_games_waits_to_be_asked() {
+        let clip = FakeClipboard::default();
+        let (_tmp, dir) = temp("lan-ask");
+        let path = dir.join("servers.dat");
+        ServerList::default().save(&path).unwrap();
+        let settings_path = SettingsFile::path_in(&dir);
+        let mut m = Menu::new(
+            Some(path),
+            Accounts::disabled(),
+            SettingsFile::load(settings_path.clone()),
+        );
+        m.settings.settings.look_for_lan = false;
+        m.settings.save();
+        m.layout((1600, 900));
+        m.open_servers((1600, 900));
+        let s = m.servers.as_mut().unwrap();
+        assert!(!s.screen.looking() && !s.listening());
+        s.refresh();
+        assert!(!s.listening(), "Refresh doesn't start it");
+        s.screen.select(Some(0));
+        assert_eq!(s.selection(), Some(Selected::Scanning));
+        m.act(Action::Join, None, &clip);
+        let s = m.servers.as_ref().unwrap();
+        assert!(s.screen.looking());
+        let saved = |p: &std::path::Path| {
+            let text = std::fs::read_to_string(p).unwrap();
+            crate::settings::Settings::parse(&text)
+                .unwrap()
+                .look_for_lan
+        };
+        assert!(saved(&settings_path));
+        m.look_for_lan(false);
+        let s = m.servers.as_ref().unwrap();
+        assert!(!s.screen.looking() && !s.listening());
+        assert!(!saved(&settings_path));
+        m.act(Action::LookForLan, None, &clip);
+        assert!(m.settings.settings.look_for_lan);
     }
 
     /// Shift with Up or Down moves the selected saved server (`OnlineServerEntry.keyPressed`)

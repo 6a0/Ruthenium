@@ -222,6 +222,10 @@ fn make_icon(png: &Path, icns: &Path) -> Result<(), String> {
     std::fs::remove_dir_all(&set).map_err(|e| format!("{}: {e}", set.display()))
 }
 
+/// What macOS says when it asks whether the client may use the local network.
+const LOCAL_NETWORK: &str =
+    "Ruthenium shows the games open to your local network and joins servers on it.";
+
 fn info_plist(version: &str, icon: bool) -> String {
     let icon = if icon {
         "\t<key>CFBundleIconFile</key>\n\t<string>ruthenium</string>\n"
@@ -244,6 +248,7 @@ fn info_plist(version: &str, icon: bool) -> String {
 {icon}\
 \t<key>LSMinimumSystemVersion</key>\n\t<string>{MINIMUM_MACOS}</string>\n\
 \t<key>LSApplicationCategoryType</key>\n\t<string>public.app-category.games</string>\n\
+\t<key>NSLocalNetworkUsageDescription</key>\n\t<string>{LOCAL_NETWORK}</string>\n\
 \t<key>NSHighResolutionCapable</key>\n\t<true/>\n\
 \t<key>NSSupportsAutomaticGraphicsSwitching</key>\n\t<true/>\n\
 </dict>\n\

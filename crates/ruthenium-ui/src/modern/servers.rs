@@ -1,7 +1,7 @@
 //! The server list (Multiplayer): saved servers as glass rows with their icon, name,
 //! message of the day, player count and latency, in a scrolling list; under them a row
-//! saying the local network is being scanned, and the games found there; the buttons
-//! below. Hovering a player count shows who is online, as the server tells.
+//! saying the local network is being scanned (or a button that starts it, where the
+//! player is to ask for it), and the games found there; the buttons below. Hovering a player count shows who is online, as the server tells.
 //!
 //! A message of the day is broken into lines by the width of its column, as vanilla's
 //! `font.split` does, and its first two show; its words are measured as they are drawn,
@@ -22,8 +22,8 @@ use ruthenium_protocol::text::{Style, StyledText};
 
 use super::list::ScrollList;
 use super::{
-    Action, Button, ButtonStates, Ease, FAINT, Rect, SOFT, ShapeList, Text, UiScale, WHITE_TEXT,
-    draw_button, draw_focus_ring, mix,
+    Action, Button, ButtonLook, ButtonStates, Ease, FAINT, Rect, SOFT, ShapeList, Text, UiScale,
+    WHITE_TEXT, draw_button, draw_focus_ring, mix,
 };
 use crate::Clip;
 use crate::split::measure_split_lines;
@@ -69,7 +69,8 @@ pub struct LanView<'a> {
 pub enum Entry {
     /// A saved server, by its place in the list.
     Saved(usize),
-    /// The line saying the local network is being scanned (`LANHeader`).
+    /// The line saying the local network is being scanned (`LANHeader`), or the button
+    /// that starts it.
     Scanning,
     /// A game on the local network, by its place among them.
     Lan(usize),
@@ -101,6 +102,18 @@ const FOOTER_MARGIN: f32 = 30.0;
 /// Vanilla's `lanServer.scanning` and `lanServer.title`.
 const SCANNING: &str = "Scanning for games on your local network";
 const LAN_TITLE: &str = "LAN World";
+/// In the scanning line's place until the player asks for it, and what is said under it
+/// where the system then asks in turn (the Windows firewall, macOS's Local Network).
+const LOOK: &str = "Look for LAN Games";
+const LOOK_NOTE: &str = if cfg!(windows) {
+    "Windows may ask you to allow it"
+} else if cfg!(target_os = "macos") {
+    "macOS may ask you to allow it"
+} else {
+    ""
+};
+const LOOK_W: f32 = 230.0;
+const LOOK_H: f32 = 42.0;
 /// The player count's tooltip: its padding, line height and gap from the list.
 const TIP_PAD: f32 = 12.0;
 const TIP_LINE: f32 = 19.0;
@@ -405,6 +418,10 @@ pub struct ServerListScreen {
     lan: Vec<LanRow>,
     /// The scanning line, and the LAN rows' title.
     scanning: Text,
+    /// Whether the local network is being scanned; the button that starts it, else.
+    looking: bool,
+    look: [Text; 2],
+    look_hover: Ease,
     lan_title: Text,
     lan_tile: Text,
     /// Where the pointer is (UI units).
@@ -414,6 +431,14 @@ pub struct ServerListScreen {
     /// How many messages have been broken into lines (tests).
     #[cfg(test)]
     motd_splits: usize,
+}
+
+/// The button that starts the search of the local network, and the note under it.
+fn look_texts(fonts: &Fonts, scale: &UiScale) -> [Text; 2] {
+    [
+        Text::new(fonts, LOOK, scale, 16.0, Weight::SEMIBOLD, 0.01),
+        Text::new(fonts, LOOK_NOTE, scale, 13.0, Weight::REGULAR, 0.0),
+    ]
 }
 
 /// The marks over a hovered icon: `›` (join), `ˆ` and `ˇ` (move up and down).
@@ -473,6 +498,9 @@ impl ServerListScreen {
                 Weight::MEDIUM,
                 0.0,
             ),
+            looking: true,
+            look: look_texts(fonts, &scale),
+            look_hover: Ease::default(),
             lan_title: Text::new(
                 fonts,
                 &crate::lang::tr("lanServer.title", LAN_TITLE),
@@ -569,6 +597,7 @@ impl ServerListScreen {
         );
         self.lan_tile = Text::new(fonts, "LAN", &scale, 15.0, Weight::EXTRABOLD, 0.04);
         self.marks = marks(fonts, &scale);
+        self.look = look_texts(fonts, &scale);
         self.empty = [
             Text::new(fonts, "No servers yet", &scale, 20.0, Weight::SEMIBOLD, 0.0),
             Text::new(
@@ -713,6 +742,37 @@ impl ServerListScreen {
         self.list.set_len(self.len());
     }
 
+    /// Whether the local network is being scanned: the line says so, or is the button that
+    /// starts it.
+    pub fn set_looking(&mut self, on: bool) {
+        self.looking = on;
+    }
+
+    pub fn looking(&self) -> bool {
+        self.looking
+    }
+
+    /// Where the button that starts the search is, while there is one: the whole height
+    /// of its row taken with the note.
+    fn look_rect(&self) -> Option<Rect> {
+        if self.looking {
+            return None;
+        }
+        let r = self.list.row_rect(self.list_index(Entry::Scanning)?);
+        let note = if LOOK_NOTE.is_empty() { 0.0 } else { 26.0 };
+        Some(Rect {
+            x: r.x + 0.5 * (r.w - LOOK_W),
+            y: r.y + 0.5 * (r.h - LOOK_H - note),
+            w: LOOK_W,
+            h: LOOK_H,
+        })
+    }
+
+    /// Whether `(x, y)` (UI units) is on the button that starts the search.
+    pub fn hit_look(&self, x: f32, y: f32) -> bool {
+        self.list.area.contains(x, y) && self.look_rect().is_some_and(|r| r.contains(x, y))
+    }
+
     /// Rows in the list: the saved servers, the scanning line, the LAN games.
     fn len(&self) -> usize {
         self.rows.len() + 1 + self.lan.len()
@@ -835,6 +895,9 @@ impl ServerListScreen {
             let sel = f32::from(u8::from(self.list.selected() == Some(i)));
             selected.step(sel, dt, 0.05, 0.12);
         }
+        let on_look = self.pointer.is_some_and(|(x, y)| self.hit_look(x, y));
+        self.look_hover
+            .step(f32::from(u8::from(on_look)), dt, 0.06, 0.15);
         // `JoinMultiplayerScreen.onSelectedChange`: any server joins; only saved ones edit.
         let entry = self.selected_entry();
         let saved = matches!(entry, Some(Entry::Saved(_)));
@@ -961,6 +1024,25 @@ impl ServerListScreen {
     ) {
         let s = &self.scale;
         let selected = self.list.selected() == self.list_index(Entry::Scanning);
+        if let Some(b) = self.look_rect() {
+            let look = ButtonLook {
+                hover: self.look_hover.value,
+                focus: f32::from(u8::from(selected)),
+                still: self.list.reduce_motion(),
+                ..ButtonLook::default()
+            };
+            draw_button(shapes, text, atlas, s, b, &self.look[0], look, true);
+            if let Some(atlas) = atlas {
+                let note = Rect {
+                    x: r.x,
+                    y: b.y + b.h + 8.0,
+                    w: r.w,
+                    h: 18.0,
+                };
+                self.look[1].centred(text, atlas, s, note, FAINT);
+            }
+            return;
+        }
         draw_focus_ring(shapes, s, r, ROW_RADIUS, f32::from(u8::from(selected)));
         let w = self.scanning.width(s);
         let dots = 3.0 * 9.0;
@@ -1568,6 +1650,28 @@ mod tests {
             let y = q.rect[3] / s.px;
             y > lan.y + 60.0 && y < lan.y + lan.h
         }));
+    }
+
+    /// Until the player asks, a button stands in the scanning line's place: only there is
+    /// it pressed, and not where the list is scrolled away from it.
+    #[test]
+    fn a_button_starts_the_search_of_the_local_network() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut screen = screen_with(20, &fonts);
+        screen.select(Some(20));
+        screen.update(1.0);
+        let r = screen.list.row_rect(20);
+        let (x, y) = (r.x + 0.5 * r.w, r.y + 0.4 * r.h);
+        assert!(!screen.hit_look(x, y), "it is being scanned");
+        screen.set_looking(false);
+        assert!(screen.hit_look(x, y));
+        assert!(!screen.hit_look(r.x + 5.0, y), "beside the button");
+        assert_eq!(screen.selected_entry(), Some(Entry::Scanning));
+        assert!(!screen.states.enabled(JOIN));
+        screen.wheel(100.0);
+        screen.update(1.0);
+        let b = screen.look_rect().unwrap();
+        assert!(!screen.hit_look(b.x + 5.0, b.y + 5.0), "scrolled away");
     }
 
     #[test]
