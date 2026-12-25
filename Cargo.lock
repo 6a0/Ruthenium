@@ -2431,7 +2431,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "ruthenium"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-assets"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "memmap2",
  "miniz_oxide 0.8.9",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-audio"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "cpal",
  "rayon",
@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-auth"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -2504,11 +2504,11 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-data"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "ruthenium-gpu"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ash",
  "profiling",
@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-javamath"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libm",
  "sha2",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-mods"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ruthenium-assets",
  "ruthenium-sim",
@@ -2535,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-net"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-platform"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ash",
  "libc",
@@ -2567,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-prepare"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "serde_json",
  "sha1",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-protocol"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.22.1",
  "ruthenium-data",
@@ -2587,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-render"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "profiling",
  "ruthenium-assets",
@@ -2605,11 +2605,11 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-shaders"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "ruthenium-sim"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rsa",
  "ruthenium-assets",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-trace"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ruthenium-data",
  "serde_json",
@@ -2635,7 +2635,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-ui"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "fdsm",
  "harfrust",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "ruthenium-update"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ring",
  "serde_json",
@@ -3915,7 +3915,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "flate2",
  "ruthenium-prepare",
