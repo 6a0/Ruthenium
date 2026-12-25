@@ -351,6 +351,29 @@ impl Window {
         unsafe { SDL_SetWindowFullscreen(self.raw, on) };
     }
 
+    /// The native Win32 `HWND` backing this window on Windows, or `None` on other
+    /// platforms (or if SDL does not expose one).
+    pub fn win32_hwnd(&self) -> Option<isize> {
+        #[cfg(windows)]
+        {
+            // SAFETY: `self.raw` is a live SDL window; `SDL_GetWindowProperties` returns
+            // its property group and `SDL_GetPointerProperty` reads the native HWND.
+            let hwnd = unsafe {
+                let props = sdl3_sys::video::SDL_GetWindowProperties(self.raw);
+                sdl3_sys::properties::SDL_GetPointerProperty(
+                    props,
+                    sdl3_sys::video::SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                    ptr::null_mut(),
+                )
+            };
+            (!hwnd.is_null()).then_some(hwnd as isize)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Creates a Vulkan surface for this window.
     ///
     /// # Safety

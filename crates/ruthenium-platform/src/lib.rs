@@ -56,6 +56,155 @@ pub fn lower_thread_priority() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 5);
     }
+    #[cfg(windows)]
+    {
+        /// `THREAD_PRIORITY_BELOW_NORMAL`.
+        const BELOW_NORMAL: i32 = -1;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+        }
+        // SAFETY: `GetCurrentThread()` returns a pseudo-handle for the calling thread
+        // alone; lowering its priority never raises privileges.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), BELOW_NORMAL);
+        }
+    }
+}
+
+/// Keeps the calling render thread registered with Windows' Multimedia Class Scheduler
+/// Service (MMCSS `"Games"` task) for as long as this guard lives, reducing timer and
+/// scheduler preemption jitter on small-core CPUs. No-op on other platforms or if
+/// `avrt.dll` is unavailable.
+pub struct RenderThreadBoost {
+    #[cfg(windows)]
+    handle: *mut std::ffi::c_void,
+    #[cfg(windows)]
+    module: *mut std::ffi::c_void,
+    #[cfg(windows)]
+    revert: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+}
+
+impl fmt::Debug for RenderThreadBoost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(windows)]
+        let active = !self.handle.is_null();
+        #[cfg(not(windows))]
+        let active = false;
+        f.debug_struct("RenderThreadBoost")
+            .field("active", &active)
+            .finish()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RenderThreadBoost {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn FreeLibrary(module: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: `handle` came from `AvSetMmThreadCharacteristicsW` on this thread and
+        // `module` is the live `avrt.dll` loaded by `boost_render_thread`.
+        unsafe {
+            if !self.handle.is_null()
+                && let Some(revert) = self.revert
+            {
+                revert(self.handle);
+            }
+            if !self.module.is_null() {
+                FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+/// Registers the calling main render thread with Windows' MMCSS `"Games"` task; drop the
+/// returned guard on the same thread when the render loop exits. Best-effort.
+pub fn boost_render_thread() -> RenderThreadBoost {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::ptr;
+
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800;
+        const AVRT_DLL: [u16; 9] = [
+            b'a' as u16,
+            b'v' as u16,
+            b'r' as u16,
+            b't' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        const GAMES_TASK: [u16; 6] = [
+            b'G' as u16,
+            b'a' as u16,
+            b'm' as u16,
+            b'e' as u16,
+            b's' as u16,
+            0,
+        ];
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const std::ffi::c_char) -> *const c_void;
+            fn FreeLibrary(module: *mut c_void) -> i32;
+        }
+        type SetFn = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+        type RevertFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+        // SAFETY: loads `avrt.dll` from System32 only, looks up two documented Win32 entry
+        // points, and registers the current thread with the `"Games"` MMCSS profile.
+        unsafe {
+            let module = LoadLibraryExW(
+                AVRT_DLL.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if module.is_null() {
+                return RenderThreadBoost {
+                    handle: ptr::null_mut(),
+                    module: ptr::null_mut(),
+                    revert: None,
+                };
+            }
+            let set_ptr = GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr());
+            let revert_ptr = GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr());
+            if set_ptr.is_null() || revert_ptr.is_null() {
+                FreeLibrary(module);
+                return RenderThreadBoost {
+                    handle: ptr::null_mut(),
+                    module: ptr::null_mut(),
+                    revert: None,
+                };
+            }
+            let set_fn: SetFn = std::mem::transmute::<*const c_void, SetFn>(set_ptr);
+            let revert_fn: RevertFn = std::mem::transmute::<*const c_void, RevertFn>(revert_ptr);
+            let mut task_index = 0u32;
+            let handle = set_fn(GAMES_TASK.as_ptr(), &mut task_index);
+            if handle.is_null() {
+                FreeLibrary(module);
+                return RenderThreadBoost {
+                    handle: ptr::null_mut(),
+                    module: ptr::null_mut(),
+                    revert: None,
+                };
+            }
+            RenderThreadBoost {
+                handle,
+                module,
+                revert: Some(revert_fn),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        RenderThreadBoost {}
+    }
 }
 
 /// Opens a folder in the system's file manager (`Util.getPlatform().openPath`), through
