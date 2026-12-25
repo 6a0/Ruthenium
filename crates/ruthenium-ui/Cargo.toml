@@ -14,7 +14,7 @@ workspace = true
 fdsm = "0.8.0"
 harfrust = "0.16.2"
 image = { version = "0.25", default-features = false }
-nalgebra = "0.34"
+nalgebra = "0.35"
 rayon = "1.12"
 read-fonts = "0.47.0"
 ruthenium-assets = { path = "../ruthenium-assets" }
