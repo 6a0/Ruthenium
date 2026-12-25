@@ -262,6 +262,62 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  macos-sign:
+    # Only once there is a certificate: the repository variable MACOS_SIGNING_IDENTITY says
+    # so (docs/releasing.md). On a machine of its own, as the certificate must not be where
+    # the build scripts of the crates run: this uses macOS's own tools and builds nothing.
+    name: Sign and notarise the macOS build
+    needs: macos
+    if: github.ref == 'refs/heads/main' && vars.MACOS_SIGNING_IDENTITY != ''
+    runs-on: macos-15
+    environment: release
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: ruthenium-macos-universal
+      - name: Sign and notarise
+        env:
+          IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          zip=ruthenium-macos-universal.zip
+          ditto -x -k "$zip" .
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" \
+            "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain"
+          # What is inside first, then what holds it.
+          for part in Ruthenium.app/Contents/Frameworks/libMoltenVK.dylib Ruthenium.app; do
+            codesign --force --options runtime --timestamp --sign "$IDENTITY" "$part"
+          done
+          codesign --verify --deep --strict --verbose=2 Ruthenium.app
+          rm "$zip"
+          ditto -c -k --keepParent Ruthenium.app "$zip"
+          xcrun notarytool submit "$zip" --wait --apple-id "$NOTARY_APPLE_ID" \
+            --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
+          # The ticket goes into the app, so that it opens without a network too.
+          xcrun stapler staple Ruthenium.app
+          rm "$zip"
+          ditto -c -k --keepParent Ruthenium.app "$zip"
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: ruthenium-macos-signed
+          path: ruthenium-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 14
+
   tool:
     # On a machine of its own, that has neither the key nor a token that can write: this runs
     # the build scripts of everything the tool is made from.
@@ -289,9 +345,10 @@ jobs:
     # repository. It runs GitHub's own actions and the tool built above, builds nothing, and
     # the key is in the environment of one step.
     name: Sign and release
-    needs: [check, windows, linux, macos, tool]
-    # Not for a build of another branch: the environment would refuse it.
-    if: github.ref == 'refs/heads/main'
+    needs: [check, windows, linux, macos, macos-sign, tool]
+    # Not for a build of another branch: the environment would refuse it. (Without the
+    # functions, macos-sign being skipped would skip this too.)
+    if: ${{ !failure() && !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -313,7 +370,7 @@ jobs:
           path: bundled
       - uses: actions/download-artifact@v4.3.0
         with:
-          name: ruthenium-macos-universal
+          name: ${{ needs.macos-sign.result == 'success' && 'ruthenium-macos-signed' || 'ruthenium-macos-universal' }}
           path: dist
       - name: The files of the release
         run: |

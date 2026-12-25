@@ -24,6 +24,22 @@ The macOS build is one universal program (`aarch64-apple-darwin` and `x86_64-app
 
 Not there yet: a signature on the Windows file, and a Developer ID signature on the macOS app.
 
+## Signing and notarising the macOS build
+
+The macOS build is signed ad hoc and not notarised: it runs, and updates itself, but Gatekeeper asks each player to allow it once (the release notes say how). The Keychain knows an ad hoc program by its exact code, so macOS may ask for the password again after an update before the stored sign-in is read.
+
+With a Developer ID, the `macos-sign` job signs it with the hardened runtime, has it notarised and staples the ticket. Like the update list's key, the certificate is only in the `release` environment, on a machine that builds nothing. The job runs once the repository **variable** `MACOS_SIGNING_IDENTITY` is set to the certificate's name, `Developer ID Application: <name> (<team id>)`. It has never run yet: rehearse it. It needs these secrets in the `release` environment:
+
+| Secret | What |
+| --- | --- |
+| `MACOS_CERTIFICATE` | the "Developer ID Application" certificate and its private key, exported as `.p12`, in base64 |
+| `MACOS_CERTIFICATE_PASSWORD` | that `.p12`'s password |
+| `MACOS_NOTARY_APPLE_ID` | the Apple ID that submits for notarisation |
+| `MACOS_NOTARY_TEAM_ID` | the team id |
+| `MACOS_NOTARY_PASSWORD` | an app-specific password of that Apple ID |
+
+Copies installed from an ad hoc release accept a Developer ID one as an update, but not the other way round: once releases are signed with a Developer ID, keep signing them with it, and take the "Open Anyway" steps out of the release notes.
+
 ## Making one
 
 1. Set `version` under `[workspace.package]` in `Cargo.toml` (and let `Cargo.lock` follow: `cargo check`; CI fails if it doesn't). Three numbers, nothing else: the updater orders versions as numbers and dots, so there is no `-beta`. It must be higher than every release before it.
