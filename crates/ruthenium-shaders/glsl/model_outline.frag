@@ -13,7 +13,9 @@ layout(location = 0) out vec4 o_color;
 
 void main() {
     uint smp = v_repeat != 0u ? SAMPLER_NEAREST_REPEAT : SAMPLER_NEAREST_CLAMP;
-    float alpha = textureLod(sampler2D(u_textures[nonuniformEXT(v_texture)], u_samplers[smp]), v_uv, 0.0).a;
+    // Both may differ between the instances of one draw.
+    float alpha = textureLod(
+        sampler2D(u_textures[nonuniformEXT(v_texture)], u_samplers[nonuniformEXT(smp)]), v_uv, 0.0).a;
     if (alpha == 0.0) {
         discard;
     }

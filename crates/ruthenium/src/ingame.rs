@@ -25,7 +25,7 @@ use ruthenium_sim::input::{
 };
 use ruthenium_sim::keybinds::Action;
 use ruthenium_sim::player::Pose;
-use ruthenium_sim::scene::{Frame, Scene};
+use ruthenium_sim::scene::{EntityRecord, Frame, OthersTick, Scene};
 use ruthenium_sim::session::{PlayerView, Session};
 use ruthenium_ui::modern::{Rect, ShapeList, UiScale};
 use ruthenium_ui::text::{Fonts, GlyphAtlas, TextList, TextStyle, Weight};
@@ -540,6 +540,10 @@ pub struct WorldView {
     /// The same while the level is frozen too ([`Frame::tick_partial_unfrozen`]): what
     /// players, what carries one and the local player's own view go by.
     pub unfrozen_partial_tick: f32,
+    /// The same going on while the next tick is late ([`Frame::motion_tick_unfrozen`]).
+    pub motion_tick: f32,
+    /// Where the other entities are drawn ([`Frame::others_tick`]).
+    pub others_tick: OthersTick,
     /// The level loading screen stands for the world: it is not drawn yet.
     pub covered: bool,
 }
@@ -555,6 +559,21 @@ fn camera_partial_tick(f: &Frame, now: Instant) -> f32 {
         Some(id) if f.tick_entity_frozen(id) => 1.0,
         _ => f.tick_partial_unfrozen(now),
     }
+}
+
+/// The entity the camera is in when it is not the player, and how far it is through its
+/// tick: as it is drawn ([`Frame::others_tick`]).
+fn camera_entity(f: &Frame, others: OthersTick) -> Option<(&EntityRecord, f32)> {
+    let id = f.camera_entity?;
+    let e = f.others(others).iter().find(|e| e.id == id)?;
+    Some((
+        e,
+        if f.tick_entity_frozen(id) {
+            1.0
+        } else {
+            others.partial
+        },
+    ))
 }
 
 /// The world as the session's latest frame has it, seen from the player's eyes: the
@@ -588,27 +607,23 @@ fn world_view_from_camera(
     let partial_tick = f.partial_tick(now);
     let unfrozen_partial_tick = f.tick_partial_unfrozen(now);
     let camera_partial = camera_partial_tick(f, now);
-    let t = f64::from(camera_partial);
+    let motion_tick = f.motion_tick_unfrozen(now);
+    let others_tick = f.others_tick(now);
     let p = &f.player;
     let mut position: [f64; 3] =
-        std::array::from_fn(|i| p.old_position[i] + (p.position[i] - p.old_position[i]) * t);
+        ruthenium_sim::scene::place_at(p.old_position, p.position, p.on_ground, motion_tick);
     let (mut y_rot, mut x_rot) = (camera.y_rot, camera.x_rot);
     let mut eye_height = p.eye_height;
     // A spectated entity's eyes instead (`Camera.alignWithEntity`, Camera.java:250): its
     // place between its ticks (still while the game is frozen), its head's turn if it
     // lives (`LivingEntity.getViewYRot`), else its body's, and its pitch.
-    if let Some(e) = f
-        .camera_entity
-        .and_then(|id| f.entities.iter().find(|e| e.id == id))
-    {
-        position =
-            std::array::from_fn(|i| e.old_position[i] + (e.position[i] - e.old_position[i]) * t);
+    if let Some((e, a)) = camera_entity(f, others_tick) {
+        position = ruthenium_sim::scene::place_at(e.old_position, e.position, e.on_ground, a);
         let head = e
             .mob
             .as_ref()
             .map(|m| m.head_rot)
             .or_else(|| e.avatar.as_ref().map(|a| a.head_rot));
-        let a = t as f32;
         y_rot = match head {
             Some((old, new)) => rot_lerp(a, old, new),
             None => rot_lerp(a, e.old_rot.0, e.y_rot),
@@ -637,6 +652,8 @@ fn world_view_from_camera(
         frame: camera.frame,
         partial_tick,
         unfrozen_partial_tick,
+        motion_tick,
+        others_tick,
         covered: false,
     }
 }
@@ -972,7 +989,6 @@ mod tests {
     /// world's own stands at 1 then.
     #[test]
     fn the_camera_goes_by_its_entitys_partial_tick() {
-        use ruthenium_sim::scene::EntityRecord;
         let now = Instant::now();
         let mut f = Frame::new(
             now - Duration::from_millis(25),
@@ -1009,12 +1025,20 @@ mod tests {
         });
         f.camera_entity = Some(5);
         assert_eq!(camera_partial_tick(&f, now), 1.0);
+        // It is where the others are drawn, never past its tick; frozen, at its end.
+        let motion = |f: &Frame, at| camera_entity(f, f.others_tick(at)).map(|(_, a)| a);
+        let late = now + Duration::from_millis(60);
+        assert_eq!(motion(&f, now), Some(1.0));
         f.tick_unfrozen.push(5);
         assert_eq!(camera_partial_tick(&f, now), 0.5);
+        assert_eq!(camera_partial_tick(&f, late), 1.0);
+        assert!((motion(&f, now).unwrap() - 0.35).abs() < 1e-6);
+        assert_eq!(motion(&f, late), Some(1.0));
         // One not in the frame: the player's.
         f.tick_unfrozen.clear();
         f.camera_entity = Some(6);
         assert_eq!(camera_partial_tick(&f, now), 0.5);
+        assert_eq!(motion(&f, now), None);
     }
 
     #[test]

@@ -118,6 +118,12 @@ fn blink_visible(since: Instant) -> bool {
     (since.elapsed().as_millis() / BLINK_MS).is_multiple_of(2)
 }
 
+/// A clock in milliseconds (`Util.getMillis`): long labels scroll by it.
+fn clock_millis() -> i64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as i64
+}
+
 fn byte_at_utf16(s: &str, units: usize) -> usize {
     let mut seen = 0;
     for (i, c) in s.char_indices() {
@@ -206,7 +212,8 @@ impl HudLayout {
         );
     }
 
-    /// Draws a standard vanilla button (`widget/button*`) with centered label text.
+    /// Draws a standard vanilla button (`widget/button*`) with its label centred, or
+    /// scrolling if it is wider than the button (many languages' "Sign and Close").
     #[allow(clippy::too_many_arguments)]
     pub(in crate::hud) fn book_button(
         &mut self,
@@ -226,11 +233,8 @@ impl HudLayout {
         };
         self.under.blit(sprite, sprites.texture, x, y, w, h, WHITE);
         let line = memory.lines(label, Wrap::Single, font, lang)[0].clone();
-        let (l, r) = (x + 2, x + w - 2);
-        let cx = ((l + r) / 2).clamp(l + line.width / 2, r - line.width / 2);
-        let ty = (y + y + h - BOOK_LINE_HEIGHT) / 2 + 1;
         let colour = if active { WHITE } else { DISABLED_TEXT };
-        self.styled(&line, [0, 0], 1, cx - line.width / 2, ty, colour, true);
+        self.scrolling_label(&line, [x + 2, y, x + w - 2, y + h], colour, clock_millis());
     }
 
     /// Draws `book.pageIndicator` right-aligned at `(left + 148, top + 16)` in black
@@ -1756,6 +1760,51 @@ mod tests {
             lined.event(key(dialog_scancode::ESCAPE), &f),
             vec![BookOutcome::Close]
         );
+    }
+
+    /// "Sign and Close" is wider than its button in about 45 of the game's languages: it
+    /// scrolls inside it (and once ended the client).
+    #[test]
+    fn a_label_wider_than_its_button_scrolls_in_it() {
+        let f = font();
+        let mut l = lang();
+        let names = Names(RefCell::new(Vec::new()));
+        let sprites = names.sprites();
+        let mut screen = BookScreen::edit(Hand::Off, vec!["Page".into()], "Developer".into());
+        screen.layout([480, 270], &f);
+        screen.event(click(150, 206), &f);
+        assert!(screen.is_sign());
+        let mut layers = DialogLayers::default();
+        // Six wide a letter, in 94: 15 letters fit, 16 don't.
+        for (letters, fits) in [(1, true), (15, true), (16, false), (40, false)] {
+            let label = "W".repeat(letters);
+            l.insert("book.finalizeButton".into(), label.clone());
+            let cx = BookDrawContext {
+                sprites: &sprites,
+                font: &f,
+                lang: &l,
+                book_texture: Some(7),
+                nick: None,
+                container_preview: None,
+            };
+            screen.memory = HudMemory::default();
+            screen.draw(&mut layers, &cx);
+            let shown = |t: &&super::super::HudText| {
+                t.line
+                    .as_ref()
+                    .is_some_and(|l| l.chars.iter().map(|(c, _)| *c).eq(label.chars()))
+            };
+            let layout = &layers.layers()[0].layout;
+            let t = layout.texts().iter().find(shown).expect("the label");
+            let (x, width) = (t.x as i32, letters as i32 * 6);
+            assert_eq!(t.y, 202.0);
+            if fits {
+                assert_eq!((x, t.clip), (189 - width / 2, None), "{letters}");
+            } else {
+                assert_eq!(t.clip, Some([142, 196, 236, 216]), "{letters}");
+                assert!((142 - (width - 94)..=142).contains(&x), "{letters}: {x}");
+            }
+        }
     }
 
     #[test]

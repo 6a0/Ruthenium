@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use ruthenium_protocol::dialog::{self as d, AfterAction, ClickEvent, Dialog, Kind, Text};
 use ruthenium_protocol::text::{Active, HoverEvent};
+use ruthenium_render::DialogKind;
 use ruthenium_sim::command::CommandCheck;
 use ruthenium_sim::session::Session;
 use ruthenium_ui::hud::ChatTooltip;
@@ -160,16 +161,7 @@ pub(super) fn hover_tooltip(
 
 /// `Util.getPlatform().openUri`.
 fn open_uri(url: &str) {
-    let opener = if cfg!(target_os = "windows") {
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(url).spawn()
-    };
-    if let Err(e) = opener {
+    if let Err(e) = ruthenium_auth::open_browser(url) {
         eprintln!("[dialog] couldn't open {url}: {e}");
     }
 }
@@ -352,10 +344,7 @@ impl Menu {
                 self.dialogs.chat = Some(chat);
             }
         }
-        if matches!(self.screen, Screen::Settings) {
-            self.settings_screen = None;
-            self.save_settings();
-        }
+        self.options_gone();
         self.pause = None;
         self.game.release(self.session.as_ref());
         self.screen = Screen::Dialog;
@@ -474,6 +463,25 @@ impl Menu {
         }
     }
 
+    /// Whether the dialog that is up came before the player was in the world.
+    pub(super) fn dialog_while_joining(&self) -> bool {
+        matches!(self.screen, Screen::Dialog) && self.dialogs.base == Back::Connecting
+    }
+
+    /// A dialog as the configuration's are, over the joining screen.
+    #[cfg(test)]
+    pub(super) fn dialog_shown_while_joining(&mut self) {
+        self.screen = Screen::Dialog;
+        self.dialogs.base = Back::Connecting;
+    }
+
+    /// The level is in while a dialog shows: the world comes after it.
+    pub(super) fn dialog_over_world(&mut self) {
+        if self.dialogs.base == Back::Connecting {
+            self.dialogs.base = Back::World;
+        }
+    }
+
     /// The session is gone: the dialogs with it.
     pub(super) fn dialog_session_over(&mut self) {
         self.dialogs.stack.clear();
@@ -560,7 +568,7 @@ impl Menu {
                 self.click_over_chat(from);
                 let screen = self.dialog_new_screen(ScreenKind::Confirm {
                     title: d::translatable("chat.link.confirm"),
-                    message: d::literal(&url),
+                    message: d::literal(&shown_url(&url)),
                     warning: Some(d::translatable("chat.link.warning")),
                     buttons: vec![
                         (d::translatable("gui.yes"), 100),
@@ -903,7 +911,7 @@ impl Menu {
                 self.settings.settings.force_unicode_font,
             );
             let size = [gui.width as i32, gui.height as i32];
-            let outcomes = renderer.dialog_frame(|frame| {
+            let outcomes = renderer.dialog_frame(DialogKind::Book, |frame| {
                 let Some(mut f) = frame else {
                     return Vec::new();
                 };
@@ -914,7 +922,7 @@ impl Menu {
             }
             return;
         }
-        let outcomes = renderer.dialog_frame(|frame| match frame {
+        let outcomes = renderer.dialog_frame(DialogKind::Dialog, |frame| match frame {
             Some(mut f) => self.dialog_draw_frame(pixel_size, &mut f),
             None => {
                 self.dialogs.queued.clear();
@@ -949,6 +957,61 @@ impl Menu {
                 .plain();
         Some((d, self.mods.nick_text(label)))
     }
+}
+
+/// The address `url` as the confirmation shows it. What would colour or hide the words
+/// after it (`§`, which starts a formatting code), turn their order round or pass for an
+/// empty place is shown percent-encoded, as a browser's address bar does; so is all of
+/// the server's name that is not ASCII. The prompt has 15 lines, so of a name too long
+/// for it the end is shown, which says whose it is, and of the rest the beginning. What
+/// opens is the address itself.
+fn shown_url(url: &str) -> String {
+    const NAME: usize = 100;
+    const REST: usize = 300;
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[start..]
+        .find(['/', '?', '#', '\\'])
+        .map_or(url.len(), |i| start + i);
+    let encoded = |part: &str, name: bool| {
+        let mut shown = String::with_capacity(part.len());
+        for c in part.chars() {
+            let hides = matches!(
+                c,
+                '§' | '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}'
+                    | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+                    | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
+                    | '\u{FFF0}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}'
+            );
+            if hides || name && !c.is_ascii() {
+                for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                    shown.push_str(&format!("%{b:02X}"));
+                }
+            } else {
+                shown.push(c);
+            }
+        }
+        shown
+    };
+    let mut shown = url[..start].to_owned();
+    // (All ASCII by now.)
+    let name = encoded(&url[start..end], true);
+    if name.len() > NAME {
+        shown.push('…');
+        shown.push_str(&name[name.len() - NAME..]);
+    } else {
+        shown.push_str(&name);
+    }
+    let rest = encoded(&url[end..], false);
+    match rest.char_indices().nth(REST) {
+        Some((cut, _)) => {
+            shown.push_str(&rest[..cut]);
+            shown.push('…');
+        }
+        None => shown.push_str(&rest),
+    }
+    shown
 }
 
 #[cfg(test)]
@@ -1024,6 +1087,34 @@ mod tests {
     }
 
     const ON: (f64, f64) = (10.0, 195.0);
+
+    /// Black words, or words turned round, would hide where a link goes.
+    #[test]
+    fn a_links_address_is_shown_whole_and_plain() {
+        let url = "https://example.com/§0\u{202E}a\u{200B}ä";
+        let mut m = chat_with(click(ClickEvent::OpenUrl(url.into())));
+        assert!(m.chat_click(ON, false, Instant::now()));
+        let top = m.dialogs.stack.last().unwrap();
+        let shown = format!("{:?}", top.screen);
+        let plain = "https://example.com/%C2%A70%E2%80%AEa%E2%80%8Bä";
+        assert!(shown.contains(plain), "{shown}");
+        // What is copied, or opened, is the address.
+        m.dialog_outcome(Outcome::Pressed(1));
+        assert_eq!(m.dialog_take_clipboard().as_deref(), Some(url));
+        assert_eq!(
+            super::shown_url("http://a.b/c?d=e%20f"),
+            "http://a.b/c?d=e%20f"
+        );
+        // Whose it is shows however much comes before or after it.
+        let filler = "\u{FFA0}\u{2800}".repeat(400);
+        let shown = super::shown_url(&format!("https://google.com{filler}@evil.com/{filler}"));
+        assert!(shown.starts_with("https://…") && shown.contains("@evil.com/%EF%BE%A0"));
+        assert!(
+            shown.ends_with('…') && shown.chars().count() < 450,
+            "{shown}"
+        );
+        assert_eq!(super::shown_url("https://ä.b?ä"), "https://%C3%A4.b?ä");
+    }
 
     #[test]
     fn a_link_asks_first_in_vanillas_words_and_goes_back_to_the_chat() {

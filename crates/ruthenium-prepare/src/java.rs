@@ -4,6 +4,7 @@
 //! Java runtimes the launcher downloaded (Mojang's own runtime first), `JAVA_HOME`,
 //! then `java` on `PATH`. Each candidate is started once to read its version.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -91,7 +92,8 @@ pub fn find_java(
                 JavaSource::JavaHome,
             ));
         }
-        candidates.push((PathBuf::from(JAVA_EXE), JavaSource::Path));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        candidates.extend(on_path(&path).map(|p| (p, JavaSource::Path)));
     }
 
     let mut tried = Vec::new();
@@ -113,6 +115,16 @@ pub fn find_java(
         required: req.major,
         tried,
     })
+}
+
+/// The `java`s in the folders of `path` (the `PATH` variable). Looked for here because
+/// Windows, given only a name, looks beside the running program first: in the Downloads
+/// folder, where anything may lie. For the same reason only whole paths count.
+fn on_path(path: &OsStr) -> impl Iterator<Item = PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(JAVA_EXE))
+        .filter(|exe| exe.is_file())
 }
 
 /// Collects `<dir>/bin/java` up to `depth` levels below `root`.
@@ -201,6 +213,26 @@ mod tests {
         let mut found = Vec::new();
         find_java_exes(&root.join("runtime"), SEARCH_DEPTH, &mut found);
         assert_eq!(found, [home.join("bin").join(JAVA_EXE)]);
+    }
+
+    #[test]
+    fn java_on_the_path_is_found_in_whole_paths_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (with, without) = (tmp.path().join("with"), tmp.path().join("without"));
+        for dir in [&with, &without] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(with.join(JAVA_EXE), b"").unwrap();
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+        let found: Vec<PathBuf> = on_path(&path(&[&without, &with])).collect();
+        assert_eq!(found, [with.join(JAVA_EXE)]);
+        // A folder named from the current one is passed over, with a java in it too (the
+        // tests run in this crate's folder).
+        let here = tempfile::Builder::new().tempdir_in(".").unwrap();
+        std::fs::write(here.path().join(JAVA_EXE), b"").unwrap();
+        let named = Path::new(here.path().file_name().unwrap());
+        assert!(named.join(JAVA_EXE).is_file());
+        assert_eq!(on_path(&path(&[named, Path::new("")])).count(), 0);
     }
 
     #[test]

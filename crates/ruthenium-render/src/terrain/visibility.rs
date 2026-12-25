@@ -293,6 +293,8 @@ struct Node {
     sources: u8,
     /// Every direction travelled on the way to it.
     directions: u8,
+    /// The walk has gone on from it, through what it connected then.
+    walked: bool,
     /// The walk it was last reached in; the graph's own: reached.
     pass: u32,
 }
@@ -303,8 +305,29 @@ const UNREACHED: Node = Node {
     sent: false,
     sources: 0,
     directions: 0,
+    walked: false,
     pass: 0,
 };
+
+impl Node {
+    /// The directions the walk goes on in from here: the faces that can be seen from one
+    /// it was entered by, but for a step back in a direction opposite to one travelled.
+    /// The camera's own section, entered by none, is looked out of on every side.
+    fn exits(&self) -> u8 {
+        let mut seen = 0u8;
+        if self.sources == 0 {
+            seen = 0b11_1111;
+        }
+        let mut sources = self.sources;
+        while sources != 0 {
+            let s = sources.trailing_zeros() as usize;
+            sources &= sources - 1;
+            seen |= self.connectivity.0[s ^ 1];
+        }
+        let back = ((self.directions & 0b01_0101) << 1) | ((self.directions & 0b10_1010) >> 1);
+        seen & !back
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Column {
@@ -656,6 +679,7 @@ impl Graph {
         n.pass = self.pass;
         n.sources = sources;
         n.directions = directions;
+        n.walked = false;
         let count = self.count as u32;
         let col = self.columns[(node / count) as usize].at;
         let y = (node % count) as i32;
@@ -808,32 +832,11 @@ impl Graph {
             let y = (node % count) as i32;
             let section = [column.at.0, self.lowest + y, column.at.1];
             let n = self.nodes[node as usize];
-            let mut allowed = if smart {
-                if n.sources != 0 && !n.known {
-                    continue;
-                }
-                let mut mask = if n.sources == 0 {
-                    0b11_1111u8
-                } else {
-                    let mut m = 0u8;
-                    let mut srcs = n.sources;
-                    while srcs != 0 {
-                        let s = srcs.trailing_zeros() as usize;
-                        srcs &= srcs - 1;
-                        m |= n.connectivity.0[s ^ 1];
-                    }
-                    m
-                };
-                // Never turn back in a direction opposite to one already travelled.
-                let opp = ((n.directions & 0b01_0101) << 1) | ((n.directions & 0b10_1010) >> 1);
-                mask &= !opp;
-                if mask == 0 {
-                    continue;
-                }
-                mask
-            } else {
-                0b11_1111u8
-            };
+            if smart && n.sources != 0 && !n.known {
+                continue;
+            }
+            self.nodes[node as usize].walked = true;
+            let mut allowed = if smart { n.exits() } else { 0b11_1111u8 };
             let mut from_centre = None;
             let distant = (0..3).any(|a| (section[a] - origin[a]).abs() > NEAR_SECTIONS);
             while allowed != 0 {
@@ -885,7 +888,16 @@ impl Graph {
                     }
                 }
                 if self.visited(next) {
-                    self.nodes[next as usize].sources |= 1 << d;
+                    // A walk from the camera's section enters a section by every face it
+                    // can before it goes on from there. One that goes on from where a
+                    // mesh or a chunk arrived may enter it by another face later: what
+                    // only that face sees is still to be walked to.
+                    let entered = &mut self.nodes[next as usize];
+                    let before = entered.exits();
+                    entered.sources |= 1 << d;
+                    if smart && entered.walked && entered.exits() & !before != 0 {
+                        self.queue.push_back(next);
+                    }
                 } else {
                     self.reach(next, 1 << d, n.directions | 1 << d);
                 }
@@ -947,6 +959,11 @@ impl Visibility {
         self.deltas.try_recv().ok()
     }
 
+    /// Whether nothing will answer any more: the thread broke, or never started.
+    pub fn is_gone(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     pub fn stop(&mut self) {
         self.batches = None;
         if let Some(t) = self.thread.take() {
@@ -988,6 +1005,31 @@ mod tests {
         let mut c = Connectivity::NONE;
         c.join(faces.iter().fold(0, |m, f| m | 1 << f));
         c
+    }
+
+    /// A thread that breaks is noticed (its numbers overflow here), and one that waits
+    /// for work is not taken for one.
+    #[test]
+    fn a_walk_that_breaks_is_noticed() {
+        let mut v = Visibility::start();
+        assert!(!v.is_gone());
+        let mut wide = camera([0, 0, 0]);
+        wide.view_distance = i32::MAX;
+        v.send(Batch {
+            seq: 1,
+            camera: wide,
+            events: vec![Event::Level {
+                lowest: 0,
+                count: 24,
+            }],
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !v.is_gone() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(v.poll(), None);
+        v.stop();
     }
 
     #[test]
@@ -1277,6 +1319,89 @@ mod tests {
         let mut sim = Sim::new(0, 2);
         sim.step(camera([0, 10, 0]), vec![chunk(0, 0, &[OPEN; 2])]);
         assert!(sim.sees(0, 1, 0) && !sim.sees(0, 0, 0));
+    }
+
+    #[test]
+    fn a_section_entered_by_another_face_later_is_left_by_what_that_face_sees() {
+        // (1, 1) is entered from the west, by way of (0, 1), and from the north, by way
+        // of (1, 0). Only its north face sees the south.
+        let parted = only(&[WEST, UP]).union(only(&[NORTH, SOUTH]));
+        let chunks = |north: Option<Connectivity>| {
+            vec![
+                chunk(0, 0, &[OPEN]),
+                chunk(0, 1, &[OPEN]),
+                chunk(1, 0, &[north]),
+                chunk(1, 1, &[Some(parted)]),
+                chunk(1, 2, &[OPEN]),
+            ]
+        };
+        let mut sim = Sim::new(0, 1);
+        sim.step(camera([0, 0, 0]), chunks(None));
+        assert!(sim.sees(1, 0, 1) && !sim.sees(1, 0, 2));
+        // The mesh of (1, 0) comes last: what a walk from the start finds is reached.
+        let delta = sim.step(
+            camera([0, 0, 0]),
+            vec![Event::Section {
+                key: [1, 0, 0],
+                connectivity: Connectivity::ALL,
+            }],
+        );
+        assert!(!delta.full);
+        assert_eq!(delta.added, vec![[1, 0, 2]]);
+        let mut whole = Sim::new(0, 1);
+        whole.step(camera([0, 0, 0]), chunks(OPEN));
+        assert_eq!(whole.reached, sim.reached);
+    }
+
+    #[test]
+    fn meshes_in_any_order_reach_what_a_walk_from_the_start_does() {
+        // Near the camera, where no line back is asked for, what is reached is a matter
+        // of what connects alone.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for round in 0..200 {
+            let mut keys = Vec::new();
+            for x in -3..=3 {
+                for z in -3..=3 {
+                    for y in 0..3 {
+                        let mut c = Connectivity::NONE;
+                        for _ in 0..2 {
+                            c.join(1 << below(6) | 1 << below(6) | 1 << below(6));
+                        }
+                        keys.push(([x, y, z], c));
+                    }
+                }
+            }
+            let bare = || {
+                (-3..=3)
+                    .flat_map(|x| (-3..=3).map(move |z| chunk(x, z, &[None; 3])))
+                    .collect::<Vec<_>>()
+            };
+            let section = |&(key, connectivity): &(SectionKey, Connectivity)| Event::Section {
+                key,
+                connectivity,
+            };
+            let eye = camera([0, 1, 0]);
+            let mut whole = Sim::new(0, 3);
+            let mut events = bare();
+            events.extend(keys.iter().map(section));
+            whole.step(eye, events);
+            for i in (1..keys.len()).rev() {
+                keys.swap(i, below(i + 1));
+            }
+            let mut sim = Sim::new(0, 3);
+            sim.step(eye, bare());
+            for few in keys.chunks(7) {
+                let delta = sim.step(eye, few.iter().map(section).collect());
+                assert!(!delta.full);
+            }
+            assert_eq!(sim.reached, whole.reached, "round {round}");
+        }
     }
 
     #[test]

@@ -1606,6 +1606,11 @@ pub mod play {
             transaction_id: i32,
             tag: Option<crate::nbt::Tag>,
         },
+        /// `ClientboundDebugSamplePacket`: the times of a server tick, in nanoseconds, as
+        /// `TpsDebugDimensions` orders them (its one kind of sample, `TICK_TIME`).
+        DebugSample {
+            sample: Vec<i64>,
+        },
         /// `ClientboundPongResponsePacket`: the number a `ping_request` carried, echoed.
         PongResponse {
             time: i64,
@@ -1877,6 +1882,17 @@ pub mod play {
         SetTime {
             game_time: i64,
             clocks: Vec<(i32, ClockState)>,
+        },
+        /// `ClientboundSetDefaultSpawnPositionPacket`: where the world's spawn is, which
+        /// compasses point to: its dimension and packed block position (which way one
+        /// faces there is skipped).
+        SetDefaultSpawnPosition {
+            dimension: String,
+            position: i64,
+        },
+        /// `ClientboundSetChunkCacheRadiusPacket`: how many chunks far the server sends.
+        SetChunkCacheRadius {
+            radius: i32,
         },
         /// `ClientboundInitializeBorderPacket`: the whole world border.
         InitializeBorder {
@@ -2296,6 +2312,13 @@ pub mod play {
                     transaction_id: r.varint()?,
                     tag: r.nbt()?,
                 },
+                C::DebugSample => {
+                    let n = r.count(16)?;
+                    let sample = (0..n).map(|_| r.i64()).collect::<Result<_, _>>()?;
+                    // (`RemoteDebugSampleType`: only one.)
+                    r.varint()?;
+                    Clientbound::DebugSample { sample }
+                }
                 C::PongResponse => Clientbound::PongResponse { time: r.i64()? },
                 C::SetEntityMotion => Clientbound::SetEntityMotion {
                     entity_id: r.varint()?,
@@ -2680,6 +2703,19 @@ pub mod play {
                     }
                     Clientbound::SetTime { game_time, clocks }
                 }
+                C::SetDefaultSpawnPosition => {
+                    let dimension = r.identifier()?;
+                    let position = r.i64()?;
+                    let _yaw = r.f32()?;
+                    let _pitch = r.f32()?;
+                    Clientbound::SetDefaultSpawnPosition {
+                        dimension,
+                        position,
+                    }
+                }
+                C::SetChunkCacheRadius => Clientbound::SetChunkCacheRadius {
+                    radius: r.varint()?,
+                },
                 C::InitializeBorder => Clientbound::InitializeBorder {
                     center: [r.f64()?, r.f64()?],
                     old_size: r.f64()?,
@@ -2850,6 +2886,17 @@ pub mod play {
 
     pub fn pong(id: i32) -> Vec<u8> {
         wire::packet(pl::Serverbound::Pong.id(), |o| wire::write_i32(o, id))
+    }
+
+    /// `ServerboundDebugSubscriptionRequestPacket`: what the client wants to be told for
+    /// its debug views, by the ids of the `debug_subscription` registry.
+    pub fn debug_subscription_request(ids: &[i32]) -> Vec<u8> {
+        wire::packet(pl::Serverbound::DebugSubscriptionRequest.id(), |o| {
+            wire::write_varint(o, ids.len() as i32);
+            for id in ids {
+                wire::write_varint(o, *id);
+            }
+        })
     }
 
     /// `ServerboundPingRequestPacket`: a number for the server to echo
@@ -4219,6 +4266,22 @@ mod tests {
                 tag: Some(sign),
             }
         );
+        assert_eq!(
+            play::Clientbound::decode(97, &[12]).unwrap(),
+            play::Clientbound::SetChunkCacheRadius { radius: 12 }
+        );
+        let mut spawn = Vec::new();
+        wire::write_string(&mut spawn, "minecraft:overworld");
+        wire::write_i64(&mut spawn, -5);
+        wire::write_f32(&mut spawn, 90.0);
+        wire::write_f32(&mut spawn, 0.0);
+        assert_eq!(
+            play::Clientbound::decode(99, &spawn).unwrap(),
+            play::Clientbound::SetDefaultSpawnPosition {
+                dimension: "minecraft:overworld".into(),
+                position: -5,
+            }
+        );
         let mut t = Vec::new();
         wire::write_i64(&mut t, 123_456);
         wire::write_varint(&mut t, 1);
@@ -4307,6 +4370,24 @@ mod tests {
             }
         );
         assert_eq!(pl::Clientbound::TagQuery.id(), 126);
+    }
+
+    #[test]
+    fn the_server_ticks_are_asked_for_and_read() {
+        let id = pl::Serverbound::DebugSubscriptionRequest.id() as u8;
+        assert_eq!(play::debug_subscription_request(&[0]), [id, 1, 0]);
+        assert_eq!(play::debug_subscription_request(&[]), [id, 0]);
+        let mut body = vec![4];
+        for v in [50_000_000i64, 3_000_000, 200_000, 46_000_000] {
+            body.extend(v.to_be_bytes());
+        }
+        body.push(0);
+        assert_eq!(
+            play::Clientbound::decode(pl::Clientbound::DebugSample.id(), &body).unwrap(),
+            play::Clientbound::DebugSample {
+                sample: vec![50_000_000, 3_000_000, 200_000, 46_000_000]
+            }
+        );
     }
 
     #[test]

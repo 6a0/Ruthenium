@@ -5,6 +5,7 @@
 //! [`ruthenium_ui::hud::toast::ToastManager`], over every screen.
 
 use ruthenium_protocol::advancement::SeenAdvancements;
+use ruthenium_render::DialogKind;
 use ruthenium_ui::hud::advancements::{
     AdvancementDrawContext, AdvancementOutcome, AdvancementTabChoice, AdvancementsScreen,
 };
@@ -255,7 +256,7 @@ impl Menu {
         let millis = now.saturating_duration_since(self.started).as_millis() as i64;
         if showing {
             self.dialog_layers_active = true;
-            let out = renderer.dialog_frame(|frame| {
+            let out = renderer.dialog_frame(DialogKind::Advancements, |frame| {
                 let Some(mut f) = frame else {
                     return Vec::new();
                 };
@@ -272,7 +273,7 @@ impl Menu {
         if !self.advancements.toasts.is_empty() && self.hud {
             self.dialog_layers_active = true;
             let toasts = &mut self.advancements.toasts;
-            renderer.dialog_frame(|frame| {
+            renderer.dialog_frame(DialogKind::Toasts, |frame| {
                 if let Some(f) = frame {
                     let cx = ToastDrawContext {
                         sprites: f.sprites,

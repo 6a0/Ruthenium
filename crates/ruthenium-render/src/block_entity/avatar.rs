@@ -396,13 +396,19 @@ pub(super) struct CapePose {
     pub lean_sideways: f32,
 }
 
+impl CapePose {
+    pub fn pitch(self) -> f32 {
+        (6.0 + self.lean / 2.0 + self.flap) * DEGREE
+    }
+}
+
 /// A figure ready to be drawn.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Figure {
     /// From the model's space to blocks from the camera.
     pub transform: Affine,
     pub limbs: Limbs,
-    cape: CapePose,
+    pub(super) cape: CapePose,
     chest: Chest,
     parts: u8,
     spectator: bool,
@@ -413,11 +419,13 @@ pub(super) struct Figure {
 pub(super) struct Moment {
     pub partial: f32,
     pub camera: [f64; 3],
+    /// The same for where it is and how it is turned ([`super::renderer::PlayerView::motion`]).
+    pub motion: f32,
 }
 
 /// Where an entity is between its last two ticks.
 pub(super) fn position(e: &EntityRecord, partial: f32) -> [f64; 3] {
-    std::array::from_fn(|i| mth::lerp_f64(f64::from(partial), e.old_position[i], e.position[i]))
+    ruthenium_sim::scene::place_at(e.old_position, e.position, e.on_ground, partial)
 }
 
 /// Parameters of `InventoryScreen.renderEntityInInventoryFollowsMouse`.
@@ -468,7 +476,7 @@ pub(super) fn inventory_transform(
 impl Figure {
     #[cfg(test)]
     pub fn new(e: &EntityRecord, r: &AvatarRecord, at: Moment) -> Figure {
-        Figure::new_with_cape(e, r, at, true)
+        Figure::new_with_cape(e, r, at, true, None)
     }
 
     /// Computes `(body, y_rot, x_rot, walk_position, walk_speed)` for a common standing/crouching
@@ -479,6 +487,7 @@ impl Figure {
         e: &EntityRecord,
         r: &AvatarRecord,
         partial: f32,
+        pitch: Option<f32>,
     ) -> (f32, f32, f32, f32, f32) {
         let body_rot = mth::rot_lerp(partial, r.body_rot.0, r.body_rot.1);
         let head_rot = mth::rot_lerp(partial, r.head_rot.0, r.head_rot.1);
@@ -491,13 +500,13 @@ impl Figure {
             None => body_rot,
         };
         let y_rot = mth::wrap_degrees(head_rot - body);
-        let x_rot = mth::lerp(partial, r.old_rot.1, e.x_rot);
+        let x_rot = pitch.unwrap_or_else(|| mth::lerp(partial, r.old_rot.1, e.x_rot));
         let walks = e.vehicle.is_none() && r.alive;
         let (walk_position, walk_speed) = if walks {
             let (old, now) = r.walk_speed;
             (
                 r.walk_position - now * (1.0 - partial),
-                mth::lerp(partial, old, now).min(1.0),
+                mth::lerp(partial, old, now).clamp(0.0, 1.0),
             )
         } else {
             (0.0, 0.0)
@@ -541,14 +550,16 @@ impl Figure {
     }
 
     /// Same as [`Self::new`], skipping [`cape_pose`] trigonometry when the player has no
-    /// visible cape texture.
+    /// visible cape texture; `pitch` stands for the head's own (the local player's, which
+    /// the mouse has turned since the frame was published).
     pub fn new_with_cape(
         e: &EntityRecord,
         r: &AvatarRecord,
         at: Moment,
         need_cape: bool,
+        pitch: Option<f32>,
     ) -> Figure {
-        let p = at.partial;
+        let p = at.motion;
         let body_rot = mth::rot_lerp(p, r.body_rot.0, r.body_rot.1);
         let head_rot = mth::rot_lerp(p, r.head_rot.0, r.head_rot.1);
         let body = match r.vehicle_body {
@@ -561,7 +572,7 @@ impl Figure {
             None => body_rot,
         };
         let y_rot = mth::wrap_degrees(head_rot - body);
-        let x_rot = mth::lerp(p, r.old_rot.1, e.x_rot);
+        let x_rot = pitch.unwrap_or_else(|| mth::lerp(p, r.old_rot.1, e.x_rot));
         let here = position(e, p);
         let from: [f32; 3] = std::array::from_fn(|i| (here[i] - at.camera[i]) as f32);
         Figure::build(
@@ -574,6 +585,7 @@ impl Figure {
             y_rot,
             x_rot,
             r,
+            at.partial,
             p,
             need_cape,
         )
@@ -608,7 +620,8 @@ impl Figure {
         });
         let body_rot = mth::rot_lerp(partial, r.body_rot.0, r.body_rot.1);
         Figure::build(
-            pose_id, passenger, here, [0.0; 3], body, body_rot, y_rot, x_rot, r, partial, true,
+            pose_id, passenger, here, [0.0; 3], body, body_rot, y_rot, x_rot, r, partial, partial,
+            true,
         )
     }
 
@@ -624,6 +637,7 @@ impl Figure {
         mut x_rot: f32,
         r: &AvatarRecord,
         p: f32,
+        motion: f32,
         need_cape: bool,
     ) -> Figure {
         if r.upside_down {
@@ -634,8 +648,8 @@ impl Figure {
         let (walk_position, walk_speed) = if walks {
             let (old, now) = r.walk_speed;
             (
-                r.walk_position - now * (1.0 - p),
-                mth::lerp(p, old, now).min(1.0),
+                r.walk_position - now * (1.0 - motion),
+                mth::lerp(motion, old, now).clamp(0.0, 1.0),
             )
         } else {
             (0.0, 0.0)
@@ -683,7 +697,7 @@ impl Figure {
             transform: stand(pose_id, r, &anim, body, from, p),
             limbs: Limbs::new(&anim),
             cape: if need_cape {
-                cape_pose(r, here, body_rot, p)
+                cape_pose(r, here, body_rot, motion)
             } else {
                 CapePose::default()
             },
@@ -744,7 +758,7 @@ impl Figure {
             let c = self.cape;
             m.then = Affine::IDENTITY
                 .rotate_y(-PI)
-                .rotate_x((6.0 + c.lean / 2.0 + c.flap) * DEGREE)
+                .rotate_x(c.pitch())
                 .rotate_z(c.lean_sideways / 2.0 * DEGREE)
                 .rotate_y((180.0 - c.lean_sideways / 2.0) * DEGREE);
         }
@@ -895,7 +909,7 @@ fn cape_pose(r: &AvatarRecord, here: [f64; 3], body_rot: f32, partial: f32) -> C
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::model::{Model, ModelSet};
     use super::super::player_golden::{BATCH, CASES, LIMBS, SKINS, STANDS};
     use super::*;
@@ -1037,7 +1051,7 @@ mod tests {
         assert!(wrong.is_empty(), "{} batches: {wrong:?}", wrong.len());
     }
 
-    fn record() -> AvatarRecord {
+    pub(in crate::block_entity) fn record() -> AvatarRecord {
         AvatarRecord {
             skin: Arc::new(SkinSource::Player {
                 id: 0,
@@ -1085,7 +1099,7 @@ mod tests {
         }
     }
 
-    fn entity() -> EntityRecord {
+    pub(in crate::block_entity) fn entity() -> EntityRecord {
         EntityRecord {
             id: 1,
             uuid: 0,
@@ -1166,7 +1180,7 @@ mod tests {
     }
 
     /// Every model as one part without boxes, but the cape's on its body.
-    fn cape_model() -> ModelSet {
+    pub(in crate::block_entity) fn cape_model() -> ModelSet {
         let part = |position: [f32; 3], rotation: [f32; 3], faces, children| ModelPart {
             position,
             rotation,
@@ -1206,6 +1220,7 @@ mod tests {
                 r,
                 Moment {
                     partial: 1.0,
+                    motion: 1.0,
                     camera: [0.0; 3],
                 },
             );
@@ -1257,6 +1272,7 @@ mod tests {
                 r,
                 Moment {
                     partial: 0.5,
+                    motion: 0.5,
                     camera: [10.0, 60.0, 5.0],
                 },
             )
@@ -1366,6 +1382,7 @@ mod tests {
             &r,
             Moment {
                 partial: 1.0,
+                motion: 1.0,
                 camera: [0.0; 3],
             },
         );
@@ -1536,5 +1553,40 @@ mod tests {
         );
         assert!((fig_flip.limbs.head.turn[0] + fig_u.limbs.head.turn[0]).abs() < 1e-6);
         assert!((fig_flip.limbs.head.turn[1] + fig_r.limbs.head.turn[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remote_cape_flutters_even_when_strafing_without_forward_lean() {
+        use super::super::cape::{CapePhysics, Cloth};
+        let mut cloth = Cloth::default();
+        let config = CapePhysics {
+            stiffness: 0.5,
+            flutter: 0.4,
+        };
+        let mut r = record();
+        let mut e = entity();
+        let mut curve = Vec::new();
+        for frame in 0..=90 {
+            r.age = frame / 3;
+            if frame > 30 {
+                e.old_position[0] = -0.25;
+                r.cloak = (e.old_position, e.position);
+            }
+            let at = Moment {
+                partial: (frame % 3) as f32 / 3.0,
+                camera: [0.0; 3],
+                motion: (frame % 3) as f32 / 3.0,
+            };
+            let figure = Figure::new_with_cape(&e, &r, at, true, None);
+            let seconds = (f64::from(r.age) + f64::from(at.motion)) / 20.0;
+            curve.push(
+                cloth
+                    .advance_player(&e, seconds, figure.cape, config, 1.0)
+                    .curve_degrees(),
+            );
+        }
+        assert!(curve[..30].iter().all(|&angle| angle < 5));
+        let moving = &curve[50..];
+        assert!(moving.iter().max().unwrap() - moving.iter().min().unwrap() > 10);
     }
 }

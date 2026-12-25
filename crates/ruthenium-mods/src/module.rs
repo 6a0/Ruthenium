@@ -890,6 +890,7 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::view::FovChanger,
     &crate::modules::view::Zoom,
     &crate::modules::view::ItemPhysics,
+    &crate::modules::view::Capes,
     &crate::modules::overlays::Overlays,
     &crate::modules::overlays::HitColour,
     &crate::modules::hitboxes::Hitboxes,

@@ -16,7 +16,7 @@ dev-offline = []
 
 [dependencies]
 aes = "0.9.4"
-base64 = "0.22.1"
+base64 = "0.23.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4.3"
 hickory-resolver = "0.26.3"

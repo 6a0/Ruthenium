@@ -49,10 +49,7 @@ impl Menu {
         if matches!(self.screen, Screen::Chat(_)) {
             self.chat_removed(ExitReason::Interrupted);
         }
-        if matches!(self.screen, Screen::Settings) {
-            self.settings_screen = None;
-            self.save_settings();
-        }
+        self.options_gone();
         self.pause = None;
         self.game.release(self.session.as_ref());
         self.container.held = None;

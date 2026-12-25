@@ -524,6 +524,17 @@ fn item_models_bake_from_the_game() {
         block_state: &[],
         has_component: &none,
         local_time: None,
+        custom: ruthenium_assets::item::CustomModelData::default(),
+        bundle_fullness: 0.0,
+        bundle_selected: false,
+        cast: false,
+        selected: false,
+        carried: false,
+        shift: false,
+        cooldown: 0.0,
+        dimension: None,
+        entity_type: None,
+        needle: None,
     };
     let resolve = |id: &str, held: &Held<'_>| {
         let mut out = Vec::new();
@@ -532,6 +543,7 @@ fn item_models_bake_from_the_game() {
             .map(|d| match d {
                 Drawn::Model { mesh, tints, .. } => (mesh, tints.to_vec(), None),
                 Drawn::Special { special, base, .. } => (base, Vec::new(), Some(special)),
+                Drawn::BundleItem => panic!("no bundle is open"),
             })
             .collect::<Vec<_>>()
     };

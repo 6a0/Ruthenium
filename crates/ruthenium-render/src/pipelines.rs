@@ -22,8 +22,8 @@ pub const PARTICLE_VERTEX: VertexInput = VertexInput {
             format: vk::Format::R32G32B32A32_SFLOAT,
         },
         VertexAttribute {
-            offset: 48,
-            format: vk::Format::R32G32B32A32_UINT,
+            offset: 56,
+            format: vk::Format::R32G32_UINT,
         },
         VertexAttribute {
             offset: 64,
@@ -37,6 +37,14 @@ pub const PARTICLE_VERTEX: VertexInput = VertexInput {
             offset: 96,
             format: vk::Format::R32G32_SFLOAT,
         },
+        VertexAttribute {
+            offset: 48,
+            format: vk::Format::R8G8B8A8_UNORM,
+        },
+        VertexAttribute {
+            offset: 52,
+            format: vk::Format::R8G8B8A8_UNORM,
+        },
     ],
     per_instance: true,
     instance_stride: 0,
@@ -45,16 +53,26 @@ pub const PARTICLE_VERTEX: VertexInput = VertexInput {
 
 /// Dual-binding vertex layout for `ModelPlan*` (`PLAN_SSBO`) pipelines: binding 0 carries
 /// the 24-byte mesh vertex (`a_position`, `a_uv`, `a_normal`), and binding 1 carries the
-/// 16-byte per-instance `PlayerPlanPart` (`uvec4 a_plan` at location 3).
+/// 16-byte per-instance `PlayerPlanPart` (`uvec4 a_plan` at location 3, and its colour
+/// word's bytes read as a colour, `a_plan_colour` at location 4).
 pub const MODEL_PLAN_VERTEX: VertexInput = VertexInput {
     stride: crate::block_entity::renderer::MODEL_VERTEX.stride,
     attributes: crate::block_entity::renderer::MODEL_VERTEX.attributes,
     per_instance: false,
     instance_stride: 16,
-    instance_attributes: &[VertexAttribute {
-        offset: 0,
-        format: vk::Format::R32G32B32A32_UINT,
-    }],
+    instance_attributes: &[
+        PLAN_PART,
+        VertexAttribute {
+            offset: 8,
+            format: vk::Format::R8G8B8A8_UNORM,
+        },
+    ],
+};
+
+/// A `PlayerPlanPart`'s four words.
+const PLAN_PART: VertexAttribute = VertexAttribute {
+    offset: 0,
+    format: vk::Format::R32G32B32A32_UINT,
 };
 
 /// [`MODEL_PLAN_VERTEX`] without the normal, which `model_plan_outline.vert` does not
@@ -64,7 +82,7 @@ pub const MODEL_PLAN_OUTLINE_VERTEX: VertexInput = VertexInput {
     attributes: crate::block_entity::renderer::MODEL_OUTLINE_VERTEX.attributes,
     per_instance: false,
     instance_stride: 16,
-    instance_attributes: MODEL_PLAN_VERTEX.instance_attributes,
+    instance_attributes: &[PLAN_PART],
 };
 
 /// Position-only vertex layout for `sky_flat.vert` reading from `SKY_VERTEX`'s 24-byte stride.
@@ -198,11 +216,16 @@ pub enum PipelineId {
     /// What only leaves its depth (`RenderPipelines.WATER_MASK`: a boat's water patch,
     /// which keeps the water out of the boat).
     ModelWaterMask,
-    /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
+    /// Dynamic per-corner lit quads (end crystal beams, paintings, the fire over the view).
     LitQuadSolid,
     LitQuadCutout,
     LitQuadCutoutRepeat,
     LitQuadTranslucent,
+    /// Blocks out of their place, falling or moved by pistons (`RenderPipelines.SOLID_BLOCK`,
+    /// `CUTOUT_BLOCK`, `TRANSLUCENT_BLOCK`).
+    LitBlockSolid,
+    LitBlockCutout,
+    LitBlockTranslucent,
     /// A beacon's beam, whose picture repeats up it (`RenderPipelines.BEACON_BEAM_OPAQUE`),
     /// and what is seen through around it (`BEACON_BEAM_TRANSLUCENT`: blended, its
     /// depth tested and not written).
@@ -281,6 +304,7 @@ pub enum PipelineId {
     Crosshair,
     CrosshairUniform,
     CameraOverlayAlpha,
+    /// Nausea's overlay, added to what is behind it (`GUI_NAUSEA_OVERLAY`).
     CameraOverlayAdd,
     Vignette,
     VignetteGray,
@@ -288,8 +312,6 @@ pub enum PipelineId {
     WaterOverlay,
     /// Fused underwater overlay + grayscale HUD vignette in one Premultiplied pass.
     WaterVignette,
-    /// Nausea's overlay, added to what is behind it (`GUI_NAUSEA_OVERLAY`).
-    NauseaOverlay,
     /// A menu's layer laid over the world behind it.
     Layer,
     /// Particles: fully-opaque solid (no discard), cutout opaque, and translucent.
@@ -330,7 +352,7 @@ impl PipelineId {
         PipelineId::Layer as usize,
     ];
 
-    pub const ALL: [PipelineId; 153] = [
+    pub const ALL: [PipelineId; 155] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -421,6 +443,9 @@ impl PipelineId {
         PipelineId::LitQuadCutout,
         PipelineId::LitQuadCutoutRepeat,
         PipelineId::LitQuadTranslucent,
+        PipelineId::LitBlockSolid,
+        PipelineId::LitBlockCutout,
+        PipelineId::LitBlockTranslucent,
         PipelineId::LitQuadBeam,
         PipelineId::LitQuadBeamGlow,
         PipelineId::Lightning,
@@ -472,7 +497,6 @@ impl PipelineId {
         PipelineId::VignetteGray,
         PipelineId::WaterOverlay,
         PipelineId::WaterVignette,
-        PipelineId::NauseaOverlay,
         PipelineId::Layer,
         PipelineId::ParticleSolid,
         PipelineId::ParticleOpaque,
@@ -1437,6 +1461,42 @@ impl PipelineId {
                 cull_front: false,
                 vertex_spec0: None,
             },
+            PipelineId::LitBlockSolid => GraphicsDesc {
+                name: "lit_block_solid",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_BLOCK_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Opaque,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: true,
+                cull_front: false,
+                vertex_spec0: None,
+            },
+            PipelineId::LitBlockCutout => GraphicsDesc {
+                name: "lit_block_cutout",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_BLOCK_CUTOUT_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Opaque,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: true,
+                cull_front: false,
+                vertex_spec0: None,
+            },
+            PipelineId::LitBlockTranslucent => GraphicsDesc {
+                name: "lit_block_translucent",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_BLOCK_TRANSLUCENT_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Alpha,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: true,
+                cull_front: false,
+                vertex_spec0: None,
+            },
             PipelineId::LitQuadBeam => GraphicsDesc {
                 name: "lit_quad_beam",
                 vertex: shaders::LIT_QUAD_VERT.words(),
@@ -1746,10 +1806,6 @@ impl PipelineId {
                 blend: Blend::Premultiplied,
                 ..over_world("water_vignette", PipelineId::Gui)
             },
-            PipelineId::NauseaOverlay => GraphicsDesc {
-                blend: Blend::Add,
-                ..over_world("nausea_overlay", PipelineId::Gui)
-            },
             PipelineId::Background => GraphicsDesc::flat(
                 "background",
                 shaders::BACKGROUND_VERT.words(),
@@ -1876,6 +1932,125 @@ mod tests {
                 d.topology
             );
         }
+    }
+
+    /// Every shader has a form for a GPU without descriptor indexing: the texture table
+    /// as an array of a fixed size, and nothing left that needs the features.
+    #[test]
+    fn every_shader_can_be_rewritten_for_the_fixed_table() {
+        const SLOTS: u32 = ruthenium_gpu::MIN_FIXED_TEXTURE_SLOTS;
+        let mut rewritten = 0;
+        for s in shaders::ALL {
+            let words = ruthenium_gpu::fixed_table_spirv(s.words(), SLOTS)
+                .unwrap_or_else(|why| panic!("{}: {why}", s.name));
+            rewritten += usize::from(words != s.words());
+            assert!(
+                !ruthenium_gpu::indexes_non_uniformly(&words),
+                "{}: an index is still marked",
+                s.name
+            );
+            let (mut images, mut at) = (Vec::new(), 5);
+            while at < words.len() {
+                let (op, len) = (words[at] & 0xFFFF, (words[at] >> 16) as usize);
+                let i = &words[at..at + len];
+                match op {
+                    // OpExtension, OpCapability, OpTypeImage, OpTypeRuntimeArray.
+                    10 => panic!("{}: an extension is left", s.name),
+                    17 => assert!(
+                        !(5301..=5312).contains(&i[1]),
+                        "{}: capability {}",
+                        s.name,
+                        i[1]
+                    ),
+                    25 => images.push(i[1]),
+                    29 => assert!(
+                        !images.contains(&i[2]),
+                        "{}: an array of images without a size",
+                        s.name
+                    ),
+                    _ => {}
+                }
+                at += len;
+            }
+        }
+        // Most of them declare the table.
+        assert!(rewritten > shaders::ALL.len() / 2, "{rewritten} rewritten");
+    }
+
+    /// Mesa's vertex compiler for Intel Gen7 (HD 4000) gives `unpackUnorm4x8` and
+    /// `unpackSnorm4x8` the first word of a vertex attribute whichever word they are asked
+    /// for, so no vertex shader may unpack a later one: its bytes are an attribute instead.
+    #[test]
+    fn no_vertex_shader_unpacks_a_later_word_of_an_attribute() {
+        let mut unpacks = 0;
+        for s in shaders::ALL {
+            let words = s.words();
+            let (mut code, mut at) = (Vec::new(), 5);
+            while at < words.len() {
+                let len = (words[at] >> 16) as usize;
+                code.push((words[at] & 0xFFFF, &words[at + 1..at + len]));
+                at += len;
+            }
+            // OpEntryPoint, Vertex.
+            if !code.iter().any(|(op, i)| *op == 15 && i[0] == 0) {
+                continue;
+            }
+            let made = |id: u32| {
+                code.iter()
+                    .find(|(op, i)| matches!(op, 43 | 59 | 61 | 65 | 81 | 83 | 124) && i[1] == id)
+            };
+            // OpVariable, Input.
+            let is_input = |id| made(id).is_some_and(|(op, i)| *op == 59 && i[2] == 1);
+            for (op, i) in &code {
+                // OpExtInst: UnpackSnorm4x8, UnpackUnorm4x8.
+                if *op != 12 || !matches!(i[3], 63 | 64) {
+                    continue;
+                }
+                unpacks += 1;
+                let mut from = vec![i[4]];
+                let mut seen = Vec::new();
+                while let Some(id) = from.pop() {
+                    if seen.contains(&id) {
+                        continue;
+                    }
+                    seen.push(id);
+                    let Some((op, i)) = made(id) else {
+                        continue;
+                    };
+                    let word = match op {
+                        // OpLoad: of a component, or of a variable and what is stored there.
+                        61 => match made(i[2]) {
+                            Some((65, chain)) if is_input(chain[2]) => {
+                                // OpAccessChain by an OpConstant.
+                                made(chain[3]).map(|(_, c)| c[2])
+                            }
+                            _ => {
+                                let stored =
+                                    code.iter().filter(|(op, s)| *op == 62 && s[0] == i[2]);
+                                from.extend(stored.map(|(_, s)| s[1]));
+                                None
+                            }
+                        },
+                        // OpCompositeExtract, of an attribute loaded whole.
+                        81 => made(i[2])
+                            .filter(|(op, l)| *op == 61 && is_input(l[2]))
+                            .map(|_| i[3]),
+                        // OpCopyObject, OpBitcast.
+                        83 | 124 => {
+                            from.push(i[2]);
+                            None
+                        }
+                        _ => None,
+                    };
+                    assert!(
+                        word.is_none_or(|w| w == 0),
+                        "{} unpacks word {word:?} of an attribute",
+                        s.name
+                    );
+                }
+            }
+        }
+        assert!(unpacks > 10, "{unpacks} found");
     }
 
     #[test]

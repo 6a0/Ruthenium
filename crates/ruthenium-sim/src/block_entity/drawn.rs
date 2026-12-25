@@ -295,7 +295,67 @@ impl PotWobble {
     }
 }
 
+/// A block a piston moves, for drawing (`PistonMovingBlockEntity`): where it is going, and
+/// how far it had come at the last tick and has now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PistonRecord {
+    pub pos: Pos,
+    /// The state on its way ([`MovingPiston::moved`]).
+    pub moved: u32,
+    /// The piston's facing.
+    pub direction: Direction,
+    pub extending: bool,
+    /// The piston's own head or base.
+    pub source: bool,
+    pub old: f32,
+    pub now: f32,
+}
+
+impl PistonRecord {
+    /// `getProgress`: between the last tick and this one.
+    pub fn progress(&self, partial: f32) -> f32 {
+        self.old + partial.min(1.0) * (self.now - self.old)
+    }
+
+    /// `getXOff` and the others: how far the block is from [`Self::pos`].
+    pub fn offset(&self, progress: f32) -> [f32; 3] {
+        let along = if self.extending {
+            progress - 1.0
+        } else {
+            1.0 - progress
+        };
+        self.direction.normal().map(|n| n as f32 * along)
+    }
+
+    /// Where it came from: its place against `getMovementDirection`.
+    pub fn from(&self) -> Pos {
+        if self.extending {
+            self.direction.opposite().step(self.pos)
+        } else {
+            self.direction.step(self.pos)
+        }
+    }
+}
+
 impl BlockEntities {
+    /// Every block a piston moves, by position.
+    pub fn pistons(&self, out: &mut Vec<PistonRecord>) {
+        out.clear();
+        out.extend(self.entries.iter().filter_map(|(&pos, e)| match &e.data {
+            Data::Piston(p) => Some(PistonRecord {
+                pos,
+                moved: p.moved,
+                direction: p.direction,
+                extending: p.extending,
+                source: p.source,
+                old: p.progress_o,
+                now: p.progress,
+            }),
+            _ => None,
+        }));
+        out.sort_unstable_by_key(|p| p.pos);
+    }
+
     /// `BellBlockEntity.triggerEvent`: rung, pushed the way of a direction's id.
     pub fn bell_event(&mut self, pos: Pos, b0: u8, b1: u8) {
         if b0 == 1

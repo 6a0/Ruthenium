@@ -1,13 +1,15 @@
 //! How the world is seen: the field of view and how much each of its causes changes it
-//! (FOV Changer), a zoom held on a key (Zoom), and dropped items that tumble as they fall
-//! and come to rest on a side (Item Physics).
+//! (FOV Changer), a zoom held on a key (Zoom), dropped items that tumble as they fall
+//! and come to rest on a side (Item Physics), and capes that bend and flutter as their
+//! wearers move (Capes).
 //!
 //! These change the camera or the drawing, not the HUD, so they act through the client
 //! rather than through [`HudModule::draw`]: it reads [`fov_change`], [`zoom_config`]
-//! with a [`ZoomState`], and [`item_physics_on`] with [`item_physics_tumble`] every frame. None of it reaches the
-//! server: the rotation the server is sent is the camera's as it turns, and a dropped
-//! item's place is the server's. The FOV Changer and Item Physics have no part on the HUD
-//! (they draw nothing, the editor included: [`HudModule::on_hud`]); Zoom shows how far it zooms
+//! with a [`ZoomState`], [`item_physics_on`] with [`item_physics_tumble`], and
+//! [`cape_config`]. None of it reaches the server: the rotation the server is sent is
+//! the camera's as it turns, a dropped item's place is the server's, and a cape is only
+//! drawn. The FOV Changer, Item Physics and Capes have no part on the HUD (they draw
+//! nothing, the editor included: [`HudModule::on_hud`]); Zoom shows how far it zooms
 //! while it does.
 
 use super::{BACKGROUND, COLOUR, LINE_SETTINGS, SHADOW, line};
@@ -456,6 +458,80 @@ pub fn item_physics_tumble(profile: &Profile) -> f32 {
     (value * 10).min(200) as f32 / 100.0
 }
 
+#[derive(Debug)]
+pub(crate) struct Capes;
+
+impl HudModule for Capes {
+    fn id(&self) -> &'static str {
+        "capes"
+    }
+    fn name(&self) -> &'static str {
+        "Capes"
+    }
+    fn about(&self) -> &'static str {
+        "Capes bend and flutter as players move"
+    }
+    fn category(&self) -> Category {
+        Category::View
+    }
+    fn symbol(&self) -> Symbol {
+        Symbol::Capes
+    }
+    fn on_hud(&self) -> bool {
+        false
+    }
+    fn default_placement(&self) -> Placement {
+        Placement::new(Anchor::TopLeft, 0.0, 0.0)
+    }
+    fn settings(&self) -> &'static [SettingDef] {
+        const SETTINGS: [SettingDef; 2] = [
+            SettingDef {
+                default: 10,
+                ..share(
+                    "stiffness",
+                    "Stiffness",
+                    "Higher values keep the cape straighter",
+                )
+            },
+            SettingDef {
+                default: 8,
+                ..share(
+                    "flutter",
+                    "Flutter",
+                    "How much the cape ripples in the breeze",
+                )
+            },
+        ];
+        &SETTINGS
+    }
+    fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
+        None
+    }
+}
+
+/// Fractions of the full slider ranges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapeConfig {
+    pub stiffness: f32,
+    pub flutter: f32,
+}
+
+pub fn cape_config(profile: &Profile, gate: &Gate<'_>) -> Option<CapeConfig> {
+    let values = &profile.state(view_active("capes", profile, gate)?).values;
+    let fraction = |i: usize| {
+        values
+            .get(i)
+            .copied()
+            .unwrap_or(Capes.settings()[i].default)
+            .min(20) as f32
+            / 20.0
+    };
+    Some(CapeConfig {
+        stiffness: fraction(0),
+        flutter: fraction(1),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,7 +796,34 @@ mod tests {
     }
 
     #[test]
-    fn item_physics_and_the_fov_changer_have_no_part_on_the_hud() {
+    fn capes_follow_the_profile_even_with_the_hud_hidden() {
+        let open = ServerPolicy::default();
+        let hidden = Gate {
+            hud_hidden: true,
+            ..gate(&open)
+        };
+        assert_eq!(cape_config(&Profile::default(), &hidden), None);
+        let (p, _) = on("capes");
+        assert_eq!(
+            cape_config(&p, &hidden),
+            Some(CapeConfig {
+                stiffness: 0.5,
+                flutter: 0.4
+            })
+        );
+        let read =
+            Profile::parse("[hud.capes]\nenabled = true\nstiffness = 75\nflutter = 0\n").unwrap();
+        assert_eq!(
+            cape_config(&read, &hidden),
+            Some(CapeConfig {
+                stiffness: 0.75,
+                flutter: 0.0
+            })
+        );
+    }
+
+    #[test]
+    fn view_modules_without_a_hud_element() {
         let open = ServerPolicy::default();
         assert!(!item_physics_on(&Profile::default(), &gate(&open)));
         let (mut p, i) = on("item_physics");
@@ -745,7 +848,7 @@ tumble = 150
             preview: true,
             ..HudCtx::empty(&names)
         };
-        for id in ["fov", "item_physics"] {
+        for id in ["fov", "item_physics", "capes"] {
             let m = MODULES[by_id(id).unwrap()];
             let values: Vec<usize> = m.settings().iter().map(|s| s.default).collect();
             assert_eq!(drawn(id, &preview, &values), (None, vec![]), "{id}");

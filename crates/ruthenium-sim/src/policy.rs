@@ -1,7 +1,8 @@
 //! What a server says of Ruthenium's modules, on the `ruthenium:policy` channel.
 //!
-//! The client registers the channel (`minecraft:register`) when it logs in and again at
-//! each login to a level, so that a Bukkit, Paper or proxy plugin may send on it. A
+//! The client registers the channel (`minecraft:register`) as each configuration phase
+//! ends and again at each login to a level, so that a Bukkit, Paper or proxy plugin may
+//! send on it. A
 //! message's payload is a JSON object in UTF-8, the whole payload:
 //!
 //! ```json

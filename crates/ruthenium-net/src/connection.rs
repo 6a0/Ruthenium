@@ -30,6 +30,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -109,11 +111,10 @@ pub struct ConnectOptions {
     pub address: ServerAddress,
     pub identity: Identity,
     pub auth: Auth,
-    /// Sent in `minecraft:brand` once the login is done.
+    /// Sent in `minecraft:brand` once the login is done. Nothing else is sent on a
+    /// channel this early: a proxy (Velocity) passes any other on to a server it may
+    /// not be connected to yet, and closes the connection when it is not.
     pub brand: String,
-    /// Registered (`minecraft:register`) after the brand, when there are any: the
-    /// channels a server's plugins may send to.
-    pub channels: Vec<String>,
     pub information: ClientInformation,
     /// Refuse servers that aren't on this machine or the local network.
     pub local_only: bool,
@@ -198,6 +199,8 @@ pub enum Local {
     OnlineMode,
     /// The session join failed.
     Authentication(String),
+    /// The client itself broke (a bug): the session can't go on.
+    Internal,
     /// [`Connection::close`].
     Closed,
 }
@@ -220,6 +223,9 @@ impl std::fmt::Display for Local {
                 "This server checks accounts; development builds only join offline-mode servers",
             ),
             Local::Authentication(e) => write!(f, "Failed to log in: {e}"),
+            Local::Internal => {
+                f.write_str("Ruthenium ran into a problem and had to leave the server")
+            }
             Local::Closed => f.write_str("Disconnected"),
         }
     }
@@ -266,8 +272,19 @@ enum Command {
     Close,
 }
 
+/// What went over a connection so far, counted as it goes.
+#[derive(Debug, Default)]
+pub struct Traffic {
+    /// Packets sent and received since they were last taken.
+    pub sent: AtomicU32,
+    pub received: AtomicU32,
+    /// Bytes received since they were last taken, as they came (`BandwidthDebugMonitor`).
+    pub bytes: AtomicU32,
+}
+
 /// A connection on its own thread. Dropping it closes the connection.
 pub struct Connection {
+    traffic: Arc<Traffic>,
     commands: mpsc::UnboundedSender<Command>,
     events: std_mpsc::Receiver<Event>,
     thread: Option<JoinHandle<()>>,
@@ -286,13 +303,15 @@ impl Connection {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let traffic = Arc::new(Traffic::default());
+        let counted = traffic.clone();
         let thread = std::thread::Builder::new()
             .name("connection".into())
             .spawn(move || {
                 runtime.block_on(async move {
                     let mut rx = rx;
                     let mut during_login = true;
-                    let reason = run(options, &mut rx, &tx, &mut during_login).await;
+                    let reason = run(options, counted, &mut rx, &tx, &mut during_login).await;
                     let _ = tx.send(Event::Closed(Closed {
                         during_login,
                         reason,
@@ -301,6 +320,7 @@ impl Connection {
                 runtime.shutdown_background();
             })?;
         Ok(Connection {
+            traffic,
             commands,
             events,
             thread: Some(thread),
@@ -315,6 +335,7 @@ impl Connection {
         let (tx, events) = std_mpsc::channel();
         (
             Connection {
+                traffic: Arc::default(),
                 commands,
                 events,
                 thread: None,
@@ -324,6 +345,11 @@ impl Connection {
                 commands: rx,
             },
         )
+    }
+
+    /// The packets and bytes counted.
+    pub fn traffic(&self) -> &Traffic {
+        &self.traffic
     }
 
     /// Sends a packet (its id and fields) in the current protocol.
@@ -430,6 +456,7 @@ pub fn is_local(ip: IpAddr) -> bool {
 }
 
 struct Net<'a> {
+    traffic: Arc<Traffic>,
     read: OwnedReadHalf,
     write: OwnedWriteHalf,
     transport: Transport,
@@ -501,6 +528,7 @@ impl ChunkBatchSize {
 
 impl Net<'_> {
     async fn send(&mut self, packet: &[u8]) -> Result<(), Reason> {
+        self.traffic.sent.fetch_add(1, Ordering::Relaxed);
         let bytes = self
             .transport
             .encode(packet)
@@ -517,6 +545,7 @@ impl Net<'_> {
 
     /// Handles one received packet.
     async fn packet(&mut self, options: &Opened, packet: &[u8]) -> Result<(), Reason> {
+        self.traffic.received.fetch_add(1, Ordering::Relaxed);
         let protocol = |e: WireError| Reason::Local(Local::Protocol(e.to_string()));
         let mut r = Reader::new(packet);
         let id = r.varint().map_err(protocol)? as u32;
@@ -659,10 +688,6 @@ impl Net<'_> {
                 self.send(&login::login_acknowledged()).await?;
                 self.state = State::After(Protocol::Configuration);
                 self.send(&configuration::brand(&o.brand)).await?;
-                if !o.channels.is_empty() {
-                    let channels: Vec<&str> = o.channels.iter().map(String::as_str).collect();
-                    self.send(&configuration::register(&channels)).await?;
-                }
                 self.send(&configuration::client_information(&o.information))
                     .await?;
                 let peer = self.peer;
@@ -689,7 +714,6 @@ impl Net<'_> {
 /// What the login needs from the options.
 struct Opened {
     brand: String,
-    channels: Vec<String>,
     information: ClientInformation,
     /// `None`: an offline login.
     join: Option<std::sync::Arc<dyn SessionJoin>>,
@@ -699,6 +723,7 @@ struct Opened {
 
 async fn run(
     options: ConnectOptions,
+    traffic: Arc<Traffic>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     events: &std_mpsc::Sender<Event>,
     during_login: &mut bool,
@@ -708,7 +733,6 @@ async fn run(
         identity,
         auth,
         brand,
-        channels,
         information,
         local_only,
         transfer,
@@ -717,7 +741,6 @@ async fn run(
     let transfer_from = transfer.as_ref().map(|t| t.from);
     let opened = Opened {
         brand,
-        channels,
         information,
         join: match auth {
             #[cfg(any(test, feature = "dev-offline"))]
@@ -762,6 +785,7 @@ async fn run(
     let _ = stream.set_nodelay(true);
     let (read, write) = stream.into_split();
     let mut net = Net {
+        traffic,
         read,
         write,
         transport: Transport::new(),
@@ -872,6 +896,7 @@ async fn drive(
             n = net.read.read(&mut buf), if !paused => match n {
                 Ok(0) => return Reason::Local(Local::EndOfStream),
                 Ok(n) => {
+                    net.traffic.bytes.fetch_add(n as u32, Ordering::Relaxed);
                     net.transport.receive(&buf[..n]);
                     deadline = Instant::now() + READ_TIMEOUT;
                 }

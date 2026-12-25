@@ -34,6 +34,36 @@ impl PresentPolicy {
     }
 }
 
+/// How a swapchain comes to present in another mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModeChange {
+    /// It does already.
+    None,
+    /// From a present on, as it is.
+    Inline(vk::PresentModeKHR),
+    /// Not at all: a new one has to be made, which takes the best mode the surface offers.
+    Rebuild,
+}
+
+impl ModeChange {
+    /// From `current` to `wanted`, the policy's best mode, for a swapchain that can go
+    /// over to the `compatible` modes. A mode the policy likes less is no answer, even one
+    /// the swapchain has: every policy ends with FIFO, which is VSync.
+    pub(crate) fn to(
+        wanted: vk::PresentModeKHR,
+        current: vk::PresentModeKHR,
+        compatible: &[vk::PresentModeKHR],
+    ) -> ModeChange {
+        if wanted == current {
+            ModeChange::None
+        } else if compatible.contains(&wanted) {
+            ModeChange::Inline(wanted)
+        } else {
+            ModeChange::Rebuild
+        }
+    }
+}
+
 /// Formats Ruthenium renders to, in order of preference. Like vanilla, rendering is in
 /// UNORM with no sRGB conversion on write; colours are already display-encoded.
 const FORMATS: [vk::Format; 2] = [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM];
@@ -136,7 +166,7 @@ impl DisplayTiming {
 
     /// Nominal (or VRR maximum) refresh rate in hertz, if known.
     pub fn refresh_hz(self) -> Option<f64> {
-        (self.refresh_duration_ns > 0).then(|| 1e9 / self.refresh_duration_ns as f64)
+        (self.refresh_duration_ns > 0).then_some(1e9 / self.refresh_duration_ns as f64)
     }
 }
 
@@ -785,6 +815,36 @@ mod tests {
         for tearing in [true, false] {
             assert_eq!(PresentPolicy::VSync.preference(tearing), [M::FIFO]);
         }
+    }
+
+    #[test]
+    fn a_swapchain_that_only_does_vsync_is_replaced_when_vsync_goes_off() {
+        use vk::PresentModeKHR as M;
+        let off = |tearing| PresentPolicy::NoVSync.preference(tearing)[0];
+        // Its only mode is among those without VSync too, as the last resort.
+        assert_eq!(
+            ModeChange::to(off(true), M::FIFO, &[M::FIFO]),
+            ModeChange::Rebuild
+        );
+        assert_eq!(ModeChange::to(off(true), M::FIFO, &[]), ModeChange::Rebuild);
+        // Within the swapchain where it can.
+        let all = [M::FIFO, M::MAILBOX, M::IMMEDIATE];
+        assert_eq!(
+            ModeChange::to(off(true), M::FIFO, &all),
+            ModeChange::Inline(M::IMMEDIATE)
+        );
+        assert_eq!(
+            ModeChange::to(off(false), M::FIFO, &all),
+            ModeChange::Inline(M::MAILBOX)
+        );
+        // And back; or nothing to do, whatever else it can.
+        let on = PresentPolicy::VSync.preference(true)[0];
+        assert_eq!(
+            ModeChange::to(on, M::IMMEDIATE, &all),
+            ModeChange::Inline(M::FIFO)
+        );
+        assert_eq!(ModeChange::to(on, M::FIFO, &all), ModeChange::None);
+        assert_eq!(ModeChange::to(on, M::FIFO, &[]), ModeChange::None);
     }
 
     #[test]

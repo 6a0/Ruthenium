@@ -7,6 +7,7 @@
 #include "push.glsl"
 #include "textures.glsl"
 #include "world.glsl"
+#include "picture.glsl"
 
 layout(push_constant) uniform Push {
     uint matrix;  // word offset of the frame's WORLD_MATRIX record
@@ -42,8 +43,8 @@ void main() {
     vec3 position = vec3(dot(model_part_row_x(limb), place), dot(model_part_row_y(limb), place),
         dot(model_part_row_z(limb), place));
     gl_Position = world_matrix_view_projection(pc.matrix) * vec4(position, 1.0);
-    v_uv = a_uv;
-    v_texture = a_plan.w;
+    v_uv = picture_uv(a_plan.w, a_uv);
+    v_texture = picture_slot(a_plan.w);
     v_colour = colour;
     v_repeat = 0u;
 }

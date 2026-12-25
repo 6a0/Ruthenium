@@ -67,6 +67,15 @@ pub static LIT_QUAD_VERT: Spirv = crate::spirv!("lit_quad.vert");
 /// `glsl/model.vert`
 pub static MODEL_VERT: Spirv = crate::spirv!("model.vert");
 
+/// `glsl/model_block.frag`
+pub static MODEL_BLOCK_FRAG: Spirv = crate::spirv!("model_block.frag");
+
+/// `glsl/model_block_cutout.frag`
+pub static MODEL_BLOCK_CUTOUT_FRAG: Spirv = crate::spirv!("model_block_cutout.frag");
+
+/// `glsl/model_block_translucent.frag`
+pub static MODEL_BLOCK_TRANSLUCENT_FRAG: Spirv = crate::spirv!("model_block_translucent.frag");
+
 /// `glsl/model_cutout.frag`
 pub static MODEL_CUTOUT_FRAG: Spirv = crate::spirv!("model_cutout.frag");
 
@@ -310,12 +319,6 @@ pub static SIGN_TEXT_NOFOG_FRAG: Spirv = crate::spirv!("sign_text_nofog.frag");
 /// `glsl/sign_text_nofog.vert`
 pub static SIGN_TEXT_NOFOG_VERT: Spirv = crate::spirv!("sign_text_nofog.vert");
 
-/// `glsl/sky.frag`
-pub static SKY_FRAG: Spirv = crate::spirv!("sky.frag");
-
-/// `glsl/sky.vert`
-pub static SKY_VERT: Spirv = crate::spirv!("sky.vert");
-
 /// `glsl/sky_flat.frag`
 pub static SKY_FLAT_FRAG: Spirv = crate::spirv!("sky_flat.frag");
 
@@ -441,6 +444,9 @@ pub static ALL: &[&Spirv] = &[
     &LIGHTNING_VERT,
     &LIT_QUAD_VERT,
     &MODEL_VERT,
+    &MODEL_BLOCK_FRAG,
+    &MODEL_BLOCK_CUTOUT_FRAG,
+    &MODEL_BLOCK_TRANSLUCENT_FRAG,
     &MODEL_CUTOUT_FRAG,
     &MODEL_CUTOUT_FACES_FRAG,
     &MODEL_CUTOUT_GLINT_FRAG,
@@ -520,8 +526,6 @@ pub static ALL: &[&Spirv] = &[
     &SIGN_TEXT_VERT,
     &SIGN_TEXT_NOFOG_FRAG,
     &SIGN_TEXT_NOFOG_VERT,
-    &SKY_FRAG,
-    &SKY_VERT,
     &SKY_FLAT_FRAG,
     &SKY_FLAT_VERT,
     &SKY_TEX_FRAG,

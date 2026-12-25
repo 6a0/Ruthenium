@@ -106,8 +106,8 @@ pub struct ImportStats {
     pub present: usize,
     /// Distinct asset objects in the index.
     pub objects: usize,
-    /// Not in the launcher's folder ([`import_what_is_there`] only): the import is not
-    /// complete until a download has them.
+    /// Not in the launcher's folder, or damaged there ([`import_what_is_there`] only): the
+    /// import is not complete until a download has them.
     pub missing: usize,
 }
 
@@ -260,8 +260,8 @@ pub fn import(
     import_with(install, version, cache, monitor, false)
 }
 
-/// Imports what `install` has of the game files, leaving out the libraries and asset
-/// objects it lacks (`ImportStats::missing` counts them) for a download to bring. The
+/// Imports what `install` has of the game files, leaving out what is damaged and the
+/// libraries and asset objects it lacks (`ImportStats::missing` counts them) for a download to bring. The
 /// import is marked complete only if nothing was left out.
 pub fn import_what_is_there(
     install: &Install,
@@ -270,6 +270,15 @@ pub fn import_what_is_there(
     monitor: &Monitor,
 ) -> Result<(Imported, ImportStats), ImportError> {
     import_with(install, version, cache, monitor, true)
+}
+
+/// Whether `e` says that the launcher's own file `src` is no good: damaged, or not to be
+/// read.
+fn source_is_bad(e: &ImportError, src: &Path) -> bool {
+    match e {
+        ImportError::Mismatch { path, .. } | ImportError::Io { path, .. } => path == src,
+        _ => false,
+    }
 }
 
 fn import_with(
@@ -300,12 +309,27 @@ fn import_with(
         1 + version.libraries.len() + objects.len(),
     );
 
-    count(place(
+    // One of the launcher's files that is no good is left out as a missing one is.
+    let mut left_out = 0;
+    let mut put = |src: &Path, dst: &Path, sha1: &str| match place(src, dst, sha1) {
+        Ok(placed) => {
+            count(placed);
+            Ok(())
+        }
+        Err(e) if missing_ok && source_is_bad(&e, src) => {
+            eprintln!("[ruthenium] {e}; it is downloaded instead");
+            left_out += 1;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
+    put(
         &install.client_jar,
         &imported.client_jar,
         version.client_jar.sha1,
-    )?);
+    )?;
     monitor.advance();
+    let mut absent = 0;
     for lib in version.libraries {
         if monitor.is_cancelled() {
             return Err(ImportError::Cancelled);
@@ -313,13 +337,14 @@ fn import_with(
         let rel = lib.rel_path();
         let src = install.libraries.join(&rel);
         if missing_ok && std::fs::metadata(&src).map_or(true, |m| m.len() != lib.size) {
-            stats.missing += 1;
+            absent += 1;
             monitor.advance();
             continue;
         }
-        count(place(&src, &imported.libraries.join(&rel), lib.sha1)?);
+        put(&src, &imported.libraries.join(&rel), lib.sha1)?;
         monitor.advance();
     }
+    stats.missing += left_out + absent;
 
     let next = AtomicUsize::new(0);
     let placed: Mutex<[usize; 3]> = Mutex::new([0; 3]);
@@ -343,6 +368,10 @@ fn import_with(
                         Ok(p) => {
                             local[p as usize] += 1;
                             monitor.advance();
+                        }
+                        Err(e) if missing_ok && source_is_bad(&e, &src) => {
+                            eprintln!("[ruthenium] {e}; it is downloaded instead");
+                            missing.lock().unwrap().push(hash.clone());
                         }
                         Err(e) => {
                             failure.lock().unwrap().get_or_insert(e);

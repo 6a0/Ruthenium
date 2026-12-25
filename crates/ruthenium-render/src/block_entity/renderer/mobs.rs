@@ -2294,7 +2294,7 @@ impl BlockEntityRenderer {
     /// Looks up a lazy entity/mob/equipment/pattern texture, queueing a GPU upload on
     /// first sight so unused textures consume zero `TextureTable` slots and VRAM.
     pub(super) fn mob_texture(&self, path: &str, textures: &TextureTable) -> Option<TextureId> {
-        if let Some(&id) = self.textures.get(path) {
+        if let Some(id) = self.picture(path) {
             let ready = textures.is_ready(id);
             if !ready {
                 self.note_unsettled();
@@ -2417,7 +2417,7 @@ impl BlockEntityRenderer {
         e: &EntityRecord,
         mob: &MobRecord,
         _frame: &Frame,
-        partial: f32,
+        (partial, motion): (f32, f32),
         from: [f32; 3],
         away: f64,
         base_light: u32,
@@ -2567,13 +2567,13 @@ impl BlockEntityRenderer {
         };
 
         // Head & body yaw (`LivingEntityRenderer.extractRenderState`).
-        let head_rot = mth::rot_lerp(partial, mob.head_rot.0, mob.head_rot.1);
-        let mut body_rot = solve_body_rot(mob, head_rot, partial);
+        let head_rot = mth::rot_lerp(motion, mob.head_rot.0, mob.head_rot.1);
+        let mut body_rot = solve_body_rot(mob, head_rot, motion);
         if mob.shaking {
             body_rot += mth::cos(f64::from(age.floor() * 3.25)) * PI * 0.4;
         }
         let mut rel_head_yaw = mth::wrap_degrees(head_rot - body_rot);
-        let mut head_pitch = mth::lerp(partial, mob.rot_old.1, e.x_rot);
+        let mut head_pitch = mth::lerp(motion, mob.rot_old.1, e.x_rot);
         if mob.upside_down {
             head_pitch = -head_pitch;
             rel_head_yaw = -rel_head_yaw;
@@ -2589,9 +2589,9 @@ impl BlockEntityRenderer {
         }
 
         // Walk animation (`WalkAnimationState`).
-        let walk_speed = mth::lerp(partial, mob.walk_speed.0, mob.walk_speed.1).min(1.0);
+        let walk_speed = mth::lerp(motion, mob.walk_speed.0, mob.walk_speed.1).clamp(0.0, 1.0);
         let pos_scale = if e.baby { 3.0 } else { 1.0 };
-        let walk_pos = (mob.walk_position - mob.walk_speed.1 * (1.0 - partial)) * pos_scale;
+        let walk_pos = (mob.walk_position - mob.walk_speed.1 * (1.0 - motion)) * pos_scale;
 
         // `LivingEntityRenderer.submit` + `setupRotations` (or `EnderDragonRenderer.submit`).
         let mut at = Affine::IDENTITY.translate(origin);
@@ -4024,7 +4024,7 @@ impl BlockEntityRenderer {
                 .iter()
                 .map(|l| {
                     let path = equipment::under(dir, &l.texture);
-                    let id = self.textures.get(&path).copied();
+                    let id = self.picture(&path);
                     if id.is_none() {
                         self.queue_lazy_texture(&path);
                     }

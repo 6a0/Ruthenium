@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::AuthError;
-use crate::http::agent;
+use crate::http::UreqHttp;
 
 /// The texture server's addresses (`validUris` in the discovery document, 2026-11-21).
 const PREFIXES: [&str; 2] = [
@@ -31,12 +31,18 @@ pub fn cache_path(cache_dir: &Path, url: &str) -> Option<PathBuf> {
     )
 }
 
-/// Downloads the skin PNG at `url`. Blocks: run it off the main thread.
-pub fn download(url: &str) -> Result<Vec<u8>, AuthError> {
+/// Downloads the skin PNG at `url`, on a connection `http` has open if it can. Blocks: run
+/// it off the main thread.
+pub fn download(http: &UreqHttp, url: &str) -> Result<Vec<u8>, AuthError> {
     let id = texture_id(url)
         .ok_or_else(|| AuthError::BadResponse(format!("not a skin address: {url}")))?;
-    let mut r = agent()
-        .get(&format!("{}{id}", PREFIXES[0]))
+    fetch(http, &format!("{}{id}", PREFIXES[0]))
+}
+
+fn fetch(http: &UreqHttp, address: &str) -> Result<Vec<u8>, AuthError> {
+    let mut r = http
+        .agent
+        .get(address)
         .call()
         .map_err(|e| AuthError::Network(e.to_string()))?;
     let status = r.status().as_u16();
@@ -53,6 +59,48 @@ pub fn download(url: &str) -> Result<Vec<u8>, AuthError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Threads that share an agent leave their connections open for one another: a second
+    /// round of skins opens none.
+    #[test]
+    fn connections_are_used_again() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/ab", listener.local_addr().unwrap());
+        let opened = Arc::new(AtomicUsize::new(0));
+        // Answers once all of a round have asked, so that each has a connection.
+        let all = Arc::new(Barrier::new(THREADS));
+        let count = opened.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, all) = (stream.unwrap(), all.clone());
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    while let Some(Ok(line)) = lines.next() {
+                        if line.is_empty() {
+                            all.wait();
+                            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\npng";
+                            stream.write_all(answer).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let http = UreqHttp::shared_by(THREADS);
+        for _ in 0..2 {
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| assert_eq!(fetch(&http, &address).unwrap(), b"png"));
+                }
+            });
+        }
+        assert_eq!(opened.load(Ordering::SeqCst), THREADS);
+    }
 
     #[test]
     fn only_the_texture_server() {

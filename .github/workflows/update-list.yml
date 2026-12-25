@@ -11,29 +11,55 @@ on:
 permissions:
   contents: read
 
+# One at a time, with the releases. All that wait keep their place: without `queue`, this
+# would cancel a release that waits for another run to end.
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max
 
 defaults:
   run:
     shell: bash
 
 jobs:
+  tool:
+    # On a machine of its own, that has neither the key nor a token that can write: this runs
+    # the build scripts of everything the tool is made from.
+    name: Signing tool
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked -p xtask
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: signing-tool
+          path: target/debug/xtask
+          if-no-files-found: error
+          retention-days: 1
+
   renew:
-    # Given the signing key, like the release job: GitHub's own actions and this
-    # repository's tools only, and the key in the environment of one step.
+    # Given the signing key, like the release job: GitHub's own actions and the tool built
+    # above only, and the key in the environment of one step.
     name: Sign the newest release's list again
+    needs: tool
     runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - name: The newest release
         id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Only "there is none" is a quiet end: anything else that goes wrong fails the run.
           if ! tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>&1); then
@@ -46,22 +72,24 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern update-list.txt --dir old
-      # Built before the key is anywhere: no build script runs with it.
-      - name: Build the signing tool
+      - uses: actions/download-artifact@v4.3.0
         if: steps.newest.outputs.tag
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          cargo build --locked -p xtask
+        with:
+          name: signing-tool
+          path: tool
       # Refused unless one of the updater's keys signed the list that is there.
       - name: Sign it again
         if: steps.newest.outputs.tag
         env:
           RUTHENIUM_UPDATE_KEY: ${{ secrets.RUTHENIUM_UPDATE_KEY }}
-        run: target/debug/xtask update-list --renew old/update-list.txt --out update-list.txt
+        run: |
+          # (An artifact loses the right to run.)
+          chmod +x tool/xtask
+          tool/xtask update-list --renew old/update-list.txt --out update-list.txt
       - name: Put it in the old one's place
         if: steps.newest.outputs.tag
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.newest.outputs.tag }}
         run: |
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber update-list.txt

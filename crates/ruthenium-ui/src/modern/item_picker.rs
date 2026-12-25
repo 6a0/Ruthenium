@@ -548,7 +548,8 @@ impl ItemPicker {
                         let i = *self.shown.get(self.at)?;
                         Some(ItemPickerEvent::Picked(Some(self.items[i].id)))
                     }
-                    // (Enter in the search: the first item it finds.)
+                    // (Enter in the search: the first item it finds, once there is a word.)
+                    ItemPart::Search if self.query.trim().is_empty() => None,
                     ItemPart::Search => {
                         let i = *self.shown.first()?;
                         Some(ItemPickerEvent::Picked(Some(self.items[i].id)))

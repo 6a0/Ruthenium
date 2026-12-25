@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 memmap2 = "0.9.12"
 # 0.8, the version png already pulls in.
-miniz_oxide = "0.8.9"
+miniz_oxide = "0.9.1"
 png = "0.18.1"
 rayon = "1.12.0"
 regex = "1.13.2"

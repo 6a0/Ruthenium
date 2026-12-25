@@ -1,10 +1,12 @@
 use std::ffi::{CStr, c_char};
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ash::vk;
 use ash::vk::TaggedStructure;
 
 use crate::instance::Instance;
+use crate::memory::Buffer;
+use crate::retired::Retired;
 use crate::{Error, VkContext};
 
 /// Provisional in the registry, so ash only has it behind a feature; it is just a name here.
@@ -13,8 +15,11 @@ const PORTABILITY_SUBSET: &CStr = c"VK_KHR_portability_subset";
 /// Texture-table slots Ruthenium asks for unless told otherwise
 /// ([`GpuOptions::texture_slots`]); fewer if the device's descriptor limits are lower.
 pub const DEFAULT_TEXTURE_SLOTS: u32 = 1_024;
-/// The smallest table Ruthenium runs with: a GPU that cannot hold it is rejected.
+/// The smallest table that is not of the [`TextureTablePath::Fixed`] kind.
 pub const MIN_TEXTURE_SLOTS: u32 = 256;
+/// The smallest table of the [`TextureTablePath::Fixed`] kind, and the smallest Ruthenium
+/// runs with: the devices it is for hold fewer textures in one set (Intel Gen7: 128).
+pub const MIN_FIXED_TEXTURE_SLOTS: u32 = 96;
 /// The largest table that can be asked for.
 pub const MAX_TEXTURE_SLOTS: u32 = 65_536;
 /// Per-stage resources kept for everything that is not a texture of the table: its
@@ -33,6 +38,15 @@ pub enum TextureTablePath {
     /// Update-after-bind sets, for their (often far) higher limits; needs
     /// `descriptorBindingSampledImageUpdateAfterBind`.
     UpdateAfterBind,
+    /// Plain descriptor sets for a device without descriptor indexing (Intel Gen7), or
+    /// whose sets hold fewer than [`MIN_TEXTURE_SLOTS`] textures: no
+    /// `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing` or
+    /// `descriptorBindingPartiallyBound`. The shaders are loaded with the table's size
+    /// written into them and nothing marked as a non-uniform index
+    /// ([`crate::fixed_table_spirv`]); the pipelines that mixed textures in one draw draw
+    /// one instance at a time instead ([`crate::Pass::one_instance_per_draw`]). No slot is
+    /// ever unwritten, so the binding needs no flag.
+    Fixed,
 }
 
 impl TextureTablePath {
@@ -41,6 +55,7 @@ impl TextureTablePath {
         match self {
             TextureTablePath::Ordinary => "ordinary",
             TextureTablePath::UpdateAfterBind => "update-after-bind",
+            TextureTablePath::Fixed => "fixed",
         }
     }
 }
@@ -127,18 +142,43 @@ impl TextureTableLimits {
     /// The path and size of a table of `wanted` slots. Ordinary sets when they hold it;
     /// update-after-bind only when that gives a larger table than they can; a smaller
     /// ordinary table, down to [`MIN_TEXTURE_SLOTS`], when neither holds `wanted`.
+    /// Without descriptor indexing (`indexed`), or where that floor is not reached, the
+    /// fixed table, if the device can index an array of textures at all (`fixed`), down to
+    /// [`MIN_FIXED_TEXTURE_SLOTS`].
     /// `only` allows one path. `Err` says why the device can't hold a table.
     fn choose(
         self,
         wanted: u32,
         only: Option<TextureTablePath>,
+        indexed: bool,
+        fixed: bool,
     ) -> Result<(TextureTablePath, u32), String> {
+        let fixed_table = || {
+            if !fixed {
+                return Err("no shaderSampledImageArrayDynamicIndexing".into());
+            }
+            let slots = self.ordinary.min(wanted);
+            if slots < MIN_FIXED_TEXTURE_SLOTS {
+                return Err(format!(
+                    "only {slots} textures in one fixed descriptor set (needs {MIN_FIXED_TEXTURE_SLOTS})"
+                ));
+            }
+            Ok((TextureTablePath::Fixed, slots))
+        };
+        if only == Some(TextureTablePath::Fixed) || (only.is_none() && !indexed) {
+            return fixed_table();
+        }
+        if !indexed {
+            return Err("no descriptor indexing for a table that is not fixed".into());
+        }
+        let wanted = wanted.max(MIN_TEXTURE_SLOTS);
         let ordinary = self.ordinary.min(wanted);
         let uab = self.update_after_bind.map(|n| n.min(wanted));
         let (path, slots) = match (only, uab) {
             (Some(TextureTablePath::Ordinary), _) | (None, None) => {
                 (TextureTablePath::Ordinary, ordinary)
             }
+            (Some(TextureTablePath::Fixed), _) => unreachable!("chosen above"),
             (Some(TextureTablePath::UpdateAfterBind), None) => {
                 return Err("no descriptorBindingSampledImageUpdateAfterBind".into());
             }
@@ -149,6 +189,10 @@ impl TextureTableLimits {
             (None, Some(_)) => (TextureTablePath::Ordinary, ordinary),
         };
         if slots < MIN_TEXTURE_SLOTS {
+            // Too few for these paths, but the fixed table makes do with less.
+            if only.is_none() {
+                return fixed_table();
+            }
             return Err(format!(
                 "only {slots} textures in one {} descriptor set (needs {MIN_TEXTURE_SLOTS})",
                 path.name()
@@ -173,11 +217,18 @@ pub struct GpuOptions {
     /// Development: treat the window's surface as offering only sRGB formats.
     pub pretend_srgb: PretendSrgb,
     /// Texture-table slots to ask for (`None`: [`DEFAULT_TEXTURE_SLOTS`]), between
-    /// [`MIN_TEXTURE_SLOTS`] and [`MAX_TEXTURE_SLOTS`]. The device's limits may give fewer.
+    /// [`MIN_FIXED_TEXTURE_SLOTS`] and [`MAX_TEXTURE_SLOTS`] (a table that is not fixed
+    /// has at least [`MIN_TEXTURE_SLOTS`]). The device's limits may give fewer.
     pub texture_slots: Option<u32>,
-    /// Make the texture table of this kind of descriptor set only (`None`: ordinary sets,
-    /// update-after-bind when that gives a larger table). For testing each path.
+    /// Make the texture table of this kind only (`None`: ordinary sets, update-after-bind
+    /// when that gives a larger table, and the fixed table on a device without
+    /// descriptor indexing or whose sets are too small for the others). For testing each
+    /// path: the fixed one can be had on any device, which is then created without the
+    /// features the others need.
     pub texture_table: Option<TextureTablePath>,
+    /// Whether image uploads are split ([`DeviceCaps::split_image_copies`]; `None`: by
+    /// the driver). For A/B comparisons.
+    pub split_image_copies: Option<bool>,
 }
 
 /// The swapchain maintenance extension a device was created with. With one, every present
@@ -269,6 +320,15 @@ pub struct DeviceCaps {
     pub max_memory_allocations: u32,
     /// `optimalBufferCopyOffsetAlignment`: staging offsets are aligned to it.
     pub copy_offset_alignment: u64,
+    /// Buffer-to-image copies are recorded so that none starts at an even x and is more
+    /// than a texel wide (the first column apart from the rest). Mesa's driver for
+    /// Intel's Ivy Bridge and Haswell GPUs copies several texels as one wider one when a
+    /// copy's x and width allow it, and such copies came back with wrong texels on an
+    /// HD 4000 (Mesa 26.3.2); a copy cut like this is never widened.
+    pub split_image_copies: bool,
+    /// Mesa's driver for Intel's GPUs before Broadwell (`hasvk`; Ivy Bridge, Haswell).
+    /// What is known to go wrong on it is worked around where this is read.
+    pub old_intel_mesa: bool,
     /// `minStorageBufferOffsetAlignment`: per-frame data regions are aligned to it.
     pub storage_offset_alignment: u64,
     /// A queue family with transfer but no graphics, compute or video, for background
@@ -338,8 +398,13 @@ pub struct Gpu {
     pub(crate) slab_overflow_images: AtomicU64,
     /// Shared 2 MiB device-local slabs for small sampled images.
     pub(crate) image_slabs: std::sync::Mutex<crate::memory::ImageSlabPool>,
+    /// The number of the newest frame begun ([`crate::FrameLoop::begin`]).
+    pub(crate) newest_frame: AtomicU64,
+    /// Buffers dropped while a frame may still read them.
+    retired: std::sync::Mutex<Retired<Buffer>>,
     pub(crate) pretend_srgb: PretendSrgb,
     caps: DeviceCaps,
+    skipped: Vec<Rejected>,
     pub(crate) instance: Instance,
 }
 
@@ -365,8 +430,13 @@ struct Candidate {
     /// Extensions to enable (all checked to be present).
     extensions: Vec<&'static CStr>,
     core13: bool,
+    /// `shaderSampledImageArrayDynamicIndexing`: every table's shaders pick textures and
+    /// samplers by a number of the draw's. The device is created with it where it is there.
+    dynamic_indexing: bool,
     /// The transfer family to create a queue from (`caps.transfer_family` unless disabled).
     use_transfer: Option<u32>,
+    /// The GPUs passed over in choosing this one.
+    skipped: Vec<Rejected>,
 }
 
 /// Features nothing needs yet, enabled wherever the driver has them so that their first
@@ -632,6 +702,11 @@ const REQUIRED_FEATURES: &[FeatureCheck] = &[
     ("dynamicRendering", |f| f.dynamic_rendering),
     ("synchronization2", |f| f.synchronization2),
     ("timelineSemaphore", |f| f.timeline_semaphore),
+];
+
+/// What a texture table that shaders index freely needs (every path but
+/// [`TextureTablePath::Fixed`]): the descriptor-indexing subset.
+const INDEXED_TABLE_FEATURES: &[FeatureCheck] = &[
     ("runtimeDescriptorArray", |f| f.runtime_descriptor_array),
     ("shaderSampledImageArrayNonUniformIndexing", |f| {
         f.sampled_image_array_non_uniform_indexing
@@ -740,6 +815,7 @@ impl Gpu {
         for r in &rejected {
             eprintln!("[gpu] skipped {}: {}", r.name, r.reasons.join(", "));
         }
+        chosen.skipped = rejected;
         let device = create_device(instance, &chosen)?;
         Ok((chosen, device))
     }
@@ -808,14 +884,48 @@ impl Gpu {
             allocated: std::array::from_fn(|_| AtomicU64::new(0)),
             slab_overflow_images: AtomicU64::new(0),
             image_slabs: std::sync::Mutex::new(crate::memory::ImageSlabPool::default()),
+            newest_frame: AtomicU64::new(0),
+            retired: std::sync::Mutex::default(),
             pretend_srgb,
             caps: c.caps,
+            skipped: c.skipped,
             instance,
+        }
+    }
+
+    /// Takes a buffer its owner is done with: destroyed once the newest frame, which may
+    /// have been told to read it, has finished.
+    pub(crate) fn retire(&self, buffer: Buffer) {
+        let mut retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // (Read under the lock, so that the frames only go up.)
+        retired.push(self.newest_frame.load(Ordering::Relaxed), buffer);
+    }
+
+    /// Destroys the retired buffers that only frames up to `completed` may have read.
+    ///
+    /// # Safety
+    /// The GPU has finished every frame up to `completed`.
+    pub(crate) unsafe fn destroy_retired(&self, completed: u64) {
+        let mut retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(buffer) = retired.pop(completed) {
+            // SAFETY: no frame after those was given the buffer; the rest is the caller's.
+            unsafe { buffer.destroy(self) };
         }
     }
 
     pub fn caps(&self) -> &DeviceCaps {
         &self.caps
+    }
+
+    /// The GPUs passed over for this one because they miss part of the baseline.
+    pub fn skipped(&self) -> &[Rejected] {
+        &self.skipped
     }
 
     /// Whether this device can draw from vertices of `bytes` bytes with `attributes`:
@@ -997,6 +1107,7 @@ impl Drop for Gpu {
         // Arc<Gpu>, so all of them are gone; waiting idle covers work still queued.
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.destroy_retired(u64::MAX);
             self.destroy_image_slabs();
             self.device.destroy_device(None);
             self.instance.surface_fn.destroy_surface(self.surface, None);
@@ -1099,15 +1210,27 @@ fn evaluate(
     let wanted_slots = options
         .texture_slots
         .unwrap_or(DEFAULT_TEXTURE_SLOTS)
-        .clamp(MIN_TEXTURE_SLOTS, MAX_TEXTURE_SLOTS);
-    let (texture_table, texture_slots) =
-        match texture_table_limits.choose(wanted_slots, options.texture_table) {
-            Ok(chosen) => chosen,
-            Err(why) => {
-                reasons.push(why);
-                (TextureTablePath::Ordinary, 0)
-            }
-        };
+        .clamp(MIN_FIXED_TEXTURE_SLOTS, MAX_TEXTURE_SLOTS);
+    let not_indexed: Vec<&'static str> = INDEXED_TABLE_FEATURES
+        .iter()
+        .filter(|(_, check)| !check(&features))
+        .map(|(feature, _)| *feature)
+        .collect();
+    let sampled_image_dynamic_indexing =
+        features.core.shader_sampled_image_array_dynamic_indexing == vk::TRUE;
+    let (texture_table, texture_slots) = match texture_table_limits.choose(
+        wanted_slots,
+        options.texture_table,
+        not_indexed.is_empty(),
+        sampled_image_dynamic_indexing,
+    ) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            reasons.extend(not_indexed.iter().map(|feature| format!("no {feature}")));
+            reasons.push(why);
+            (TextureTablePath::Ordinary, 0)
+        }
+    };
 
     // A queue family that does graphics and compute and can present to our surface.
     // SAFETY: plain queries.
@@ -1240,6 +1363,10 @@ fn evaluate(
         max_image_dimension_2d: props.limits.max_image_dimension2_d,
         max_memory_allocations: props.limits.max_memory_allocation_count,
         copy_offset_alignment: props.limits.optimal_buffer_copy_offset_alignment,
+        split_image_copies: options
+            .split_image_copies
+            .unwrap_or_else(|| is_old_intel_mesa(driver_props.driver_id, props.api_version)),
+        old_intel_mesa: is_old_intel_mesa(driver_props.driver_id, props.api_version),
         storage_offset_alignment: props.limits.min_storage_buffer_offset_alignment,
         transfer_family,
         transfer_granularity: transfer_family
@@ -1271,8 +1398,16 @@ fn evaluate(
         caps,
         extensions,
         core13,
+        dynamic_indexing: sampled_image_dynamic_indexing,
         use_transfer: None,
+        skipped: Vec::new(),
     })
+}
+
+/// Whether this is Mesa's driver for Intel's GPUs before Broadwell (`hasvk`, which stops
+/// at Vulkan 1.2 there and shares its driver id with the one for newer GPUs).
+fn is_old_intel_mesa(driver: vk::DriverId, api_version: u32) -> bool {
+    driver == vk::DriverId::INTEL_OPEN_SOURCE_MESA && api_version < vk::API_VERSION_1_3
 }
 
 /// Whether the GPU shares system memory with the CPU: every memory heap is device-local
@@ -1378,7 +1513,11 @@ fn query_features(
 
 fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Error> {
     let optional = c.caps.optional;
+    // The fixed table is made without descriptor indexing, also where the device has it
+    // (when the path was asked for): a shader that still needs it then fails to load.
+    let indexed = c.caps.texture_table != TextureTablePath::Fixed;
     let core = vk::PhysicalDeviceFeatures::default()
+        .shader_sampled_image_array_dynamic_indexing(c.dynamic_indexing)
         .multi_draw_indirect(optional.multi_draw_indirect)
         .draw_indirect_first_instance(optional.draw_indirect_first_instance)
         .sampler_anisotropy(optional.sampler_anisotropy)
@@ -1388,9 +1527,9 @@ fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Erro
         .shader_draw_parameters(optional.shader_draw_parameters);
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
-        .runtime_descriptor_array(true)
-        .shader_sampled_image_array_non_uniform_indexing(true)
-        .descriptor_binding_partially_bound(true)
+        .runtime_descriptor_array(indexed)
+        .shader_sampled_image_array_non_uniform_indexing(indexed)
+        .descriptor_binding_partially_bound(indexed)
         .host_query_reset(optional.host_query_reset)
         // Only for a table that is made of update-after-bind sets.
         .descriptor_binding_sampled_image_update_after_bind(
@@ -1481,7 +1620,9 @@ mod tests {
             },
             extensions: Vec::new(),
             core13: true,
+            dynamic_indexing: true,
             use_transfer: None,
+            skipped: Vec::new(),
         }
     }
 
@@ -1568,54 +1709,99 @@ mod tests {
         assert_eq!(choose(true, false, Some(Ext)), Neither);
     }
 
+    /// A device with descriptor indexing.
+    fn choose(
+        limits: TextureTableLimits,
+        wanted: u32,
+        only: Option<TextureTablePath>,
+    ) -> Result<(TextureTablePath, u32), String> {
+        limits.choose(wanted, only, true, true)
+    }
+
     #[test]
     fn the_table_is_ordinary_unless_only_update_after_bind_holds_it() {
-        use TextureTablePath::{Ordinary, UpdateAfterBind};
+        use TextureTablePath::{Fixed, Ordinary, UpdateAfterBind};
         let limits = |ordinary, update_after_bind| TextureTableLimits {
             ordinary,
             update_after_bind,
         };
         // Both hold it: ordinary sets.
         let roomy = limits(1 << 20, Some(1 << 20));
-        assert_eq!(roomy.choose(1024, None), Ok((Ordinary, 1024)));
-        assert_eq!(roomy.choose(16_384, None), Ok((Ordinary, 16_384)));
+        assert_eq!(choose(roomy, 1024, None), Ok((Ordinary, 1024)));
+        assert_eq!(choose(roomy, 16_384, None), Ok((Ordinary, 16_384)));
         // Ordinary sets are too small for what is wanted: update-after-bind, if there.
         let tight = limits(512, Some(500_000));
-        assert_eq!(tight.choose(1024, None), Ok((UpdateAfterBind, 1024)));
-        assert_eq!(tight.choose(512, None), Ok((Ordinary, 512)));
-        assert_eq!(limits(512, None).choose(1024, None), Ok((Ordinary, 512)));
+        assert_eq!(choose(tight, 1024, None), Ok((UpdateAfterBind, 1024)));
+        assert_eq!(choose(tight, 512, None), Ok((Ordinary, 512)));
+        assert_eq!(choose(limits(512, None), 1024, None), Ok((Ordinary, 512)));
         // Update-after-bind that is no larger gains nothing.
         assert_eq!(
-            limits(512, Some(512)).choose(1024, None),
+            choose(limits(512, Some(512)), 1024, None),
             Ok((Ordinary, 512))
         );
         assert_eq!(
-            limits(512, Some(800)).choose(1024, None),
+            choose(limits(512, Some(800)), 1024, None),
             Ok((UpdateAfterBind, 800))
         );
-        // Below the floor on every path allowed: no table.
-        assert!(limits(128, None).choose(1024, None).is_err());
-        assert!(limits(128, Some(200)).choose(1024, None).is_err());
+        // Below the floor of both: the fixed table, which makes do with less.
+        assert_eq!(choose(limits(128, None), 1024, None), Ok((Fixed, 128)));
+        assert_eq!(choose(limits(112, None), 1024, None), Ok((Fixed, 112)));
+        assert_eq!(choose(limits(200, None), 128, None), Ok((Fixed, 128)));
+        assert_eq!(choose(limits(128, Some(200)), 1024, None), Ok((Fixed, 128)));
+        // Not where the array cannot be indexed, nor below its own floor.
+        assert!(limits(128, None).choose(1024, None, true, false).is_err());
+        assert!(choose(limits(MIN_FIXED_TEXTURE_SLOTS - 1, None), 1024, None).is_err());
         assert_eq!(
-            limits(128, Some(500_000)).choose(1024, None),
+            choose(limits(128, Some(500_000)), 1024, None),
             Ok((UpdateAfterBind, 1024))
         );
         // An override never falls back to the other path.
-        assert_eq!(tight.choose(1024, Some(Ordinary)), Ok((Ordinary, 512)));
+        assert_eq!(choose(tight, 1024, Some(Ordinary)), Ok((Ordinary, 512)));
         assert_eq!(
-            roomy.choose(1024, Some(UpdateAfterBind)),
+            choose(roomy, 1024, Some(UpdateAfterBind)),
             Ok((UpdateAfterBind, 1024))
         );
+        assert!(choose(limits(1 << 20, None), 1024, Some(UpdateAfterBind)).is_err());
+        assert!(choose(limits(128, Some(500_000)), 1024, Some(Ordinary)).is_err());
+        // Fewer than the floor of these paths were asked for (the fixed table's range).
+        assert_eq!(choose(roomy, 128, None), Ok((Ordinary, MIN_TEXTURE_SLOTS)));
+    }
+
+    #[test]
+    fn a_device_without_descriptor_indexing_gets_the_fixed_table() {
+        use TextureTablePath::{Fixed, Ordinary, UpdateAfterBind};
+        // Intel HD 4000 (hasvk): 128 sampled images per stage, no update-after-bind.
+        let gen7 = TextureTableLimits {
+            ordinary: 128,
+            update_after_bind: None,
+        };
+        assert_eq!(gen7.choose(1024, None, false, true), Ok((Fixed, 128)));
+        assert_eq!(gen7.choose(96, None, false, true), Ok((Fixed, 96)));
+        // The other paths are not for it, and it has to index the array somehow.
+        assert!(gen7.choose(1024, Some(Ordinary), false, true).is_err());
         assert!(
-            limits(1 << 20, None)
-                .choose(1024, Some(UpdateAfterBind))
+            gen7.choose(1024, Some(UpdateAfterBind), false, true)
                 .is_err()
         );
-        assert!(
-            limits(128, Some(500_000))
-                .choose(1024, Some(Ordinary))
-                .is_err()
+        assert!(gen7.choose(1024, None, false, false).is_err());
+        let tiny = TextureTableLimits {
+            ordinary: MIN_FIXED_TEXTURE_SLOTS - 1,
+            update_after_bind: None,
+        };
+        assert!(tiny.choose(1024, None, false, true).is_err());
+        // A device that has descriptor indexing and room for the other tables takes the
+        // fixed one only when told to, within the same limits as an ordinary one.
+        let roomy = TextureTableLimits {
+            ordinary: 1 << 20,
+            update_after_bind: Some(1 << 20),
+        };
+        assert_eq!(roomy.choose(1024, None, true, true), Ok((Ordinary, 1024)));
+        assert_eq!(
+            roomy.choose(1024, Some(Fixed), true, true),
+            Ok((Fixed, 1024))
         );
+        assert_eq!(roomy.choose(128, Some(Fixed), true, true), Ok((Fixed, 128)));
+        assert!(roomy.choose(128, Some(Fixed), true, false).is_err());
     }
 
     #[test]

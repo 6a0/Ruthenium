@@ -259,7 +259,7 @@ mod tests {
             (&shaders::TERRAIN_MERGED_VERT, TERRAIN_VERTEX),
             (&shaders::TERRAIN_PLAIN_VERT, TERRAIN_VERTEX),
             (&shaders::TERRAIN_PLAIN_MERGED_VERT, TERRAIN_VERTEX),
-            (&shaders::SKY_VERT, SKY_VERTEX),
+            (&shaders::SKY_TEX_VERT, SKY_VERTEX),
             (
                 &shaders::MODEL_VERT,
                 crate::block_entity::renderer::MODEL_VERTEX,
@@ -326,10 +326,10 @@ mod tests {
             );
             assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
         }
-        let vert = interface(shaders::SKY_VERT.words());
+        let vert = interface(shaders::SKY_TEX_VERT.words());
         let outputs = Interface::located(&vert.outputs);
-        assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4))]);
-        let frag = interface(shaders::SKY_FRAG.words());
+        assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2))]);
+        let frag = interface(shaders::SKY_TEX_FRAG.words());
         assert_eq!(Interface::located(&frag.inputs), outputs);
         assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
         let flat_vert = interface(shaders::SKY_FLAT_VERT.words());
@@ -360,10 +360,14 @@ mod tests {
         for vertex in [&shaders::SIGN_TEXT_VERT, &shaders::SIGN_OUTLINE_VERT] {
             let vert = interface(vertex.words());
             let outputs = Interface::located(&vert.outputs);
-            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(3))]);
-            let frag = interface(shaders::SIGN_TEXT_FRAG.words());
-            assert_eq!(Interface::located(&frag.inputs), outputs);
-            assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
+            // The colour, where in the glyphs' picture with the fog's two distances, and
+            // the sign's light word.
+            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4)), (2, &Type::Uint)]);
+            for fragment in [&shaders::SIGN_TEXT_FRAG, &shaders::NAMETAG_BG_FRAG] {
+                let frag = interface(fragment.words());
+                assert_eq!(Interface::located(&frag.inputs), outputs);
+                assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
+            }
         }
         for vertex in [
             &shaders::SIGN_TEXT_NOFOG_VERT,
@@ -371,14 +375,14 @@ mod tests {
         ] {
             let vert = interface(vertex.words());
             let outputs = Interface::located(&vert.outputs);
-            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2))]);
+            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2)), (2, &Type::Uint)]);
             let frag = interface(shaders::SIGN_TEXT_NOFOG_FRAG.words());
             assert_eq!(Interface::located(&frag.inputs), outputs);
             assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
         }
         let bg_nofog_vert = interface(shaders::NAMETAG_BG_NOFOG_VERT.words());
         let bg_nofog_outputs = Interface::located(&bg_nofog_vert.outputs);
-        assert_eq!(bg_nofog_outputs, vec![(0, &vec(4))]);
+        assert_eq!(bg_nofog_outputs, vec![(0, &vec(4)), (2, &Type::Uint)]);
         let bg_nofog_frag = interface(shaders::NAMETAG_BG_NOFOG_FRAG.words());
         assert_eq!(Interface::located(&bg_nofog_frag.inputs), bg_nofog_outputs);
         assert_eq!(
@@ -529,7 +533,10 @@ mod tests {
         }
     }
 
-    const MODEL_FRAGMENTS: [&shaders::Spirv; 4] = [
+    const MODEL_FRAGMENTS: [&shaders::Spirv; 7] = [
+        &shaders::MODEL_BLOCK_FRAG,
+        &shaders::MODEL_BLOCK_CUTOUT_FRAG,
+        &shaders::MODEL_BLOCK_TRANSLUCENT_FRAG,
         &shaders::MODEL_SOLID_FRAG,
         &shaders::MODEL_CUTOUT_FRAG,
         &shaders::MODEL_CUTOUT_FACES_FRAG,
@@ -594,8 +601,8 @@ mod tests {
             (Type::Float, s::PUSH_FOG_SCALE as u32),
         ];
         assert_eq!(sky.last().unwrap().1 as usize + 4, s::SKY_PUSH_BYTES);
-        assert_eq!(pushed(&shaders::SKY_VERT), sky);
-        assert_eq!(pushed(&shaders::SKY_FRAG), sky);
+        assert_eq!(pushed(&shaders::SKY_TEX_VERT), sky);
+        assert_eq!(pushed(&shaders::SKY_TEX_FRAG), sky);
         assert_eq!(pushed(&shaders::SKY_FLAT_VERT), sky);
         assert_eq!(pushed(&shaders::SKY_FLAT_FRAG), sky);
         // For models: four words, then the fog, then the camera's view-projection matrix.
@@ -670,12 +677,12 @@ mod tests {
             &shaders::NAMETAG_BG_NOFOG_VERT,
             &shaders::SHADOW_VERT,
         ];
-        for sky_vert in [&shaders::SKY_VERT, &shaders::SKY_FLAT_VERT] {
+        for sky_vert in [&shaders::SKY_TEX_VERT, &shaders::SKY_FLAT_VERT] {
             let i = interface(sky_vert.words());
             assert!(i.resources.is_empty(), "{}", sky_vert.name);
         }
         let mut fragment_stages = vec![
-            &shaders::SKY_FRAG,
+            &shaders::SKY_TEX_FRAG,
             &shaders::SIGN_TEXT_FRAG,
             &shaders::SIGN_TEXT_NOFOG_FRAG,
             &shaders::SHADOW_FRAG,

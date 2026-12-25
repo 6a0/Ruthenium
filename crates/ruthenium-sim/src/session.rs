@@ -67,7 +67,7 @@ use crate::hud_text::{ChatTypes, HudTextState};
 use crate::input::next_scroll_selection;
 use crate::interact::{self, GameMode, UseKeys};
 use crate::inventory::Hand;
-use crate::item::Items;
+use crate::item::{GlobalPos, Items};
 use crate::item_name::translation;
 use crate::level_load::LevelLoad;
 use crate::light::LightTable;
@@ -88,6 +88,7 @@ mod camera;
 mod containers;
 mod creative;
 mod debug_keys;
+mod debug_screen;
 mod dialogs;
 mod enchant_book;
 mod game_mode_switcher;
@@ -146,6 +147,10 @@ pub struct SessionOptions {
     pub services_keys: Option<Arc<dyn crate::secure_chat::ServicesKeys>>,
     /// The server list's setting for the server's resource packs, and where they go.
     pub server_packs: ServerPackSetup,
+    /// The session's level is drawn: the player counts as loaded once the camera's
+    /// section is seen drawn ([`Session::camera_section_shown`]), as in vanilla. Without
+    /// it (nothing draws the level) the player's chunk having arrived is enough.
+    pub drawn: bool,
 }
 
 /// The prepared game's data movement uses.
@@ -240,8 +245,11 @@ pub enum SessionEvent {
     /// The player is out of bed and the bed screen closed.
     WokeUp,
     /// The server brought the player back (`handleRespawn`): the death screen closes and
-    /// the level loads; [`SessionEvent::Loaded`] follows.
-    Respawned,
+    /// the level loads; [`SessionEvent::Loaded`] follows. In the `same_level` that is
+    /// a matter of ticks, unless the player comes back far from where it was.
+    Respawned {
+        same_level: bool,
+    },
     /// A container screen opened (the inventory, a chest...): its events go to
     /// [`Session::screen_input`] and it is drawn from [`Session::container_view`].
     ContainerOpened,
@@ -310,6 +318,9 @@ pub enum SessionEvent {
 /// What the menus ask of the session, taken in order with the frames.
 #[derive(Debug)]
 enum Command {
+    /// A bug in the game thread, for the test of what is left after one.
+    #[cfg(test)]
+    Break,
     CodeOfConduct(bool),
     /// The death screen's Respawn (or Spectate World) button.
     Respawn,
@@ -546,7 +557,6 @@ struct HudTickFingerprint {
     experience_progress: f32,
     selected_slot: i32,
     attack_strength: f32,
-    position: [f64; 3],
     using: bool,
     scoping: bool,
     dead: bool,
@@ -724,6 +734,8 @@ pub struct Session {
     /// The frames' input and the controls, numbered, on their way to the game thread.
     handoff: Arc<Handoff<FrameInput, Command>>,
     events: Receiver<SessionEvent>,
+    /// [`SessionEvent::Closed`] has been given to the caller of [`Session::poll`].
+    closed_told: std::cell::Cell<bool>,
     /// The input of the frame under way, sent with [`Session::frame`], plus idle-gate state.
     input: Mutex<InputSlot>,
     view: Arc<Mutex<Option<Arc<PlayerView>>>>,
@@ -753,6 +765,10 @@ pub struct Session {
     blocks: Option<Arc<Blocks>>,
     /// Client simulation ticks executed so far (lock-free, updated on the game thread).
     ticks: Arc<std::sync::atomic::AtomicU64>,
+    /// The last wait for the camera's section that was answered
+    /// ([`Session::camera_section_shown`]).
+    section_shown: Arc<std::sync::atomic::AtomicU64>,
+    debug_screen: Arc<crate::debug_screen::DebugShared>,
 }
 
 /// Turns kept for [`Session::camera`] at most (the oldest go first).
@@ -794,6 +810,7 @@ impl Session {
             options.services_keys,
             options.server_packs,
             cookies,
+            options.drawn,
         )
     }
 
@@ -814,6 +831,7 @@ impl Session {
             None,
             ServerPackSetup::default(),
             HashMap::new(),
+            false,
         )
         .expect("a detached session");
         (session, remote)
@@ -832,6 +850,7 @@ impl Session {
         services_keys: Option<Arc<dyn crate::secure_chat::ServicesKeys>>,
         server_packs: ServerPackSetup,
         cookies: HashMap<String, Vec<u8>>,
+        drawn: bool,
     ) -> std::io::Result<Session> {
         let handoff = Arc::new(Handoff::new(Limits::default()));
         let (publisher, scene) = Scene::new(DEFAULT_DIRTY_CAPACITY);
@@ -858,10 +877,15 @@ impl Session {
         let game_ticks = ticks.clone();
         let processed_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let game_frames = processed_frames.clone();
+        let section_shown = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let game_section_shown = section_shown.clone();
+        let debug_screen = Arc::new(crate::debug_screen::DebugShared::default());
+        let game_debug_screen = debug_screen.clone();
         let blocks = physics.as_ref().map(|p| p.blocks.clone());
         let thread = std::thread::Builder::new()
             .name("game".into())
             .spawn(move || {
+                let _end = EndOnDrop(&game_handoff);
                 let mut game =
                     Game::new(connection, known_packs, physics, tx, publisher, information);
                 game.local_name = identity.0;
@@ -880,11 +904,15 @@ impl Session {
                 game.advancements_shared = game_advancements;
                 game.ticks_counter = game_ticks;
                 game.frames_counter = game_frames;
-                game.run(&game_handoff);
+                game.drawn = drawn;
+                game.section_shown = game_section_shown;
+                game.debug_screen.shared = game_debug_screen;
+                game.run_contained(&game_handoff);
             })?;
         Ok(Session {
             handoff,
             events,
+            closed_told: std::cell::Cell::new(false),
             input: Mutex::default(),
             view,
             view_sequence,
@@ -903,7 +931,17 @@ impl Session {
             blocks,
             advancements,
             ticks,
+            section_shown,
+            debug_screen,
         })
+    }
+
+    /// The camera's section was seen drawn in a frame that waited for it
+    /// ([`Frame::awaiting_section`], which is `wait`): the player counts as loaded from
+    /// the game thread's next tick (`LevelLoadTracker.getPlayerCompiledSectionCallback`).
+    pub fn camera_section_shown(&self, wait: u64) {
+        self.section_shown
+            .store(wait, std::sync::atomic::Ordering::Release);
     }
 
     /// What the chat screen's command suggestions read (`ClientSuggestionProvider`), once
@@ -934,9 +972,24 @@ impl Session {
         std::mem::take(&mut lock(&self.suggest).answers)
     }
 
-    /// The events since the last call, oldest first.
+    /// The events since the last call, oldest first. [`SessionEvent::Closed`] always
+    /// comes at the end of a session, even when the game thread is gone without a word.
     pub fn poll(&self) -> impl Iterator<Item = SessionEvent> + '_ {
-        self.events.try_iter()
+        std::iter::from_fn(|| match self.events.try_recv() {
+            Ok(e) => {
+                if matches!(e, SessionEvent::Closed(_)) {
+                    self.closed_told.set(true);
+                }
+                Some(e)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => (!self.closed_told.replace(true)).then(|| {
+                SessionEvent::Closed(Closed {
+                    during_login: false,
+                    reason: Reason::Local(Local::Internal),
+                })
+            }),
+        })
     }
 
     pub fn answer_code_of_conduct(&self, accept: bool) {
@@ -1464,6 +1517,11 @@ impl Session {
         lock(&self.input).hud_hidden = Some(hidden);
     }
 
+    /// What the debug screen reads of the game thread, and asks of it.
+    pub fn debug_screen(&self) -> &crate::debug_screen::DebugShared {
+        &self.debug_screen
+    }
+
     /// Whether the Precise Ping module is on: from the next tick on, each tick sends
     /// vanilla's ping request (as the debug screen's network charts do) unless the
     /// server's policy turns the module off, and the frames carry the round trips.
@@ -1584,6 +1642,16 @@ impl Session {
     }
 }
 
+/// Ends the handoff when the game thread ends, however it does: the main thread never
+/// waits for a thread that is gone.
+struct EndOnDrop<'a>(&'a Handoff<FrameInput, Command>);
+
+impl Drop for EndOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.handoff.drop_session();
@@ -1623,6 +1691,8 @@ struct Game {
     information: ClientInformation,
     /// What the server was told of the options in play (`remoteClientInformation`).
     sent_information: Option<ClientInformation>,
+    /// How many chunks far the server sends (`Options.serverRenderDistance`).
+    server_view: i32,
     /// The Sprint Window option, which the player is given each frame.
     sprint_window: i32,
     /// The Auto-Jump option, which the player is given each frame.
@@ -1668,6 +1738,12 @@ struct Game {
     frames_counter: Arc<std::sync::atomic::AtomicU64>,
     ticks: u64,
     ticks_counter: Arc<std::sync::atomic::AtomicU64>,
+    /// The level is drawn ([`SessionOptions::drawn`]); the waits for the camera's
+    /// section so far, the last being the one under way if there is one (what its
+    /// frames carry, [`Frame::awaiting_section`]); and the last wait answered.
+    drawn: bool,
+    section_wait: u64,
+    section_shown: Arc<std::sync::atomic::AtomicU64>,
     started: Instant,
     /// Tests set the millisecond clock by hand.
     manual_ms: Option<i64>,
@@ -1682,6 +1758,8 @@ struct Game {
     /// `ClientAdvancements`, and where it is published for the screen.
     advancements: crate::advancements::ClientAdvancements,
     advancements_shared: advancements::SharedAdvancements,
+    /// What the debug screen reads, and what its charts ask of the server.
+    debug_screen: debug_screen::DebugScreenGame,
     view: Arc<Mutex<Option<Arc<PlayerView>>>>,
     view_sequence: Arc<std::sync::atomic::AtomicU64>,
     view_published: bool,
@@ -1693,6 +1771,11 @@ struct Game {
     /// Cached entity snapshot shared across frames when no ticks or packets ran, avoiding
     /// rebuilding 400–800 `EntityRecord`s at render frame rate (500–3000 Hz).
     entities_snapshot: Arc<Vec<EntityRecord>>,
+    /// The snapshot as it last was in the tick before, and the level it is of.
+    entities_before: Option<Arc<Vec<EntityRecord>>>,
+    entities_epoch: u64,
+    /// What rides the player in it ([`Frame::riders`]).
+    entities_riders: Vec<i32>,
     entities_dropped_snapshot: u32,
     entities_has_outlines_snapshot: bool,
     entities_snapshot_key: (u64, bool, bool, bool),
@@ -1903,6 +1986,9 @@ struct World {
     /// The level's game time: the server's (`set_time`), counted on by the ticks
     /// (`tickTime`). Pistons tell ticks apart by it; camels time sitting and getting up.
     game_time: i64,
+    /// Where the world's spawn is, and where the player died last, for compasses.
+    spawn_point: Option<GlobalPos>,
+    last_death: Option<GlobalPos>,
     /// The world clocks (`ClientClockManager`): the play listener's, so they stay
     /// through a respawn.
     clocks: Clocks,
@@ -1930,6 +2016,22 @@ struct World {
     /// The maps the server sent (`ClientLevel.mapData`): the level's, taken along into
     /// another dimension by a respawn, gone with the next login.
     maps: crate::map::Maps,
+}
+
+/// Where a new level's spawn is until the server says (`ClientLevel`'s constructor).
+fn first_spawn_point(spawn: &play::SpawnInfo) -> Option<GlobalPos> {
+    Some(GlobalPos {
+        dimension: spawn.dimension.as_str().into(),
+        at: [8, 64, 8],
+    })
+}
+
+/// Where the player died last (`setLastDeathLocation`), as a login and a respawn say.
+fn last_death(spawn: &play::SpawnInfo) -> Option<GlobalPos> {
+    spawn.last_death.as_ref().map(|(dimension, at)| GlobalPos {
+        dimension: dimension.as_str().into(),
+        at: play::unpack_block_pos(*at),
+    })
 }
 
 impl World {
@@ -2010,6 +2112,8 @@ impl World {
             fluid_shapes: pick::FluidShapes::new(),
             tick_rate_manager: clock::TickRateManager::default(),
             game_time: 0,
+            spawn_point: first_spawn_point(spawn),
+            last_death: last_death(spawn),
             clocks: Clocks::default(),
             end_flash: environment
                 .has_end_flashes()
@@ -2070,14 +2174,19 @@ impl Game {
             frames_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ticks: 0,
             ticks_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            drawn: false,
+            section_wait: 0,
+            section_shown: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             started: Instant::now(),
             manual_ms: None,
             busy_until: None,
             login_busy_ms: LOGIN_BUSY_MS,
+            server_view: 0,
             held_ticks: 0,
             held_bundle: VecDeque::new(),
             advancements: Default::default(),
             advancements_shared: Default::default(),
+            debug_screen: Default::default(),
             view: Arc::default(),
             view_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             view_published: false,
@@ -2085,6 +2194,9 @@ impl Game {
             container_view: Arc::default(),
             publisher,
             entities_snapshot: Arc::new(Vec::new()),
+            entities_before: None,
+            entities_epoch: 0,
+            entities_riders: Vec::new(),
             entities_dropped_snapshot: 0,
             entities_has_outlines_snapshot: false,
             entities_snapshot_key: (u64::MAX, false, false, false),
@@ -2170,6 +2282,37 @@ impl Game {
         let _ = self.events.send(e);
     }
 
+    /// [`Game::run`], and the session's end when it breaks (a bug, or a packet nobody
+    /// thought of): the player gets the disconnected screen, not a world that has
+    /// stopped or a client that waits for this thread.
+    fn run_contained(&mut self, handoff: &Handoff<FrameInput, Command>) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        if catch_unwind(AssertUnwindSafe(|| self.run(handoff))).is_ok() {
+            return;
+        }
+        eprintln!("[session] the game thread broke; the session is over");
+        // The main thread may be waiting for room right now.
+        for c in handoff.end() {
+            if let Command::ResourcesReloaded(ok) = c {
+                self.handover.late_answer(ok);
+            }
+        }
+        // As at any session's end, each by itself: what broke can break again here.
+        let tidy: [fn(&mut Game); 4] = [
+            |g| g.connection.close(),
+            |g| g.sounds.stop_all(),
+            Game::pack_cleanup,
+            |g| g.publisher.end_level(),
+        ];
+        for t in tidy {
+            let _ = catch_unwind(AssertUnwindSafe(|| t(self)));
+        }
+        self.report(SessionEvent::Closed(Closed {
+            during_login: self.phase == Phase::Login,
+            reason: Reason::Local(Local::Internal),
+        }));
+    }
+
     fn run(&mut self, handoff: &Handoff<FrameInput, Command>) {
         while self.step(handoff.take()) {}
         self.connection.check(|c| c.finish());
@@ -2217,6 +2360,8 @@ impl Game {
 
     fn control(&mut self, c: Command) {
         match c {
+            #[cfg(test)]
+            Command::Break => panic!("broken on purpose"),
             Command::Respawn => {
                 if self.world.is_some() {
                     self.connection
@@ -2466,6 +2611,8 @@ impl Game {
             let (n, level) = (self.ticks + i, self.world.is_some());
             self.connection.check(|c| c.begin_tick(n, level));
             self.tick();
+            self.debug_connection_tick();
+            self.debug_readings();
             self.connection.check(PacketChecker::end_tick);
             // `Minecraft.tick`: the music, then the sounds, with a level or without.
             self.music_tick();
@@ -2767,6 +2914,12 @@ impl Game {
         let camera_entity = camera_state
             .entity
             .filter(|id| w.entities.get(*id).is_some_and(|e| !e.removed));
+        // Whoever draws this frame says when the camera's section shows.
+        let awaiting_section = if self.drawn && w.load.is_some_and(|l| l.waits_for_section()) {
+            self.section_wait
+        } else {
+            0
+        };
         let camera_distance = perspective::distance(w, camera_entity);
         let own_drawn = !camera_type.is_first_person() && camera_entity.is_none();
         let own = own_drawn.then(|| {
@@ -2822,6 +2975,9 @@ impl Game {
                     );
                 }
                 f.game_time = w.game_time;
+                f.server_view = self.server_view;
+                f.spawn_point.clone_from(&w.spawn_point);
+                f.last_death.clone_from(&w.last_death);
                 w.clocks.samples(&mut f.clocks);
                 f.rain = w.level.weather.rain;
                 f.thunder = w.level.weather.thunder;
@@ -2840,6 +2996,7 @@ impl Game {
                     f.environment = w.environment.clone();
                 }
                 f.terrain_stamp = w.level.stamp();
+                f.awaiting_section = awaiting_section;
                 f.post_effects.clear();
                 f.post_effects
                     .extend(camera_state.requested().map(str::to_owned));
@@ -2982,13 +3139,22 @@ impl Game {
                 w.level.block_entities.enchant_tables(&mut f.enchant_tables);
                 w.level.block_entities.bells(&mut f.bells);
                 w.level.block_entities.pot_wobbles(&mut f.pot_wobbles);
+                w.level.block_entities.pistons(&mut f.pistons);
                 w.level
                     .block_entities
                     .conduits_and_beacons(&mut f.conduits, &mut f.beacons);
                 let ent_key = (w.ticks, p.spectator, hud_hidden, highlight_players);
                 if self.entities_dirty || self.entities_snapshot_key != ent_key {
-                    let list = Arc::make_mut(&mut self.entities_snapshot);
-                    list.clear();
+                    // A new tick: what was drawn until now is the tick before's. (After
+                    // skipped ticks or a new level the two do not join.)
+                    let (last, epoch) = (self.entities_snapshot_key.0, f.epoch);
+                    if last != w.ticks || self.entities_epoch != epoch {
+                        self.entities_before = (last.wrapping_add(1) == w.ticks
+                            && self.entities_epoch == epoch)
+                            .then(|| Arc::clone(&self.entities_snapshot));
+                        self.entities_epoch = epoch;
+                    }
+                    let mut list = Vec::with_capacity(self.entities_snapshot.len() + 8);
                     let mut dropped = 0u32;
                     let mut has_outlines = false;
                     for e in w.entities.iter() {
@@ -3040,6 +3206,8 @@ impl Game {
                             outline,
                         });
                     }
+                    riders_of(p.entity_id, &list, &mut self.entities_riders);
+                    self.entities_snapshot = Arc::new(list);
                     self.entities_dropped_snapshot = dropped;
                     self.entities_has_outlines_snapshot = has_outlines;
                     self.entities_snapshot_key = ent_key;
@@ -3048,6 +3216,8 @@ impl Game {
                 if !Arc::ptr_eq(&f.entities, &self.entities_snapshot) {
                     f.entities = Arc::clone(&self.entities_snapshot);
                 }
+                f.entities_before.clone_from(&self.entities_before);
+                f.riders.clone_from(&self.entities_riders);
                 f.entities_dropped = self.entities_dropped_snapshot;
                 f.own = own.map(|(name, outline)| {
                     let avatar = f.player.avatar.clone();
@@ -3350,7 +3520,6 @@ impl Game {
             experience_progress: p.experience_progress,
             selected_slot: p.inventory.selected,
             attack_strength: p.attack_strength_scale(0.0),
-            position: p.position,
             using: p.is_using_item(),
             scoping: p.is_scoping(),
             dead: p.is_dead_or_dying(),
@@ -3759,6 +3928,7 @@ impl Game {
     fn apply_tags(&mut self, tags: &[RegistryTags]) {
         self.suggest.set_tags(tags);
         self.apply_menu_tags(tags);
+        self.debug_screen.set_tags(tags);
         self.tooltip_tags(tags);
         self.containers.work.set_tags(tags);
         if let Some(items) = tags.iter().find(|t| t.registry == "minecraft:item") {
@@ -3830,23 +4000,44 @@ impl Game {
         }
         // `ClientPacketListener.tick`: `pingDebugMonitor.tick`, which vanilla runs while
         // the network charts show, for the Precise Ping module where the server allows it.
-        if self.precise_ping && self.server_policy.allows(crate::precise_ping::ID) {
+        let charted = self.debug_screen.shared.wants().ping;
+        if charted || self.precise_ping && self.server_policy.allows(crate::precise_ping::ID) {
             // `new ServerboundPingRequestPacket(Util.getMillis())` (PingDebugMonitor.java:18).
             let number = self.ping_clock.map_or(now, |ahead| now + ahead);
             self.ping_meter.sent(number, now_us);
             self.connection.send(play::ping_request(number));
+        }
+        // Then `debugSubscriber.tick`.
+        if let Some(packet) = self.debug_screen.subscription() {
+            self.connection.send(packet);
         }
         // `LocalPlayer.tick` once loaded: the drop throttle.
         if w.loaded {
             self.creative.state.tick();
         }
         if let Some(load) = &mut w.load {
-            let (cx, cz) = w.player.chunk();
-            let chunk = w.level.has_chunk(cx, cz);
             // (`LivingEntity.isAlive`: in the level and with health left. A player who
             // logs in dead is sent no chunk before it respawns.)
             let alive = w.player.is_alive() && !w.player.is_dead_or_dying();
-            load.tick(now, chunk, w.player.spectator || !alive);
+            let (section_ready, outside) = if self.drawn {
+                // The camera's section is drawn, a frame of this wait showed
+                // (`playerSectionReady`); none is where the level has no blocks
+                // (`isOutsideBuildHeight` of the camera's block).
+                let shown = self
+                    .section_shown
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let y = w.player.eye_position()[1].floor() as i32;
+                let (min, height) = (w.level.min_y(), w.level.height());
+                (
+                    self.section_wait != 0 && shown == self.section_wait,
+                    y < min || y >= min + height,
+                )
+            } else {
+                // Nothing draws the level: the chunk having arrived stands in.
+                let (cx, cz) = w.player.chunk();
+                (w.level.has_chunk(cx, cz), false)
+            };
+            load.tick(now, section_ready, w.player.spectator || !alive || outside);
             if load.is_ready(now) {
                 w.load = None;
                 if !w.loaded {
@@ -4390,6 +4581,12 @@ impl Game {
                 self.tooltip_configure();
                 self.dialog_configure();
                 log_configured(&self.configured, self.server_brand.as_deref());
+                // The channels a plugin may send on, as the last thing of the phase: the
+                // server that ends it is there to hear them. Sent when the phase began,
+                // a proxy (Velocity) that had not reached its server yet closed the
+                // connection ("An internal error occurred in your connection").
+                self.connection
+                    .send(cfg::register(&[crate::policy::CHANNEL]));
                 // The connection thread reads the play phase's chunks as they come.
                 self.connection.read_sections(self.biome_bits());
                 self.connection
@@ -4436,6 +4633,9 @@ impl Game {
                     .switch(Protocol::Configuration, play::configuration_acknowledged());
                 self.phase = Phase::Configuration;
                 self.collecting = Configured::default();
+                // Each configuration may have its own (the listener is a new one).
+                self.seen_code_of_conduct = false;
+                self.waiting_for_code_of_conduct = false;
                 self.dialog_reconfigure();
                 self.drop_screen(false);
                 self.world = None;
@@ -4465,6 +4665,7 @@ impl Game {
                     login.simulation_distance,
                     login.spawn.game_type
                 );
+                self.server_view = login.chunk_radius;
                 self.drop_screen(false);
                 // `handleLogin`: the new player's recipe book is a new one.
                 self.recipe_books.reset();
@@ -4508,6 +4709,7 @@ impl Game {
                 self.camera_state.set_entity(None);
                 self.hardcore = login.hardcore;
                 self.reduced_debug_info = login.reduced_debug_info;
+                self.debug_screen.login();
                 self.online_mode = login.online_mode;
                 self.world = Some(world);
                 self.published_for_world = false;
@@ -4558,6 +4760,7 @@ impl Game {
                     w.biome_bits = biome_bits;
                     w.dimension = spawn.dimension.clone();
                     w.dimension_name = Arc::from(spawn.dimension.as_str());
+                    w.spawn_point = first_spawn_point(&spawn);
                     w.environment = environment;
                     w.end_flash = w
                         .environment
@@ -4576,6 +4779,7 @@ impl Game {
                 // `handleRespawn`: a new player, with what the server says to keep, in
                 // the new game mode; not loaded until the level is ready.
                 w.player = w.player.respawned(data_to_keep);
+                w.last_death = last_death(&spawn);
                 w.player.portal.cooldown = spawn.portal_cooldown;
                 self.sounds.instance_player_replaced();
                 w.player.set_game_type(spawn.game_type);
@@ -4596,7 +4800,18 @@ impl Game {
                     self.music_level_changed(true);
                 }
                 self.hud_dirty = true;
-                self.report(SessionEvent::Respawned);
+                eprintln!(
+                    "[session] respawned in {} ({} level)",
+                    spawn.dimension,
+                    if dimension_changed {
+                        "another"
+                    } else {
+                        "the same"
+                    }
+                );
+                self.report(SessionEvent::Respawned {
+                    same_level: !dimension_changed,
+                });
             }
             play::Clientbound::PostEffects(ids) => {
                 // `handlePostEffects`: the player's, which there is from the login on.
@@ -4673,8 +4888,10 @@ impl Game {
                             self.hud_dirty = true;
                         }
                         GAME_EVENT_LEVEL_CHUNKS_LOAD_START => {
-                            if let Some(l) = &mut w.load {
-                                l.loading_packets_received();
+                            if let Some(l) = &mut w.load
+                                && l.loading_packets_received()
+                            {
+                                self.section_wait += 1;
                             }
                         }
                         _ => {
@@ -4841,6 +5058,10 @@ impl Game {
                 player_knockback,
                 particle_effects,
             } => {
+                if particle_effects.play_sound && self.world.is_some() {
+                    self.sounds
+                        .explosion(&particle_effects.sound, particle_effects.center);
+                }
                 self.particle_explosion(&particle_effects);
                 // `pushFromExplosion`: added to the velocity, if finite.
                 if let Some(w) = &mut self.world
@@ -4888,7 +5109,11 @@ impl Game {
                 let since = self.pong_read.take().map(|read| read.elapsed());
                 let at = self.micros() - since.map_or(0, |s| s.as_micros() as i64);
                 self.ping_meter.pong(time, at);
+                // (`Util.getMillis() - packet.time()`, by the clock the request carried.)
+                let read = at.div_euclid(1000) + self.ping_clock.unwrap_or(0);
+                self.debug_screen.pong(read - time);
             }
+            play::Clientbound::DebugSample { sample } => self.debug_screen.sample(&sample),
             play::Clientbound::TickingState { tick_rate, frozen } => {
                 // `handleTickingState` (ClientPacketListener.java:694-701).
                 if let Some(w) = &mut self.world {
@@ -5662,6 +5887,25 @@ impl Game {
                     self.tps.time_packet(now, game_time);
                 }
             }
+            play::Clientbound::SetChunkCacheRadius { radius } => self.server_view = radius,
+            // `handleSetSpawn` (`getWorldBorderAdjustedRespawnData`: one outside the
+            // border is its middle; how high is left out, as nothing goes by it).
+            play::Clientbound::SetDefaultSpawnPosition {
+                dimension,
+                position,
+            } => {
+                if let Some(w) = &mut self.world {
+                    let mut at = play::unpack_block_pos(position);
+                    if !w.level.border.block_within_bounds(at) {
+                        let [x, z] = w.level.border.center();
+                        at = [x.floor() as i32, 0, z.floor() as i32];
+                    }
+                    w.spawn_point = Some(GlobalPos {
+                        dimension: dimension.into(),
+                        at,
+                    });
+                }
+            }
             // The world border's packets.
             p @ (play::Clientbound::InitializeBorder { .. }
             | play::Clientbound::SetBorderCenter { .. }
@@ -5864,6 +6108,27 @@ impl Game {
             }
         }
         Ok(())
+    }
+}
+
+/// The entities of `list` that ride `id`, at any depth, but no players
+/// ([`Frame::riders`]).
+fn riders_of(id: i32, list: &[EntityRecord], out: &mut Vec<i32>) {
+    out.clear();
+    let mut from = 0;
+    let mut of = id;
+    loop {
+        out.extend(
+            list.iter()
+                .filter(|e| e.vehicle == Some(of) && e.avatar.is_none())
+                .map(|e| e.id),
+        );
+        // (No one rides itself, however far down.)
+        let Some(&next) = out.get(from).filter(|_| out.len() <= list.len()) else {
+            return;
+        };
+        of = next;
+        from += 1;
     }
 }
 
@@ -6253,6 +6518,94 @@ mod tests {
         assert!(f.maps.maps.is_empty());
     }
 
+    /// Where compasses point: the world's spawn as the server says it, the middle of the
+    /// border if it is outside, and where the player died last.
+    #[test]
+    fn a_frame_says_where_the_spawn_and_the_last_death_are() {
+        let place = |at: &Option<GlobalPos>| {
+            let at = at.as_ref()?;
+            Some((at.dimension.to_string(), at.at))
+        };
+        let overworld = |at| Some(("minecraft:overworld".to_owned(), at));
+        let set = |at| play::Clientbound::SetDefaultSpawnPosition {
+            dimension: "minecraft:overworld".into(),
+            position: play::pack_block_pos(at),
+        };
+        let mut r = rig(None);
+        r.packet(login());
+        let f = r.frame(10);
+        assert_eq!(place(&f.spawn_point), overworld([8, 64, 8]));
+        assert_eq!(place(&f.last_death), None);
+        // (And how far the server sends the level.)
+        assert_eq!(f.server_view, 2);
+        r.packet(play::Clientbound::SetChunkCacheRadius { radius: 5 });
+        r.packet(set([100, 70, -30]));
+        let f = r.frame(10);
+        assert_eq!(f.server_view, 5);
+        assert_eq!(place(&f.spawn_point), overworld([100, 70, -30]));
+        // Dead, and back in the same level: its spawn stays.
+        let mut again = spawn(0, "minecraft:overworld");
+        again.last_death = Some((
+            "minecraft:the_nether".into(),
+            play::pack_block_pos([1, 2, 3]),
+        ));
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(again),
+            data_to_keep: 0,
+        });
+        let f = r.frame(10);
+        assert_eq!(place(&f.spawn_point), overworld([100, 70, -30]));
+        let died = Some(("minecraft:the_nether".to_owned(), [1, 2, 3]));
+        assert_eq!(place(&f.last_death), died);
+        r.packet(play::Clientbound::SetBorderCenter {
+            center: [40.5, -7.5],
+        });
+        r.packet(play::Clientbound::SetBorderSize { size: 20.0 });
+        r.packet(set([100, 70, -30]));
+        assert_eq!(place(&r.frame(10).spawn_point), overworld([40, 0, -8]));
+        // Another level's is its own until the server says.
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(spawn(1, "minecraft:the_nether")),
+            data_to_keep: 0,
+        });
+        let f = r.frame(10);
+        let nether = Some(("minecraft:the_nether".to_owned(), [8, 64, 8]));
+        assert_eq!(
+            (place(&f.spawn_point), place(&f.last_death)),
+            (nether, None)
+        );
+    }
+
+    /// Each configuration may show its own code of conduct (a server behind a proxy, or one
+    /// that configures anew); a second in the same one is the server's mistake.
+    #[test]
+    fn every_configuration_may_have_a_code_of_conduct_but_not_two() {
+        use ruthenium_protocol::packets::configuration as cfg;
+        let mut r = rig(None);
+        let conduct = || Event::Configuration(cfg::Clientbound::CodeOfConduct("Be kind".into()));
+        let asked = |r: &Rig| {
+            let shown = |e: &SessionEvent| matches!(e, SessionEvent::CodeOfConduct(_));
+            r.events.try_iter().filter(shown).count()
+        };
+        r.remote.event(conduct());
+        r.game.manual_ms = Some(10);
+        assert!(r.game.frame(FrameInput::default()));
+        assert_eq!(asked(&r), 1);
+        // Unanswered or not, the next configuration's is shown.
+        r.game.phase = Phase::Play;
+        r.packet(play::Clientbound::StartConfiguration);
+        r.remote.event(conduct());
+        r.game.manual_ms = Some(20);
+        assert!(r.game.frame(FrameInput::default()));
+        assert_eq!(asked(&r), 1);
+        assert!(r.game.waiting_for_code_of_conduct);
+        r.remote.event(conduct());
+        r.game.manual_ms = Some(30);
+        r.remote.sent();
+        r.game.frame(FrameInput::default());
+        assert_eq!((asked(&r), r.remote.sent()), (0, vec![Sent::Close]));
+    }
+
     /// The configuration's end tells the connection thread how to read the play phase's
     /// chunks, before the switch to play: at the width the biome registry's palette has.
     #[test]
@@ -6285,6 +6638,17 @@ mod tests {
             })
             .expect("the switch to play");
         assert_eq!(sent[at - 1], Sent::ReadSections { biome_bits: 7 });
+        // The channels are registered as the phase ends, not as it begins: only then is
+        // a proxy sure to have the server it passes them on to.
+        assert_eq!(
+            sent[at - 2],
+            Sent::Packet(cfg::register(&[crate::policy::CHANNEL]))
+        );
+        assert!(
+            !sent[..at - 2]
+                .iter()
+                .any(|s| *s == Sent::Packet(cfg::register(&[crate::policy::CHANNEL])))
+        );
     }
 
     /// The session's packets go past the packet-order checker, which panics in tests: an
@@ -6347,7 +6711,8 @@ mod tests {
 
         r.packet(login());
         let f = r.frame(10);
-        assert_eq!((f.epoch, f.sequence, f.input_sequence), (1, 1, 1));
+        assert_eq!((f.sequence, f.input_sequence), (1, 1));
+        let first = f.epoch;
         assert_eq!(&*f.dimension, "minecraft:overworld");
         assert_eq!(f.environment.dimension_type, "minecraft:overworld");
         assert_eq!(
@@ -6546,7 +6911,8 @@ mod tests {
             data_to_keep: 0,
         });
         let f = r.frame(10);
-        assert_eq!(f.epoch, 2);
+        let second = f.epoch;
+        assert!(second > first);
         assert_eq!(&*f.dimension, "minecraft:the_nether");
         assert!(!f.environment.has_skylight);
         assert_eq!(
@@ -6562,21 +6928,21 @@ mod tests {
         assert!(!r.scene.is_current(old.stamp()));
         let mut out = Vec::new();
         let drained = r.scene.drain_dirty(&mut out);
-        assert_eq!(drained.epoch, 2);
+        assert_eq!(drained.epoch, second);
         assert!(drained.rescan.is_some() && out.is_empty());
         // A respawn in the same dimension keeps the level and its epoch.
         r.packet(play::Clientbound::Respawn {
             spawn: Box::new(spawn(1, "minecraft:the_nether")),
             data_to_keep: 0,
         });
-        assert_eq!(r.frame(10).epoch, 2);
+        assert_eq!(r.frame(10).epoch, second);
 
         // Back to configuration: the level is gone.
         r.packet(play::Clientbound::StartConfiguration);
         r.game.manual_ms = Some(r.ms + 10);
         assert!(r.game.frame(FrameInput::default()));
         assert!(r.scene.frame().is_none());
-        assert!(r.scene.with_terrain(|t| t.is_empty() && t.epoch() == 3));
+        assert!(r.scene.with_terrain(|t| t.is_empty() && t.epoch() > second));
     }
 
     /// Frame `i` of a scripted run: turns every frame, with scrolls, hotbar keys, use
@@ -6691,6 +7057,97 @@ mod tests {
         assert_eq!(join(0.0), (true, true));
         // Alive, it waits for its chunk.
         assert_eq!(join(20.0), (false, false));
+    }
+
+    /// A level that is drawn lets the player in once a frame of the wait has shown the
+    /// camera's section (`WaitingForPlayerChunk.isReady`, `playerSectionReady`): not for
+    /// its chunk alone, and not for the answer to another wait; at once where the camera
+    /// is outside the build height, where there is no section. Its frames say which wait
+    /// is on. A level nothing draws lets the player in with its chunk.
+    #[test]
+    fn a_drawn_level_waits_to_see_the_cameras_section() {
+        use std::sync::atomic::Ordering::Release;
+        let join = |drawn: bool, y: f64| {
+            let mut r = rig(None);
+            r.game.drawn = drawn;
+            r.packet(login());
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    r.packet(chunk(x, z));
+                }
+            }
+            r.packet(play::Clientbound::PlayerPosition(play::PlayerPosition {
+                id: 1,
+                position: [8.5, y, 8.5],
+                delta: [0.0; 3],
+                y_rot: 0.0,
+                x_rot: 0.0,
+                relatives: 0,
+            }));
+            r
+        };
+        let chunks_start = || play::Clientbound::GameEvent {
+            event: GAME_EVENT_LEVEL_CHUNKS_LOAD_START,
+            param: 0.0,
+        };
+        let loaded = |r: &Rig| {
+            let events: Vec<SessionEvent> = r.events.try_iter().collect();
+            events.iter().any(|e| matches!(e, SessionEvent::Loaded))
+        };
+        let mut r = join(true, 0.0);
+        // Before the server's word there is no wait to answer.
+        assert_eq!(r.frame(50).awaiting_section, 0);
+        r.packet(chunks_start());
+        assert_eq!(r.frame(50).awaiting_section, 1);
+        // The chunk is there, and nothing of it has been seen.
+        r.frame(50);
+        assert!(!loaded(&r));
+        r.game.section_shown.store(7, Release);
+        r.frame(50);
+        assert!(!loaded(&r));
+        r.game.section_shown.store(1, Release);
+        let f = r.frame(50);
+        assert!(loaded(&r));
+        assert_eq!(f.awaiting_section, 0);
+        // Another level is another wait, which the last answer does not end.
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(spawn(1, "minecraft:the_nether")),
+            data_to_keep: 0,
+        });
+        r.packet(chunks_start());
+        assert_eq!(r.frame(50).awaiting_section, 2);
+        r.frame(50);
+        assert!(!loaded(&r));
+        r.game.section_shown.store(2, Release);
+        r.frame(50);
+        assert!(loaded(&r));
+        // It is told whether the level is the one the player was in.
+        let respawned = |r: &mut Rig, dimension: &str| {
+            r.packet(play::Clientbound::Respawn {
+                spawn: Box::new(spawn(1, dimension)),
+                data_to_keep: 0,
+            });
+            r.frame(50);
+            let events: Vec<SessionEvent> = r.events.try_iter().collect();
+            events.into_iter().find_map(|e| match e {
+                SessionEvent::Respawned { same_level } => Some(same_level),
+                _ => None,
+            })
+        };
+        assert_eq!(respawned(&mut r, "minecraft:the_nether"), Some(true));
+        assert_eq!(respawned(&mut r, "minecraft:the_end"), Some(false));
+        // Above the level (the rig's overworld ends at 48) there is nothing to see.
+        let mut r = join(true, 100.0);
+        r.packet(chunks_start());
+        r.frame(50);
+        r.frame(50);
+        assert!(loaded(&r));
+        // Not drawn: the chunk stands in, and no frame asks.
+        let mut r = join(false, 0.0);
+        r.packet(chunks_start());
+        assert_eq!(r.frame(50).awaiting_section, 0);
+        r.frame(50);
+        assert!(loaded(&r));
     }
 
     /// The tick that wakes the player closes the bed screen and reads the keys physically
@@ -7082,6 +7539,63 @@ mod tests {
         assert!(played(&mut r, None).is_empty());
     }
 
+    /// A bug in the game thread ends the session as a lost connection does: the
+    /// connection closes, the main thread is told why, and handing over frames never
+    /// waits for the thread that is gone.
+    #[test]
+    fn a_game_thread_that_breaks_ends_the_session() {
+        let (session, mut remote) = Session::advancement_test_session();
+        session.handoff.push_control(Command::Break);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut told = Vec::new();
+        while told.is_empty() && Instant::now() < deadline {
+            told.extend(session.poll());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let closed = SessionEvent::Closed(Closed {
+            during_login: true,
+            reason: Reason::Local(Local::Internal),
+        });
+        assert_eq!(told, [closed]);
+        assert!(remote.sent().contains(&Sent::Close));
+        // More frames than the queue holds.
+        let handoff = session.handoff.clone();
+        let (done, handed) = channel();
+        std::thread::spawn(move || {
+            for _ in 0..2 * Limits::default().frames {
+                handoff.push_frame(FrameInput::default(), 0);
+            }
+            done.send(()).unwrap();
+        });
+        handed.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Told once, though the thread's end of the channel is gone now.
+        session.disconnect();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(session.poll().count(), 0);
+    }
+
+    /// A game thread gone without a word (it broke while it tidied up) is a closed
+    /// session too, once, behind what it had said.
+    #[test]
+    fn a_game_thread_gone_without_a_word_is_a_closed_session() {
+        let (mut session, _remote) = Session::advancement_test_session();
+        let (tx, events) = channel();
+        session.events = events;
+        tx.send(SessionEvent::Playing).unwrap();
+        assert_eq!(session.poll().collect::<Vec<_>>(), [SessionEvent::Playing]);
+        tx.send(SessionEvent::Loaded).unwrap();
+        drop(tx);
+        let closed = SessionEvent::Closed(Closed {
+            during_login: false,
+            reason: Reason::Local(Local::Internal),
+        });
+        assert_eq!(
+            session.poll().collect::<Vec<_>>(),
+            [SessionEvent::Loaded, closed]
+        );
+        assert_eq!(session.poll().count(), 0);
+    }
+
     /// What `Session::hits_sound_set` is given goes to the game thread with the next
     /// frame, once.
     #[test]
@@ -7098,6 +7612,7 @@ mod tests {
             None,
             ServerPackSetup::default(),
             HashMap::new(),
+            false,
         )
         .unwrap();
         let sounds = crate::hits::HitSounds {
@@ -8039,6 +8554,100 @@ mod tests {
     /// camera follows only an entity there is; a creeper seen from gives its effect,
     /// which F4 turns off and on; a respawn makes a new player, with none; and a glowing
     /// creeper's outline is its team's colour, or white.
+    /// What rides a display is where the display is, the player too: a display has no
+    /// size, which its passengers' place is not to be scaled by (a model of many displays
+    /// is one that the rest ride).
+    #[test]
+    fn a_displays_riders_are_where_it_is() {
+        use ruthenium_data::v26_3::registries::EntityType;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.frame(50);
+        let at = [8.25, 1.5, 9.75];
+        let me = r.frame(50).player.entity_id;
+        for (id, kind) in [
+            (900, EntityType::BlockDisplay),
+            (901, EntityType::ItemDisplay),
+            (902, EntityType::BlockDisplay),
+        ] {
+            r.packet(play::Clientbound::AddEntity(Box::new(play::AddEntity {
+                entity_id: id,
+                uuid: id as u128,
+                entity_type: kind.id() as i32,
+                position: at,
+                movement: [0.0; 3],
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            })));
+        }
+        r.packet(play::Clientbound::SetPassengers {
+            vehicle: 900,
+            passengers: vec![901, me],
+        });
+        r.packet(play::Clientbound::SetPassengers {
+            vehicle: 901,
+            passengers: vec![902],
+        });
+        r.frame(50);
+        let f = r.frame(50);
+        for id in [901, 902] {
+            let e = f
+                .entities
+                .iter()
+                .find(|e| e.id == id)
+                .expect("in the frame");
+            assert_eq!(e.position, at, "{id}");
+        }
+        assert!((f.player.position[0], f.player.position[2]) == (at[0], at[2]));
+        assert!(f.player.position[1].is_finite());
+    }
+
+    /// Turning the mouse evenly out of its eyes, the player's head and body turn evenly
+    /// too: drawn between their last two ticks (`yHeadRotO`, `yBodyRotO`), not in steps
+    /// of a tick, and the pitch is the mouse's at once (`Entity.turn` turns `xRotO` too).
+    #[test]
+    fn the_players_own_figure_turns_evenly_with_the_mouse() {
+        use ruthenium_javamath::mth;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.frame_with(
+            50,
+            FrameInput {
+                perspective_clicks: 1,
+                ..FrameInput::default()
+            },
+        );
+        // Ten frames a tick, each turning 0.75 degrees to the side and 0.03 down.
+        let mut drawn = Vec::new();
+        for i in 0..200 {
+            let f = r.frame_with(
+                5,
+                FrameInput {
+                    turns: vec![(5.0, 0.2)],
+                    ..FrameInput::default()
+                },
+            );
+            let own = f.own.as_ref().expect("drawn from behind");
+            let a = own.avatar.as_deref().unwrap();
+            let partial = ((i + 1) % 10) as f32 / 10.0;
+            assert!((mth::lerp(partial, a.old_rot.1, own.x_rot) - f.player.x_rot).abs() < 1e-4);
+            drawn.push([a.head_rot, a.body_rot].map(|(o, n)| mth::rot_lerp(partial, o, n)));
+        }
+        // Once the body is dragged along (50 degrees behind).
+        for w in drawn[120..].windows(2) {
+            for part in 0..2 {
+                let step = mth::wrap_degrees(w[1][part] - w[0][part]);
+                assert!((step - 0.75).abs() < 0.01, "{part}: {step}");
+            }
+        }
+    }
+
     /// Toggle Perspective's presses are read by the ticks (`handleKeybinds`): each cycles
     /// the view, and the frames say which, how far a detached camera would stand (the
     /// `camera_distance` attribute times the scale) and, out of the eyes, carry the local
@@ -8145,6 +8754,65 @@ mod tests {
             },
         );
         assert_eq!(r.frame(50).camera_type, CameraType::ThirdPersonFront);
+    }
+
+    /// Each frame carries the entities as they last were in the tick before
+    /// ([`Frame::others_tick`]): kept through what comes between two ticks, none after
+    /// skipped ticks or another level.
+    #[test]
+    fn a_frame_has_the_tick_befores_entities() {
+        use ruthenium_data::v26_3::registries::EntityType;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let add = |id: i32, name: &str| {
+            play::Clientbound::AddEntity(Box::new(play::AddEntity {
+                entity_id: id,
+                uuid: id as u128,
+                entity_type: EntityType::from_name(name).unwrap().id() as i32,
+                position: [8.5, 1.0, 10.5],
+                movement: [0.0; 3],
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            }))
+        };
+        r.packet(add(900, "minecraft:zombie"));
+        let first = r.frame(50);
+        let second = r.frame(50);
+        let before = second.entities_before.as_ref().expect("the first tick's");
+        assert!(Arc::ptr_eq(before, &first.entities));
+        // Between two ticks: this tick's list is another, the one before stays.
+        r.packet(add(901, "minecraft:item_display"));
+        r.packet(add(902, "minecraft:text_display"));
+        r.packet(play::Clientbound::SetPassengers {
+            vehicle: 901,
+            passengers: vec![902],
+        });
+        let me = second.player.entity_id;
+        r.packet(play::Clientbound::SetPassengers {
+            vehicle: me,
+            passengers: vec![901],
+        });
+        let between = r.frame(10);
+        assert_eq!((between.ticks, between.entities.len()), (second.ticks, 3));
+        assert!(Arc::ptr_eq(
+            between.entities_before.as_ref().unwrap(),
+            &first.entities
+        ));
+        // What rides the player, and what rides that.
+        assert_eq!(between.riders, [901, 902]);
+        // The next tick's is what was last published before it.
+        let third = r.frame(40);
+        assert!(Arc::ptr_eq(
+            third.entities_before.as_ref().unwrap(),
+            &between.entities
+        ));
+        // Two ticks at once: their ends do not meet.
+        assert!(r.frame(100).entities_before.is_none());
+        assert!(r.frame(50).entities_before.is_some());
     }
 
     /// In powder snow the client counts the ticks frozen up itself, one a tick, to 140
@@ -9125,6 +9793,45 @@ mod tests {
         assert_eq!(sent, sent_plain);
     }
 
+    /// An explosion's sound comes with its packet and no other; the server can leave it out.
+    #[test]
+    fn explosions_are_heard() {
+        use ruthenium_data::v26_3::registries::{ParticleType, SoundEvent};
+        let mut r = start(None);
+        r.frame(50);
+        let mut played = |play_sound, sound| {
+            r.game.sounds.local_played.clear();
+            r.packet(play::Clientbound::Explode {
+                player_knockback: None,
+                particle_effects: Box::new(play::ExplosionEffects {
+                    center: [8.5, 75.0, 8.5],
+                    radius: 4.0,
+                    block_count: 0,
+                    particle: ruthenium_protocol::particle::Particle::simple(
+                        ParticleType::Explosion,
+                    ),
+                    sound,
+                    block_particles: Vec::new(),
+                    play_sound,
+                }),
+            });
+            r.frame(0);
+            std::mem::take(&mut r.game.sounds.local_played)
+        };
+        let generic = play::SoundEventRef::Registry(SoundEvent::EntityGenericExplode as i32);
+        assert_eq!(
+            played(true, generic.clone()),
+            ["minecraft:entity.generic.explode"]
+        );
+        assert!(played(false, generic).is_empty());
+        // One a server's pack brings.
+        let own = play::SoundEventRef::Direct {
+            id: "server:boom".into(),
+            range: None,
+        };
+        assert_eq!(played(true, own), ["server:boom"]);
+    }
+
     /// A critical hit throws its stars out of the entity for three ticks, an enchanted
     /// one its own, and a totem its glitter for thirty.
     #[test]
@@ -9635,6 +10342,7 @@ mod tests {
             None,
             ServerPackSetup::default(),
             HashMap::new(),
+            false,
         )
         .unwrap();
         assert!(session.camera().is_none());
@@ -10562,6 +11270,41 @@ mod tests {
         let after = r.scene.frame().unwrap();
         assert!(after.ticks > ticks);
         assert_eq!(after.hud_revision, rev);
+
+        // Nor would walking: nothing on the HUD says where the player is, so a tick that
+        // moves it looks the same to what decides that.
+        let at_rest = r.game.hud_tick_fingerprint();
+        assert!(at_rest.is_some());
+        r.game.world.as_mut().unwrap().player.position[0] += 1.0;
+        assert!(r.game.hud_tick_fingerprint() == at_rest);
+
+        // A message over the hotbar changes the HUD as it comes, as it fades (its last
+        // second) and as it goes, and not in between.
+        r.packet(play::Clientbound::SetActionBarText {
+            text: Tag::String("bar".into()),
+        });
+        r.frame(50);
+        let shown = r.scene.frame().unwrap();
+        assert!(shown.hud_revision > rev);
+        r.frame(50);
+        r.frame(50);
+        let held = r.scene.frame().unwrap();
+        assert_eq!(held.hud_revision, shown.hud_revision);
+        assert!(held.hud.texts.overlay.as_ref().unwrap().time < 60);
+        for _ in 0..40 {
+            r.frame(50);
+        }
+        let fading = r.scene.frame().unwrap();
+        assert!(fading.hud.texts.overlay.as_ref().unwrap().time < 20);
+        assert!(fading.hud_revision > held.hud_revision);
+        for _ in 0..20 {
+            r.frame(50);
+        }
+        let gone = r.scene.frame().unwrap();
+        assert!(gone.hud.texts.overlay.is_none());
+        r.frame(50);
+        r.frame(50);
+        assert_eq!(r.scene.frame().unwrap().hud_revision, gone.hud_revision);
 
         // Low health (<= 4) animates heart jitter each tick and DOES bump `hud_revision`.
         r.packet(play::Clientbound::SetHealth {

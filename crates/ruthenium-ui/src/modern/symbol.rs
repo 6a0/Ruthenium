@@ -42,6 +42,8 @@ pub enum Symbol {
     Outline,
     /// An item lying flat on the ground, another falling to it: item physics.
     ItemPhysics,
+    /// A cape with a curved neckline and flared hem.
+    Capes,
     /// A server rack, each unit's light apart: the server's address.
     Server,
     /// A clock face: the time.
@@ -126,6 +128,7 @@ const ORANGE: [f32; 3] = [255.0, 160.0, 90.0];
 /// A shape in a cell (0 to 1 both ways, y down), before it leans.
 #[derive(Debug, Clone, Copy)]
 enum Shape {
+    Cape,
     /// A box `x0, y0, x1, y1` with corners of these radii: upper left, upper right,
     /// lower right, lower left.
     Bar([f32; 4], [f32; 4]),
@@ -149,6 +152,16 @@ impl Shape {
     /// How far `p` is from the shape's edge: negative inside.
     fn distance(self, p: [f32; 2]) -> f32 {
         match self {
+            Shape::Cape => {
+                // A scooped neck, two tapered folds and a wind-swept hem.
+                let [x, y] = p;
+                let x = x - 0.53 + 0.07 * y * y;
+                let side = x.abs() - 0.17 - 0.24 * y * y;
+                let neck = 0.125 - x.hypot(y - 0.10);
+                let hem = y - 0.83 - 0.055 * (x * 14.0).sin();
+                let fold = 0.105 * (y - 0.52) - (x.abs() - 0.20 * y).abs();
+                side.max(0.12 - y).max(neck).max(hem).max(fold)
+            }
             Shape::Bar([x0, y0, x1, y1], radii) => {
                 let half = [0.5 * (x1 - x0), 0.5 * (y1 - y0)];
                 let d = [p[0] - 0.5 * (x0 + x1), p[1] - 0.5 * (y0 + y1)];
@@ -196,6 +209,7 @@ impl Symbol {
         Symbol::Crosshair,
         Symbol::Outline,
         Symbol::ItemPhysics,
+        Symbol::Capes,
         Symbol::Server,
         Symbol::Clock,
         Symbol::Calendar,
@@ -353,6 +367,7 @@ impl Symbol {
                     edge([f1[0], f1[1]], [f1[0] + back, f1[1] - back]),
                 ]
             }
+            Symbol::Capes => vec![(Shape::Cape, 1.0)],
             Symbol::ItemPhysics => vec![
                 // The ground, an item lying on it, and one falling (lighter).
                 (Shape::Bar([0.1, 0.78, 0.9, 0.86], leaf(0.03)), 0.45),

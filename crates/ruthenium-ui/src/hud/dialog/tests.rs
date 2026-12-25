@@ -575,6 +575,22 @@ fn an_items_tooltip_shows_container_preview_while_it_is_on() {
 }
 
 #[test]
+fn an_item_shows_until_it_is_wholly_outside_its_scissor() {
+    let clip = [10, 20, 50, 60];
+    for (at, shows) in [
+        ([10, 20], true),
+        ([-5, 5], true),
+        ([49, 59], true),
+        ([-6, 20], false),
+        ([10, 4], false),
+        ([50, 20], false),
+        ([10, 60], false),
+    ] {
+        assert_eq!(super::item_shows(at, clip), shows, "{at:?}");
+    }
+}
+
+#[test]
 fn quads_are_clipped_with_their_texture() {
     let q = crate::Quad {
         rect: [0.0, 0.0, 10.0, 10.0],
@@ -818,6 +834,19 @@ fn the_screen_says_how_far_to_blur_under_it() {
         s.draw(&mut layers, &cx);
         assert_eq!(layers.blur, blur);
     }
+}
+
+#[test]
+fn a_long_label_scrolls_to_its_end_and_back() {
+    // At least three seconds there and back, from its end (a whole pixel is cut to).
+    let at = |millis| super::scrolled(4, millis);
+    assert_eq!(
+        [at(0), at(600), at(900), at(1500), at(3000)],
+        [4, 2, 1, 0, 4]
+    );
+    // Half a second a pixel otherwise.
+    let at = |millis| super::scrolled(20, millis);
+    assert_eq!([at(0), at(5000), at(10_000)], [20, 0, 20]);
 }
 
 #[test]

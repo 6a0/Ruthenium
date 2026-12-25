@@ -88,11 +88,12 @@ pub(crate) struct Hands<'a> {
 }
 
 impl Hands<'_> {
-    /// `submitHandsWithItems`' start: the hands trail behind the view as it turns.
-    pub fn trailing(&self, m: Affine) -> Affine {
+    /// `submitHandsWithItems`' start: the hands trail behind the view as it turns
+    /// (`motion`: the tick for what moves, [`super::renderer::PlayerView::motion`]).
+    pub fn trailing(&self, m: Affine, motion: f32) -> Affine {
         let r = self.r;
-        let x_bob = mth::lerp(self.partial, r.x_bob.0, r.x_bob.1);
-        let y_bob = mth::lerp(self.partial, r.y_bob.0, r.y_bob.1);
+        let x_bob = mth::lerp(motion, r.x_bob.0, r.x_bob.1);
+        let y_bob = mth::lerp(motion, r.y_bob.0, r.y_bob.1);
         m.rotate_x(deg((self.x_rot - x_bob) * 0.1))
             .rotate_y(deg((self.y_rot - y_bob) * 0.1))
     }
@@ -750,7 +751,7 @@ mod tests {
             y_rot: 0.0,
         };
         // Two degrees behind the pitch.
-        let m = h.trailing(Affine::IDENTITY);
+        let m = h.trailing(Affine::IDENTITY, h.partial);
         let ahead = m.point([0.0, 0.0, -1.0]);
         assert!(
             (ahead[1] - 2.0f32.to_radians().sin()).abs() < 1e-4,

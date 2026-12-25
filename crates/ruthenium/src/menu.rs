@@ -59,7 +59,7 @@ use chat::{ChatHistory, ChatMethod, ChatOutcome, ChatScreen, Drafts, ExitReason}
 
 pub use mods::HubView;
 
-type HudOptionsKey = (u64, u64, bool, bool, usize);
+type HudOptionsKey = (u64, u64, [bool; 4], usize);
 
 mod advancements;
 mod book;
@@ -68,6 +68,7 @@ mod chat_click;
 mod closing;
 mod container;
 mod debug_keys;
+mod debug_screen;
 mod dialog;
 mod game_mode_switcher;
 mod keys;
@@ -189,14 +190,30 @@ fn chip(status: &AccountStatus) -> String {
     }
 }
 
-/// The face of the account in use, on its way to the GPU.
+/// An account's face, on its way to the GPU.
 #[derive(Debug, Default)]
 enum FaceTexture {
     #[default]
     None,
-    /// Waiting for room in the upload ring.
+    /// Waiting for room in the upload ring, or for the menus that show it.
     Pending(Face),
-    Ready(TextureId),
+    Ready(TextureId, Face),
+}
+
+impl FaceTexture {
+    /// Nothing shows it for now: the texture to let go.
+    fn rest(&mut self) -> Option<TextureId> {
+        match std::mem::take(self) {
+            FaceTexture::Ready(t, face) => {
+                *self = FaceTexture::Pending(face);
+                Some(t)
+            }
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
 }
 
 /// The Accounts screen's line under the account in use.
@@ -348,6 +365,9 @@ impl FormKind {
     }
 }
 
+/// How long a respawn in the same level may take before the level loading form says so.
+const RESPAWN_FORM_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The death screen's state, and its quit confirmation's.
 #[derive(Debug, Clone)]
 struct DeathForm {
@@ -412,6 +432,8 @@ enum Screen {
     Hub,
     /// The Language screen, from MC Options ([`language`]).
     Language,
+    /// F3 + F6's debug options over the world ([`debug_screen`]).
+    DebugOptions,
     /// Respawn was pressed and the server answered: the level loads again under the
     /// death screen's veil as it goes, with nothing to click, until the player is in
     /// the world (vanilla's level loading screen, a split second).
@@ -498,6 +520,8 @@ pub struct Menu {
     setup_screen: Option<SetupScreen>,
     /// The setup installed Ruthenium: a toast says so, and whether the started file went.
     installed_toast: Option<bool>,
+    /// The processor draws the game: a toast says so, with why no graphics card does.
+    software_gpu_toast: Option<(&'static str, String)>,
     /// The setup has just finished: the client starts what needs the game files.
     game_files_ready: bool,
     /// The title's buttons coming in around the logo after the setup.
@@ -507,6 +531,8 @@ pub struct Menu {
     screen: Screen,
     /// The server list, while it or one of its forms shows.
     servers: Option<Servers>,
+    /// The row of the list that was selected when a world took its place.
+    servers_selected: Option<usize>,
     servers_path: Option<PathBuf>,
     /// The settings, and the file they're kept in.
     settings: SettingsFile,
@@ -576,9 +602,13 @@ pub struct Menu {
     transferred: bool,
     /// The death screen while the player is dead: its texts and buttons as shown.
     death: Option<DeathForm>,
-    /// F3 + G's chunk borders, shown or not, and the items F3 + F4's switcher shows
-    /// (made once the game's data is there).
-    chunk_borders: ruthenium_sim::chunk_borders::ChunkBorders,
+    /// The server respawned the player, alive, in the level it was in: since when the
+    /// world shows without a form over it ([`Menu::respawned`]).
+    respawned_at: Option<Instant>,
+    /// The debug screen, and the one that chooses its entries while it is open.
+    debug_screen: debug_screen::DebugScreenState,
+    debug_options: Option<Box<ruthenium_ui::modern::DebugOptionsScreen>>,
+    /// The items F3 + F4's switcher shows (made once the game's data is there).
     game_mode_switcher_icons: Option<[ruthenium_sim::item::Stack; 4]>,
     /// The session's bed screen is up (from [`SessionEvent::InBed`] until the player is
     /// out of bed, dead, respawned or gone): the bed screen shows whenever no other does.
@@ -829,6 +859,12 @@ impl Menu {
         Menu::new_with_cache(servers_path, accounts, settings, None)
     }
 
+    /// The processor draws the game, not a graphics card: a notice says so, and why the
+    /// cards there are (`skipped`) were passed over.
+    pub fn notice_software_gpu(&mut self, skipped: &[ruthenium_gpu::Rejected]) {
+        self.software_gpu_toast = Some(crate::cannot_draw::drawn_by_processor(skipped));
+    }
+
     /// As [`Self::new`], caching the startup MSDF glyph atlas in `cache_dir` when set.
     pub fn new_with_cache(
         servers_path: Option<PathBuf>,
@@ -861,11 +897,13 @@ impl Menu {
             setup: None,
             setup_screen: None,
             installed_toast: None,
+            software_gpu_toast: None,
             game_files_ready: false,
             title_reveal: None,
             update: None,
             screen: Screen::Title,
             servers: None,
+            servers_selected: None,
             servers_path,
             settings,
             detected_quality_tier: None,
@@ -904,7 +942,9 @@ impl Menu {
             leaving: false,
             transferred: false,
             death: None,
-            chunk_borders: Default::default(),
+            respawned_at: None,
+            debug_screen: Default::default(),
+            debug_options: None,
             game_mode_switcher_icons: None,
             bed: false,
             bed_button: None,
@@ -1023,6 +1063,21 @@ impl Menu {
             vec![button("Disconnect", Action::Cancel)],
             Centre::Message,
         );
+    }
+
+    /// The player is in the world: the level loading screen goes
+    /// (`LevelLoadingScreen.tick`, which closes only itself). A screen that came over it
+    /// meanwhile stays: the server's packs, a dialog, a container, the death screen.
+    fn level_loaded(&mut self) {
+        match &self.screen {
+            Screen::Form(FormKind::Connecting | FormKind::Playing, ..)
+            | Screen::Respawning
+            | Screen::Game => self.enter_game(),
+            Screen::Form(FormKind::PackPrompt, ..) => self.pack_prompt_over_world(),
+            // (One that came while the player was joining goes back to the world now.)
+            Screen::Dialog => self.dialog_over_world(),
+            _ => {}
+        }
     }
 
     /// Whether the level loading screen is up: the world is not drawn under it, as
@@ -1211,21 +1266,13 @@ impl Menu {
         self.tooltip_details = on;
     }
 
-    /// The debug key's F3 + H: flips Advanced Tooltips, and the chat says so. The
-    /// frame stats the modifier's press flipped (`undo`: it was a real key's, and the
-    /// debug screen's key is the modifier's) go back to what they were, as vanilla's
-    /// debug screen stays as it is when its key was held for another.
-    pub fn tooltip_toggle_advanced(&mut self, undo: bool) {
+    /// The debug key's F3 + H: flips Advanced Tooltips, and the chat says so.
+    pub fn tooltip_toggle_advanced(&mut self) {
         let on = !self.settings.settings.advanced_tooltips;
         self.settings.settings.advanced_tooltips = on;
         self.mark_settings_changed();
         if let Some(s) = &self.session {
             s.tooltip_announce(on);
-        }
-        use ruthenium_sim::keybinds::Action;
-        let binds = self.binds();
-        if undo && binds.get(Action::DebugOverlay) == binds.get(Action::DebugModifier) {
-            self.toggle_frame_stats();
         }
     }
 
@@ -1260,8 +1307,12 @@ impl Menu {
         (
             self.mods.profile.revision(),
             self.settings.revision(),
-            self.crosshair,
-            self.debug_crosshair(),
+            [
+                self.crosshair,
+                self.debug_crosshair(),
+                self.hud,
+                self.shift_held(),
+            ],
             std::sync::Arc::as_ptr(&self.mods.server) as usize,
         )
     }
@@ -1349,11 +1400,18 @@ impl Menu {
         })
     }
 
+    /// Whether the session's world is not to be drawn, though it may still have one: with
+    /// the assets of a server whose session is over, and from the moment the player leaves.
+    /// The Game Menu and its veil go at once then, and the connection's thread can take
+    /// some frames more to end the session: they would show the world bare.
+    fn world_hidden(&self) -> bool {
+        self.packs.stale || self.leaving
+    }
+
     /// The world to draw this frame, if the session is in one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn world_view(&self) -> Option<crate::ingame::WorldView> {
-        // (Not with the assets of a server whose session is over.)
-        if self.packs.stale {
+        if self.world_hidden() {
             return None;
         }
         let fov = self.fov_degrees();
@@ -1368,7 +1426,7 @@ impl Menu {
 
     /// Same as [`Self::world_view`], reusing the lock-free scene-frame cache and `now`.
     pub fn world_view_at(&mut self, now: Instant) -> Option<crate::ingame::WorldView> {
-        if self.packs.stale {
+        if self.world_hidden() {
             return None;
         }
         let frame = self.cached_scene_frame()?;
@@ -1379,6 +1437,14 @@ impl Menu {
         view.view_distance = self.settings.settings.game.render_distance as i32;
         view.covered = self.level_loading_shows();
         Some(view)
+    }
+
+    /// The camera's section was seen drawn in a frame of the session that waited for it
+    /// ([`Session::camera_section_shown`]).
+    pub fn camera_section_shown(&self, wait: u64) {
+        if let Some(s) = &self.session {
+            s.camera_section_shown(wait);
+        }
     }
 
     /// Hands the world's drawing assets to the renderer once they are built (they
@@ -1538,10 +1604,7 @@ impl Menu {
         self.chat_removed(ExitReason::Interrupted);
         self.chat_return_dropped();
         // (Options that were open over the world.)
-        if matches!(self.screen, Screen::Settings) {
-            self.settings_screen = None;
-            self.save_settings();
-        }
+        self.options_gone();
         self.hub_gone();
         let message = lines
             .iter()
@@ -1645,10 +1708,6 @@ impl Menu {
     /// of conduct stay the entry's), under "Transferring to new server...".
     fn start_transfer(&mut self, t: Transfer) {
         eprintln!("[ruthenium] {}", self.transfer_line(&t));
-        // As the end of a session (`Minecraft.disconnect`).
-        self.advancement_session_over();
-        self.bed = false;
-        self.death = None;
         self.pause = None;
         let (name, address) = (self.server_name.clone(), self.server_address.clone());
         self.begin_session(&name, &address, Some(t));
@@ -1657,9 +1716,22 @@ impl Menu {
     /// The server takes the player out of the world to configure the client again (a
     /// proxy moving them to another server): the screens of the world left are over.
     fn reconfiguring(&mut self) {
-        self.death = None;
-        self.bed = false;
+        self.world_left();
         self.connecting_form(NetStage::Joining);
+    }
+
+    /// The world is left, with its session or to be configured again (`Minecraft.disconnect`,
+    /// `clearClientLevel`): the screens it opened, its toasts and a profiling under way are
+    /// over. Kept as vanilla keeps them for the game's run: the bindings toggled on, the
+    /// chat's draft and a chat screen put away by a loading level, and what the debug keys
+    /// show.
+    fn world_left(&mut self) {
+        self.dialog_session_over();
+        self.book_session_over();
+        self.advancement_session_over();
+        self.debug_profiling_cancel();
+        self.bed = false;
+        self.death = None;
     }
 
     /// The log's line for a transfer: the server left (the address the session was
@@ -1687,8 +1759,12 @@ impl Menu {
         // A session still closing is dropped (and so disconnected) here; the resources
         // go back to vanilla's (its own request for that goes with it), unless they are
         // kept.
-        if self.session.take().is_some() && !keep_packs {
-            self.packs_session_over();
+        if self.session.take().is_some() {
+            // (Its Closed is never heard now.)
+            self.world_left();
+            if !keep_packs {
+                self.packs_session_over();
+            }
         }
         self.forget_world = true;
         self.packs.session_number += 1;
@@ -1763,11 +1839,9 @@ impl Menu {
             self.game
                 .enter(self.session.as_ref(), self.keys.physical().into_iter());
         }
-        if matches!(self.screen, Screen::Settings) {
-            self.settings_screen = None;
-            self.save_settings();
-        }
+        self.options_gone();
         self.hub_gone();
+        self.debug_options = None;
         match (&self.screen, &mut self.pause) {
             // The Game Menu goes as it came.
             (Screen::Paused, Some(p)) => {
@@ -1795,6 +1869,7 @@ impl Menu {
                 !self.mods.hub_from_title
             }
             Screen::Settings | Screen::Language => self.settings_of != SettingsOf::Title,
+            Screen::DebugOptions => true,
             _ => false,
         }
     }
@@ -1901,14 +1976,22 @@ impl Menu {
     /// The server respawned the player (`handleRespawn`): the level loading screen until
     /// the player is back in the world. After the death screen that is the world under
     /// the veil as it goes, with nothing to click (the connecting form, titled with the
-    /// server's name, flashed for a split second there); else (another dimension) the
-    /// form.
-    fn respawned(&mut self) {
+    /// server's name, flashed for a split second there); in the level it was in, alive,
+    /// the world as it is (but over a level that is still loading), as that is ready within ticks (servers do it to a player
+    /// beaten in a fight), with the form only if it does take longer
+    /// ([`RESPAWN_FORM_AFTER`]); else (another dimension) the form.
+    fn respawned(&mut self, same_level: bool) {
         // (`LocalPlayer.respawn` ends toggled keys, before the screen.)
         self.game.respawned(self.session.as_ref());
         let died = self.death.take().is_some();
         self.bed = false;
-        if died {
+        self.respawned_at = None;
+        if !died && same_level && !self.level_loading_shows() {
+            self.preserve_chat();
+            self.screen = Screen::Respawning;
+            self.respawned_at = Some(Instant::now());
+            eprintln!("[menu] respawned in the same level: the world until it is ready");
+        } else if died {
             self.preserve_chat();
             self.screen = Screen::Respawning;
             eprintln!("[menu] respawned: the world under the veil until it loads");
@@ -1943,6 +2026,13 @@ impl Menu {
         terrain: &dyn Fn() -> Option<crate::route::Terrain>,
         now: Instant,
     ) {
+        if matches!(self.screen, Screen::Respawning)
+            && let Some(at) = self.respawned_at
+            && now.saturating_duration_since(at) > RESPAWN_FORM_AFTER
+        {
+            self.respawned_at = None;
+            self.level_loading();
+        }
         let in_world = matches!(self.screen, Screen::Game);
         self.zoom_frame(in_world, now);
         let latest_frame = self.cached_scene_frame();
@@ -2055,7 +2145,11 @@ impl Menu {
     /// Whether the mouse should be grabbed: in the world, the window focused, and the
     /// input not a route's.
     pub fn wants_mouse_grab(&self) -> bool {
-        matches!(self.screen, Screen::Game) && self.game.focused() && self.route.is_none()
+        // (Not freed for the ticks a respawn in the same level takes: the pointer would
+        // flash up.)
+        let playing = matches!(self.screen, Screen::Game)
+            || matches!(self.screen, Screen::Respawning) && self.respawned_at.is_some();
+        playing && self.game.focused() && self.route.is_none()
     }
 
     /// The window gained or lost focus.
@@ -2080,6 +2174,9 @@ impl Menu {
         self.bed = false;
         self.leaving = true;
         self.pause = None;
+        // (Open yet when the session is left without the player's asking.)
+        self.options_gone();
+        self.hub_gone();
         self.transition.end();
         self.screen = Screen::Servers;
     }
@@ -2142,7 +2239,7 @@ impl Menu {
                     self.code_of_conduct_arrived(&text);
                 }
                 SessionEvent::Playing if !self.leaving => self.level_loading(),
-                SessionEvent::Loaded if !self.leaving => self.enter_game(),
+                SessionEvent::Loaded if !self.leaving => self.level_loaded(),
                 SessionEvent::Died {
                     cause,
                     hardcore,
@@ -2197,7 +2294,9 @@ impl Menu {
                     }
                 }
                 SessionEvent::DeathScreenClosed => self.death_screen_closed(),
-                SessionEvent::Respawned if !self.leaving => self.respawned(),
+                SessionEvent::Respawned { same_level } if !self.leaving => {
+                    self.respawned(same_level);
+                }
                 SessionEvent::ShowDialog(d) if !self.leaving => self.dialog_open(d),
                 SessionEvent::ClearDialog => self.dialog_clear(),
                 SessionEvent::OpenBookView { pages } if !self.leaving => {
@@ -2215,12 +2314,8 @@ impl Menu {
                 SessionEvent::Closed(c) => {
                     self.playtime_save(true);
                     self.session = None;
-                    self.dialog_session_over();
-                    self.book_session_over();
-                    self.advancement_session_over();
+                    self.world_left();
                     self.chat_return = None;
-                    self.bed = false;
-                    self.death = None;
                     self.forget_world = true;
                     // (Before its reason is put in words: in vanilla's language.)
                     self.packs_session_over();
@@ -2251,7 +2346,7 @@ impl Menu {
                                     )
                             );
                         if session_bound {
-                            self.settings_screen = None;
+                            self.options_gone();
                             self.hub_gone();
                             self.screen = Screen::Servers;
                         }
@@ -2364,8 +2459,7 @@ impl Menu {
     pub fn set_detected_quality_tier(&mut self, tier: QualityTier, apply_to_game: bool) {
         self.detected_quality_tier = Some(tier);
         if apply_to_game {
-            self.settings.settings.game.apply_tier(tier);
-            self.settings.bump_revision();
+            self.settings.apply_first_tier(tier);
         }
     }
 
@@ -2407,7 +2501,8 @@ impl Menu {
         }
     }
 
-    /// F3: shows or hides the frame stats.
+    /// Shows or hides the frame stats.
+    #[cfg(test)]
     pub fn toggle_frame_stats(&mut self) {
         self.set_setting(
             Row::FrameStats,
@@ -2529,6 +2624,16 @@ impl Menu {
         self.screen = Screen::Settings;
     }
 
+    /// The Options window goes though the player didn't close it (another screen takes its
+    /// place, or none): the settings changed in it are kept, the packs picked in its lists
+    /// aren't taken (`setScreen` calls no `onClose`, which is what commits them).
+    pub(super) fn options_gone(&mut self) {
+        self.closing_packs_dropped();
+        if self.settings_screen.take().is_some() {
+            self.save_settings();
+        }
+    }
+
     /// Reduced motion for every screen alive.
     fn apply_motion(&mut self) {
         let still = self.settings.settings.reduce_motion;
@@ -2589,6 +2694,7 @@ impl Menu {
             || self.hud_editor_wants_text()
             || self.packs_wants_text()
             || self.language_wants_text()
+            || self.debug_options_wants_text()
     }
 
     /// Lays every live screen out for the window, if its size changed.
@@ -2638,6 +2744,9 @@ impl Menu {
         self.packs_layout(scale);
         if let Some(l) = &mut self.language_screen {
             l.layout(scale, &self.fonts);
+        }
+        if let Some(d) = &mut self.debug_options {
+            d.layout(scale, &self.fonts);
         }
         self.accounts_seen = None;
         self.sync_accounts();
@@ -2933,7 +3042,7 @@ impl Menu {
         let scale = self.scale?;
         match (&mut self.screen, action) {
             (Screen::Title, Action::Multiplayer) => {
-                self.servers = Some(Servers::open(self.servers_path.clone(), scale, &self.fonts));
+                self.open_server_list(scale);
                 self.screen = Screen::Servers;
             }
             (Screen::Title, Action::Quit | Action::InstallUpdate) => return Some(action),
@@ -3344,6 +3453,11 @@ impl Menu {
                 self.language_key(scancode, down, repeat, shift, shortcut, clipboard);
                 return None;
             }
+            Screen::DebugOptions => {
+                let mods = (shift, shortcut);
+                self.debug_options_screen_key(scancode, down, repeat, mods, clipboard);
+                return None;
+            }
             Screen::Paused if escape => return self.act(Action::Back, None, clipboard),
             // Ruthenium Options' key opens it over the title too.
             Screen::Title if down && !repeat && self.options_key(scancode) => {
@@ -3363,6 +3477,7 @@ impl Menu {
             | Screen::HudEditor
             | Screen::Hub
             | Screen::Language
+            | Screen::DebugOptions
             | Screen::Respawning
             | Screen::GameModeSwitcher(_) => None,
             Screen::Paused => {
@@ -3565,9 +3680,17 @@ impl Menu {
                 let nf = form.field_count();
                 let in_field = form.focused_field().is_some();
                 match scancode {
-                    // (`CodeOfConductScreen.shouldCloseOnEsc` is false.)
+                    // (`shouldCloseOnEsc` is false for `CodeOfConductScreen`,
+                    // `ConnectScreen`, `ServerReconfigScreen` and `LevelLoadingScreen`: they
+                    // can come up under a key meant for the screen before, and Cancel leaves
+                    // the server.)
                     SCANCODE_ESCAPE
-                        if down && !repeat && !matches!(kind, FormKind::CodeOfConduct) =>
+                        if down
+                            && !repeat
+                            && !matches!(
+                                kind,
+                                FormKind::CodeOfConduct | FormKind::Connecting | FormKind::Playing
+                            ) =>
                     {
                         Some(Action::Cancel)
                     }
@@ -3686,6 +3809,9 @@ impl Menu {
         if matches!(self.screen, Screen::Language) {
             self.language_text(text);
         }
+        if matches!(self.screen, Screen::DebugOptions) {
+            self.debug_options_text(text);
+        }
         if matches!(self.screen, Screen::HudEditor) {
             self.hud_editor_text(text);
         }
@@ -3733,6 +3859,7 @@ impl Menu {
             (Screen::HudEditor, ..) => self.hud_editor_wheel(notches),
             (Screen::Hub, ..) => self.hub_wheel(notches, raw.0),
             (Screen::Language, ..) => self.language_wheel(notches),
+            (Screen::DebugOptions, ..) => self.debug_options_wheel(notches),
             (Screen::Servers, Some(s), _) => s.screen.wheel(notches),
             (Screen::Accounts, _, Some(a)) => a.list.wheel(notches),
             (Screen::Settings, ..) => {
@@ -3848,6 +3975,10 @@ impl Menu {
             }
             Screen::Language => {
                 self.language_button(down, ux, uy);
+                None
+            }
+            Screen::DebugOptions => {
+                self.debug_options_button(down, ux, uy, shift);
                 None
             }
             Screen::Dialog | Screen::Book | Screen::Advancements => None,
@@ -3998,13 +4129,14 @@ impl Menu {
     }
 
     /// Takes newly loaded faces, frees the ones no account needs any more, and uploads
-    /// the waiting ones; a replaced texture is destroyed.
-    fn upload_faces(&mut self, renderer: &mut Renderer) {
+    /// the waiting ones; a replaced texture is destroyed. In a world, where no menu shows
+    /// a face, none is on the GPU.
+    fn upload_faces(&mut self, renderer: &mut Renderer, in_world: bool) {
         let rev = self.accounts.revision();
         if self.faces_revision != Some(rev) {
             self.faces_revision = Some(rev);
             let free = |f: FaceTexture, renderer: &mut Renderer| {
-                if let FaceTexture::Ready(t) = f {
+                if let FaceTexture::Ready(t, _) = f {
                     renderer.destroy_texture(t);
                 }
             };
@@ -4028,6 +4160,15 @@ impl Menu {
                 }
             }
         }
+        if in_world {
+            for (_, f) in &mut self.faces {
+                if let Some(t) = f.rest() {
+                    renderer.destroy_texture(t);
+                    self.faces_pending = true;
+                }
+            }
+            return;
+        }
         if !self.faces_pending {
             return;
         }
@@ -4042,7 +4183,11 @@ impl Menu {
             };
             let levels: Vec<&[u8]> = face.levels.iter().map(Vec::as_slice).collect();
             match renderer.create_texture(desc, &levels, Arrival::NextFrame) {
-                Ok(t) => *f = FaceTexture::Ready(t),
+                Ok(t) => {
+                    if let FaceTexture::Pending(face) = std::mem::take(f) {
+                        *f = FaceTexture::Ready(t, face);
+                    }
+                }
                 // No room this frame: the rest wait too.
                 Err(e) if e.try_again() => {
                     any_pending = true;
@@ -4136,7 +4281,14 @@ impl Menu {
                     }
                 }
                 match (atlas_texture, logo_texture, symbols_texture) {
-                    _ if failed => Atlas::Failed,
+                    _ if failed => {
+                        // (Those made before the one that failed.)
+                        let made = [atlas_texture, logo_texture, symbols_texture];
+                        for t in made.into_iter().flatten() {
+                            renderer.destroy_texture(t);
+                        }
+                        Atlas::Failed
+                    }
                     (Some(texture), Some(logo), Some(symbols)) => {
                         atlas.drop_pixels();
                         Atlas::Ready {
@@ -4300,7 +4452,9 @@ impl Menu {
         }
         self.container_frame(renderer, pixel_size, window_size);
         let scene_frame = self.cached_scene_frame();
+        let in_world = scene_frame.is_some() && !self.leaving;
         self.game_mode_switcher_frame(renderer, scene_frame.as_deref());
+        self.debug_screen_frame(renderer, scene_frame.as_deref(), pixel_size, window_size);
         self.dialog_frame(renderer, pixel_size);
         self.advancement_frame(renderer, pixel_size, now);
         self.mods_frame(renderer, pixel_size, window_size, scene_frame, now);
@@ -4336,15 +4490,22 @@ impl Menu {
             .mouse
             .map(|(x, y)| scale.from_window(x, y, window_size, pixel_size));
         self.packs_frame(renderer, pointer, dt);
-        // Leaving the server list (Escape) has no renderer at hand: free its icons now.
-        if matches!(self.screen, Screen::Title)
-            && let Some(s) = self.servers.take()
-        {
+        if let Some(s) = self.servers_follow(in_world, scale) {
             s.close(renderer);
         }
         if let Some(s) = &mut self.servers {
             s.poll();
             s.prepare(renderer, &self.fonts);
+        }
+        if let Some((title, message)) = self.software_gpu_toast.take() {
+            self.system_toast(SystemToastId::SoftwareGpu, title, Some(&message));
+        }
+        if let Some(trouble) = self.settings.take_trouble() {
+            let (title, message) = trouble.told("Settings", "client.toml");
+            self.system_toast(SystemToastId::SettingsFile, &title, Some(&message));
+        }
+        if let Some((title, message)) = self.mods.take_trouble() {
+            self.system_toast(SystemToastId::HudFile, &title, Some(&message));
         }
         if let Some(removed) = self.installed_toast.take() {
             let message = if removed {
@@ -4359,7 +4520,7 @@ impl Menu {
             );
         }
         self.sync_accounts();
-        self.upload_faces(renderer);
+        self.upload_faces(renderer, in_world);
         self.apply_motion();
         let dragging = self
             .settings_screen
@@ -4380,7 +4541,7 @@ impl Menu {
                 .iter()
                 .find(|(k, _)| k.as_ref() == skin)
                 .and_then(|(_, f)| match f {
-                    FaceTexture::Ready(t) if renderer.texture_ready(*t) => Some(t.index()),
+                    FaceTexture::Ready(t, _) if renderer.texture_ready(*t) => Some(t.index()),
                     _ => None,
                 })
         };
@@ -4415,7 +4576,7 @@ impl Menu {
         }
         let options = matches!(
             self.screen,
-            Screen::Settings | Screen::Hub | Screen::Language
+            Screen::Settings | Screen::Hub | Screen::Language | Screen::DebugOptions
         );
         if self.transition.shows() || self.game_menu_open() || self.death_veiled() {
             self.transition
@@ -4501,6 +4662,13 @@ impl Menu {
             }
             Screen::Language => {
                 if let Some(ui) = &mut self.language_screen {
+                    ui.pointer(pointer);
+                    ui.update(dt);
+                    ui.draw(&mut self.shapes, &mut self.text, atlas);
+                }
+            }
+            Screen::DebugOptions => {
+                if let Some(ui) = &mut self.debug_options {
                     ui.pointer(pointer);
                     ui.update(dt);
                     ui.draw(&mut self.shapes, &mut self.text, atlas);
@@ -4741,6 +4909,15 @@ impl Menu {
 
     /// Development: opens the server list straight away (for screenshots).
     /// Development: joins `address` straight away (`--join`).
+    /// Whether the account is still being signed in: no session yet, and none refused.
+    pub fn signing_in(&self) -> bool {
+        self.accounts.session().is_none()
+            && matches!(
+                self.accounts.status(),
+                crate::account::AccountStatus::Checking(_)
+            )
+    }
+
     pub fn join_now(&mut self, address: &str, pixel_size: (u32, u32)) {
         self.layout(pixel_size);
         self.start_join(address, address);
@@ -4748,8 +4925,47 @@ impl Menu {
 
     pub fn open_servers(&mut self, pixel_size: (u32, u32)) {
         let scale = self.layout(pixel_size);
-        self.servers = Some(Servers::open(self.servers_path.clone(), scale, &self.fonts));
+        self.open_server_list(scale);
         self.screen = Screen::Servers;
+    }
+
+    /// Reads the server list and pings its servers, the row selected that was when a
+    /// world took the list's place.
+    fn open_server_list(&mut self, scale: UiScale) {
+        if let Some(s) = &mut self.servers {
+            // (Left and opened again within a frame: its icons are still to be let go.)
+            s.refresh();
+            s.sync_rows(&self.fonts);
+            return;
+        }
+        let mut s = Servers::open(self.servers_path.clone(), scale, &self.fonts);
+        s.screen.select(self.servers_selected.take());
+        self.servers = Some(s);
+    }
+
+    /// The server list is there while it shows and while a screen may go back to it as
+    /// it was. In a world and on the title it goes, with an icon for every server, its
+    /// pings and its search of the local network; back from a world it is opened anew,
+    /// as vanilla's is. The list to close.
+    fn servers_follow(&mut self, in_world: bool, scale: UiScale) -> Option<Servers> {
+        match self.screen {
+            Screen::Title => {
+                self.servers_selected = None;
+                self.servers.take()
+            }
+            Screen::Servers => {
+                if self.servers.is_none() {
+                    self.open_server_list(scale);
+                }
+                None
+            }
+            _ if in_world => {
+                let s = self.servers.take()?;
+                self.servers_selected = s.selected().map(|(i, _)| i);
+                Some(s)
+            }
+            _ => None,
+        }
     }
 
     /// Development: opens a form over the server list (for screenshots): "add", "edit"
@@ -5412,6 +5628,86 @@ mod tests {
         assert!(matches!(m.screen, Screen::Game));
     }
 
+    /// The level being in closes the loading screen, not what came over it meanwhile.
+    #[test]
+    fn a_level_that_is_in_closes_only_its_loading_screen() {
+        let menu = || {
+            let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+            m.layout((1600, 900));
+            m.level_loading();
+            m
+        };
+        let mut m = menu();
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Game));
+        m.respawned(true);
+        assert!(matches!(m.screen, Screen::Respawning));
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Game));
+        // The server opened a container.
+        let mut m = menu();
+        m.container_opened();
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Container));
+        m.container_closed();
+        assert!(matches!(m.screen, Screen::Game));
+        // Respawned before the level was in: it is still loading.
+        let mut m = menu();
+        m.respawned(true);
+        assert!(m.level_loading_shows());
+        // The player was killed.
+        let mut m = menu();
+        m.died(None, false, 0);
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Form(FormKind::Died, ..)) && m.death.is_some());
+    }
+
+    /// The server's packs are asked about while the level loads (a plugin's join event):
+    /// the prompt stays until it is answered, and the world comes after it.
+    #[test]
+    fn a_pack_prompt_outlives_the_level_loading() {
+        let prompt = || ruthenium_sim::session::PackPrompt {
+            required: false,
+            prompt: None,
+            packs: 1,
+        };
+        let shows = |m: &Menu| matches!(m.screen, Screen::Form(FormKind::PackPrompt, ..));
+        let (session, _remote) = Session::advancement_test_session();
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.session = Some(session);
+        m.layout((1600, 900));
+        m.level_loading();
+        m.pack_prompt_arrived(prompt());
+        m.level_loaded();
+        m.check_pack_prompt();
+        assert!(shows(&m) && m.packs.prompt.is_some());
+        m.answer_pack_prompt(true);
+        assert!(matches!(m.screen, Screen::Game));
+        // Answered before the level is in: the level's end of loading brings the world.
+        m.level_loading();
+        m.pack_prompt_arrived(prompt());
+        m.answer_pack_prompt(true);
+        assert!(matches!(m.screen, Screen::Form(FormKind::Connecting, ..)));
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Game));
+        // Asked over a dialog that came while the player was joining: joining goes on.
+        m.level_loading();
+        m.dialog_shown_while_joining();
+        m.pack_prompt_arrived(prompt());
+        m.answer_pack_prompt(true);
+        assert!(matches!(m.screen, Screen::Form(FormKind::Connecting, ..)));
+        // The level came in under such a dialog: the world after it.
+        m.dialog_shown_while_joining();
+        m.level_loaded();
+        assert!(matches!(m.screen, Screen::Dialog) && !m.dialog_while_joining());
+        // Asked over a server's dialog: the world after it, not the joining screen, which
+        // nothing would take down.
+        m.screen = Screen::Dialog;
+        m.pack_prompt_arrived(prompt());
+        m.answer_pack_prompt(true);
+        assert!(matches!(m.screen, Screen::Game));
+    }
+
     #[test]
     fn a_bed_screen_put_away_by_a_level_load_comes_back_or_goes_as_on_waking() {
         let clip = FakeClipboard(RefCell::new(None));
@@ -5830,7 +6126,7 @@ mod tests {
         press(&mut m, SCANCODE_RIGHT, false, false, &clip);
         let after = m.layout((1600, 900));
         assert!(after.px > before.px, "{} -> {}", before.px, after.px);
-        // F3 from anywhere shows on the screen too.
+        // Turned on elsewhere, the frame stats show on the screen too.
         m.toggle_frame_stats();
         let s = m.settings_screen.as_ref().unwrap();
         let stats = rows_of(&GAME).iter().position(|r| *r == Row::FrameStats);
@@ -5913,7 +6209,7 @@ mod tests {
         // (The row moved shows it already; the event came from it.)
         let screen = m.settings_screen.as_ref().unwrap();
         assert_eq!(screen.value(both[0]), Some(30));
-        // F3's row is not one of these; F11's is.
+        // The frame stats' row is not one of these; F11's is.
         m.toggle_frame_stats();
         assert!(m.settings().frame_stats);
         m.toggle_fullscreen();
@@ -5930,9 +6226,12 @@ mod tests {
         // Disconnect.
         key(&mut m, SCANCODE_ESCAPE);
         m.transition = MenuTransition::at(1.0);
+        assert!(!m.world_hidden());
         m.act(Action::Cancel, None, &clip);
         assert!(m.leaving && matches!(m.screen, Screen::Servers));
         assert!(m.pause.is_none() && !m.transition.shows());
+        // The veil is gone, so the world goes with it, not when the session has ended.
+        assert!(m.world_hidden());
     }
 
     #[test]
@@ -6192,7 +6491,7 @@ mod tests {
         assert!(matches!(m.screen, Screen::Form(FormKind::Died, ..)));
         assert!(!m.bed && !m.game.holds(w));
         assert_eq!(forward(&m), None);
-        m.respawned();
+        m.respawned(true);
         assert!(matches!(m.screen, Screen::Respawning));
         m.woke_up();
         m.enter_game();
@@ -6200,7 +6499,7 @@ mod tests {
         assert_eq!(m.game.holds(w), read_again);
         // Respawned alive into another level: the loading form, then the world.
         m.in_bed();
-        m.respawned();
+        m.respawned(false);
         assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
         assert_eq!(forward(&m), None);
         m.woke_up();
@@ -6249,12 +6548,63 @@ mod tests {
         assert!(matches!(m.screen, Screen::Form(FormKind::QuitConfirm, ..)));
         assert!(m.death_veiled());
         m.death_form();
-        m.respawned();
+        m.respawned(false);
         assert!(matches!(m.screen, Screen::Respawning));
         assert!(m.death.is_none() && !m.death_veiled());
         // A respawn into another dimension, alive: the level loading form.
-        m.respawned();
+        m.respawned(false);
         assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
+        // In the level it is in: no form, unless it takes long.
+        m.enter_game();
+        m.respawned(true);
+        assert!(matches!(m.screen, Screen::Respawning));
+        let at = Instant::now();
+        m.game_frame_at(&|| None, at);
+        assert!(matches!(m.screen, Screen::Respawning));
+        m.game_frame_at(&|| None, at + 2 * RESPAWN_FORM_AFTER);
+        assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
+    }
+
+    /// Joining while the session before is still closing, and a proxy's switch, end what
+    /// the world left had open and running; a chat screen put away by a loading level
+    /// waits for the next world, as vanilla's.
+    #[test]
+    fn a_world_left_takes_its_screens_toasts_and_profiling_along() {
+        type Way<'a> = (&'a str, &'a dyn Fn(&mut Menu));
+        let ways: [Way; 2] = [
+            ("another join", &|m| {
+                m.start_join("Next", "127.0.0.1:1");
+            }),
+            ("a proxy's switch", &|m| m.reconfiguring()),
+        ];
+        for (what, way) in ways {
+            let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+            m.layout((1600, 900));
+            let (session, _remote) = Session::advancement_test_session();
+            m.session = Some(session);
+            m.enter_game();
+            m.open_chat(chat::ChatMethod::Message);
+            m.text_input("half a word");
+            m.level_loading();
+            m.advancement_open();
+            m.book_open_view(std::sync::Arc::new([]));
+            m.death = Some(dead());
+            m.bed = true;
+            m.debug.start_profiling();
+            m.system_toast(
+                SystemToastId::UnsecureServerWarning,
+                "Chat messages can't be verified",
+                None,
+            );
+            way(&mut m);
+            assert!(m.advancements.screen.is_none(), "{what}");
+            assert!(m.books.screen.is_none(), "{what}");
+            assert!(m.death.is_none() && !m.bed, "{what}");
+            assert!(!m.debug.profiles(), "{what}");
+            assert!(m.toast_titles().is_empty(), "{what}");
+            m.enter_game();
+            assert!(matches!(m.screen, Screen::Chat(_)), "{what}");
+        }
     }
 
     /// A proxy moves a dead player to another server: the death screen stays behind.
@@ -6387,6 +6737,34 @@ mod tests {
         assert_eq!(ServerList::load(&path).servers[0].name, "C");
     }
 
+    /// The connecting, reconfiguring and level loading forms come up by themselves, in
+    /// play too (a proxy's switch, a portal): an Escape meant for the inventory or the
+    /// Game Menu doesn't leave the server. Their button still does.
+    #[test]
+    fn escape_does_not_leave_a_server_that_is_loading() {
+        let clip = FakeClipboard::default();
+        type Open = fn(&mut Menu);
+        let forms: [(&str, Open); 3] = [
+            ("connecting", |m| m.connecting_form(NetStage::Connecting)),
+            ("reconfiguring", |m| m.reconfiguring()),
+            ("a level loading", |m| m.level_loading()),
+        ];
+        for (name, open) in forms {
+            let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+            m.layout((1280, 720));
+            open(&mut m);
+            let action = press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+            assert_eq!(action, None, "{name}");
+            let Screen::Form(FormKind::Connecting | FormKind::Playing, f, _) = &m.screen else {
+                panic!("{name}: the form is gone")
+            };
+            assert!(
+                f.buttons.iter().any(|b| b.action == Action::Cancel),
+                "{name}"
+            );
+        }
+    }
+
     /// A long code of conduct scrolls with the keys, an arrow at its end goes on to the
     /// buttons, and Escape doesn't answer it (`CodeOfConductScreen.shouldCloseOnEsc`).
     #[test]
@@ -6477,6 +6855,70 @@ mod tests {
             ServerList::load(&path).servers[0].accepted_code_of_conduct,
             0
         );
+    }
+
+    /// In a world the server list and its icons are gone; back on the list it is read and
+    /// pinged anew with the same row selected, also when the list was never opened (a join
+    /// by address). The title lets it go for good.
+    #[test]
+    fn the_server_list_makes_way_for_a_world_and_comes_back() {
+        let (_tmp, dir) = temp("servers-follow");
+        let path = dir.join("servers.dat");
+        let mut list = ServerList::default();
+        for name in ["A", "B", "C"] {
+            list.add(ServerEntry::new(name, "127.0.0.1:1"), false);
+        }
+        list.save(&path).unwrap();
+        let mut m = Menu::new(
+            Some(path.clone()),
+            Accounts::disabled(),
+            SettingsFile::transient(),
+        );
+        let scale = m.layout((1600, 900));
+        m.open_servers((1600, 900));
+        m.select_server(1);
+        // Joining, it is kept: a Cancel goes back to it as it was.
+        m.connecting_form(NetStage::Connecting);
+        assert!(m.servers_follow(false, scale).is_none() && m.servers.is_some());
+        m.enter_game();
+        assert!(m.servers_follow(true, scale).is_some(), "to be closed");
+        assert!(m.servers.is_none());
+        for _ in 0..2 {
+            assert!(m.servers_follow(true, scale).is_none() && m.servers.is_none());
+        }
+        // The session wrote to the file meanwhile.
+        list.servers[2].name = "C2".into();
+        list.save(&path).unwrap();
+        m.leave();
+        assert!(m.servers_follow(true, scale).is_none());
+        let s = m.servers.as_ref().expect("the list again");
+        assert_eq!(s.selected().map(|(i, _)| i), Some(1));
+        assert_eq!(s.list.servers[2].name, "C2");
+        m.screen = Screen::Title;
+        assert!(m.servers_follow(false, scale).is_some() && m.servers.is_none());
+        m.screen = Screen::Servers;
+        assert!(m.servers_follow(false, scale).is_none());
+        assert_eq!(m.servers.as_ref().and_then(|s| s.screen.selected()), None);
+        // Opened over one still there, it is that one (its icons can't get lost).
+        m.select_server(2);
+        m.open_servers((1600, 900));
+        assert_eq!(
+            m.servers.as_ref().and_then(|s| s.screen.selected()),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_face_nothing_shows_waits_without_its_texture() {
+        let face = Face {
+            size: 1,
+            levels: vec![vec![9; 4]],
+        };
+        let mut f = FaceTexture::Ready(TextureId::MISSING, face.clone());
+        assert_eq!(f.rest(), Some(TextureId::MISSING));
+        assert!(matches!(&f, FaceTexture::Pending(kept) if *kept == face));
+        assert_eq!(f.rest(), None);
+        assert!(matches!(f, FaceTexture::Pending(_)));
     }
 
     #[test]

@@ -142,8 +142,8 @@ impl ServerIcon {
     /// The icon's texture index for this frame, if it may be drawn. `session` is the
     /// session's number and `address` the server's as typed (or where a transfer went);
     /// `pixels`: how many pixels tall it is drawn; `want`: something shows the icon
-    /// (nothing is looked for until then); `listed` gives the server list entry's
-    /// favicon (PNG), if it has one.
+    /// (nothing is looked for until then, and nothing kept on the GPU after); `listed`
+    /// gives the server list entry's favicon (PNG), if it has one.
     pub(super) fn frame(
         &mut self,
         renderer: &mut Renderer,
@@ -157,8 +157,12 @@ impl ServerIcon {
             self.forget(renderer);
             self.session = session;
         }
+        if !want {
+            self.rest(renderer);
+            return None;
+        }
         match &mut self.state {
-            State::Unasked if want => {
+            State::Unasked => {
                 self.state = match listed().as_deref().and_then(crate::servers::decode_icon) {
                     Some(rgba) => State::Found(rgba),
                     None => match Pinger::new() {
@@ -227,10 +231,24 @@ impl ServerIcon {
 
     /// Lets the icon go (its texture once the frames using it are done).
     pub(super) fn forget(&mut self, renderer: &mut Renderer) {
+        self.rest(renderer);
         self.state = State::Unasked;
-        if let Some((t, _)) = self.texture.take() {
+    }
+
+    /// Nothing shows the icon now: its texture goes, and a ping under way. What was found
+    /// is kept for the session, for when the icon shows again.
+    pub(super) fn rest(&mut self, renderer: &mut Renderer) {
+        if let Some(t) = self.unshown() {
             renderer.destroy_texture(t);
         }
+    }
+
+    /// See [`Self::rest`]: the texture to let go.
+    fn unshown(&mut self) -> Option<TextureId> {
+        if matches!(self.state, State::Pinging(_)) {
+            self.state = State::Unasked;
+        }
+        self.texture.take().map(|(t, _)| t)
     }
 }
 
@@ -285,6 +303,23 @@ mod tests {
             assert_eq!(out.len() as u32, side * side * 4);
             assert!(out.iter().all(|v| *v == 128), "{scale}");
         }
+    }
+
+    #[test]
+    fn an_icon_nothing_shows_keeps_no_texture_and_no_ping() {
+        let mut icon = ServerIcon {
+            session: 1,
+            state: State::Found(vec![7; 4]),
+            texture: Some((TextureId::MISSING, 16)),
+        };
+        assert_eq!(icon.unshown(), Some(TextureId::MISSING));
+        assert!(icon.texture.is_none());
+        // (Found once a session: shown again without another ping.)
+        assert!(matches!(&icon.state, State::Found(rgba) if rgba == &[7; 4]));
+        assert_eq!(icon.unshown(), None);
+        icon.state = State::Pinging(Pinger::new().unwrap());
+        assert_eq!(icon.unshown(), None);
+        assert!(matches!(icon.state, State::Unasked));
     }
 
     #[test]

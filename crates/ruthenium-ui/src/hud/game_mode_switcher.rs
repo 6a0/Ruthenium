@@ -12,7 +12,7 @@ use ruthenium_sim::game_mode_switcher::{GameModeIcon, SLOT, SLOT_PADDED, slot_at
 use ruthenium_sim::item::Stack;
 
 use super::text::{HudMemory, Wrap};
-use super::{HudItem, HudLayout, HudSprites, WHITE};
+use super::{HudItem, HudItemOwner, HudLayout, HudSprites, WHITE};
 use crate::draw::SpriteInfo;
 use ruthenium_assets::meta::GuiScaling;
 
@@ -118,6 +118,7 @@ impl HudLayout {
                 y: y + 5,
                 squeeze: None,
                 z: 0.0,
+                owner: HudItemOwner::Player,
             });
             stacks.push(d.view.icons[icon.index()].clone());
         }

@@ -266,17 +266,16 @@ impl Menu {
     pub(super) fn pack_prompt_arrived(&mut self, p: PackPrompt) {
         let in_world = match self.packs.prompt {
             Some((in_world, _)) => in_world,
+            // (Joining, or a level loading: that goes on after the answer.)
             None => {
-                matches!(
-                    self.screen,
-                    Screen::Game
-                        | Screen::Chat(_)
-                        | Screen::Container
-                        | Screen::Book
-                        | Screen::Advancements
-                        | Screen::HudEditor
-                        | Screen::Paused
-                ) || self.game_menu_open()
+                !self.dialog_while_joining()
+                    && !matches!(
+                        self.screen,
+                        Screen::Form(
+                            FormKind::Connecting | FormKind::CodeOfConduct | FormKind::Playing,
+                            ..
+                        ) | Screen::Respawning
+                    )
             }
         };
         if in_world {
@@ -352,6 +351,13 @@ impl Menu {
         }
     }
 
+    /// The level is in while the prompt shows: the world comes after the answer.
+    pub(super) fn pack_prompt_over_world(&mut self) {
+        if let Some((in_world, _)) = &mut self.packs.prompt {
+            *in_world = true;
+        }
+    }
+
     /// The prompt was put away without an answer (another screen took its place): the
     /// session forgets its packs, as vanilla does.
     pub(super) fn check_pack_prompt(&mut self) {
@@ -408,6 +414,11 @@ impl Menu {
     pub(super) fn packs_session_over(&mut self) {
         let number = self.packs.session_number;
         self.packs.wanted.retain(|r| r.session != number);
+        // (One built that still waits for room, too: the session left stays a moment to
+        // close, and would have it put in place.)
+        self.packs
+            .reload_installs
+            .retain(|b| b.request.session != number);
         self.packs.prompt = None;
         self.system_toast_hide(SystemToastId::PackDownload);
         let max = self.packs.max_texture.unwrap_or(16384);
@@ -470,12 +481,18 @@ impl Menu {
 
     /// A transfer in play kept the server's packs (`Minecraft.disconnect(screen, true)`):
     /// they go on into the session that now has the number `session_number`, which was
-    /// `from`'s. Its reloads, asked for, under way or ended and not yet answered, are the
-    /// next session's to hear of; the resources, the language and the sounds in use
-    /// stay.
+    /// `from`'s. Its reloads, asked for, under way, ended and not yet answered or waiting
+    /// to be put in place, are the next session's to hear of; the resources, the language
+    /// and the sounds in use stay.
     pub(super) fn packs_carried_over(&mut self, from: u64) {
         let to = self.packs.session_number;
-        for r in &mut self.packs.wanted {
+        let waiting = self.packs.reload_installs.iter_mut();
+        for r in self
+            .packs
+            .wanted
+            .iter_mut()
+            .chain(waiting.map(|b| &mut b.request))
+        {
             if r.session == from {
                 r.session = to;
             }
@@ -502,8 +519,8 @@ impl Menu {
         if self.packs.reloader.is_none() {
             let game = self.joiner.as_ref().and_then(|j| j.game());
             self.packs.reloader = Some(Reloader::new(game, true));
-            self.local_packs_start();
         }
+        self.local_packs_start();
         let wanted = std::mem::take(&mut self.packs.wanted);
         let Some(reloader) = &mut self.packs.reloader else {
             return;
@@ -650,6 +667,10 @@ impl Menu {
                     let now = Instant::now();
                     let mut retry = retry.unwrap_or_else(|| {
                         eprintln!("[ruthenium] the world's new assets wait for room: {e}");
+                        eprintln!(
+                            "[ruthenium] the table's textures by what made them: {}",
+                            renderer.texture_census()
+                        );
                         InstallRetry::new(now)
                     });
                     if retry.again(now) {
@@ -760,9 +781,11 @@ impl Menu {
     }
 
     /// The packs listed and chosen at start-up (`Options.loadSelectedResourcePacks`): the
-    /// resources are made with them if there are any but vanilla's.
+    /// resources are made with them if there are any but vanilla's. Not before the first-run
+    /// setup is over: without the game files there are no built-in packs to be found, and a
+    /// reload fails, so packs the settings hold would be deselected as gone or broken.
     pub(super) fn local_packs_start(&mut self) {
-        if self.packs.repository.is_some() {
+        if self.packs.repository.is_some() || self.setup.is_some() {
             return;
         }
         let mut repository = Repository::new(self.discover_packs());
@@ -806,16 +829,10 @@ impl Menu {
         self.local_packs_changed(true);
     }
 
-    /// The debug key's F3 + T: the packs read again and the resources made again. The
-    /// frame stats the modifier's press flipped (`undo`) go back, as for F3 + H.
-    pub fn reload_resource_packs_key(&mut self, undo: bool) {
+    /// The debug key's F3 + T: the packs read again and the resources made again.
+    pub fn reload_resource_packs_key(&mut self) {
         eprintln!("[ruthenium] reloading resource packs (F3 + T)");
         self.reload_resource_packs();
-        use ruthenium_sim::keybinds::Action;
-        let binds = self.binds();
-        if undo && binds.get(Action::DebugOverlay) == binds.get(Action::DebugModifier) {
-            self.toggle_frame_stats();
-        }
     }
 
     /// A reload with the player's packs failed (`clearResourcePacksOnError`,
@@ -1022,6 +1039,31 @@ mod tests {
         assert!(m.packs.stale);
     }
 
+    /// A reload built and waiting for room goes with its session, unless a transfer
+    /// carries the packs on: then it is the next session's. The client's own stays.
+    #[test]
+    fn a_built_reload_waiting_for_room_follows_its_session() {
+        use crate::account::Accounts;
+        use crate::settings::SettingsFile;
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        let waiting = |m: &Menu| -> Vec<u64> {
+            let built = m.packs.reload_installs.iter();
+            built.map(|b| b.request.session).collect()
+        };
+        for session in [0, 4] {
+            m.packs.reload_installs.push_back(Built {
+                request: Request::new(Vec::new(), session, crate::local_packs::vanilla_stack()),
+                result: Err("not built in this test".into()),
+                retry: None,
+            });
+        }
+        m.packs.session_number = 5;
+        m.packs_carried_over(4);
+        assert_eq!(waiting(&m), [0, 5]);
+        m.packs_session_over();
+        assert_eq!(waiting(&m), [0]);
+    }
+
     /// The notices are system toasts (`SystemToast`): the warning that the server's chat
     /// can't be verified stays ten seconds and takes two slots, so a toast after it
     /// stacks under it; the download's toast is updated in place and told to go; the
@@ -1204,6 +1246,44 @@ mod tests {
         m.settings.settings.resource_packs.packs = vec!["file/a".into()];
         m.local_packs_start();
         assert!(m.packs.wanted.is_empty());
+    }
+
+    /// While the setup prepares the game files the packs chosen are let be; they are read
+    /// once it is over.
+    #[test]
+    fn the_players_packs_wait_for_the_setup() {
+        use crate::account::Accounts;
+        use crate::settings::SettingsFile;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("packs/a");
+        std::fs::create_dir_all(&p).unwrap();
+        let format = ruthenium_assets::pack_meta::Format::game().major;
+        let meta = format!(
+            r#"{{"pack":{{"description":"","min_format":{format},"max_format":{format}}}}}"#
+        );
+        std::fs::write(p.join("pack.mcmeta"), meta).unwrap();
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.set_pack_folder(Some(dir.path().join("packs")));
+        let chosen: Vec<String> = ["vanilla", "programmer_art", "file/a"]
+            .map(str::to_owned)
+            .into();
+        m.settings.settings.resource_packs.packs = chosen.clone();
+        m.start_setup(ruthenium_prepare::job::Request {
+            version: ruthenium_prepare::supported_version(),
+            cache: dir.path().join("game"),
+            env: Default::default(),
+            from: None,
+            java: None,
+            exporters: None,
+            download: None,
+        });
+        m.local_packs_start();
+        assert!(m.packs.repository.is_none() && m.packs.wanted.is_empty());
+        assert_eq!(m.settings.settings.resource_packs.packs, chosen);
+        m.setup = None;
+        m.local_packs_start();
+        assert!(m.packs.repository.is_some());
+        assert_eq!(m.packs.wanted.len(), 1);
     }
 
     /// The swap back to vanilla's sounds, made late, doesn't undo the next server's.

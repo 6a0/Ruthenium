@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use ruthenium_assets::zip::Zip;
+use ruthenium_auth::http::UreqHttp;
 use ruthenium_auth::{Account, AccountStore, Auth, AuthError, DeviceCode, Session, SignedIn, skin};
 use ruthenium_ui::face::Face;
 
@@ -40,7 +41,7 @@ pub fn load_face(skin_url: Option<&str>, from: &FaceSource) -> Option<Face> {
         {
             return Some(face);
         }
-        match skin::download(url) {
+        match skin::download(&UreqHttp::new(), url) {
             Ok(png) => match Face::from_skin(&png) {
                 Some(face) => {
                     if let Some(p) = kept {
@@ -594,6 +595,8 @@ impl Accounts {
         };
         let a = self.list.remove(i);
         self.status = AccountStatus::Checking(a.name.clone());
+        // The last account's session goes at once: a join meanwhile would be as that one.
+        self.session = None;
         self.list.insert(0, a);
         self.generation += 1;
         self.revision += 1;
@@ -610,6 +613,7 @@ impl Accounts {
         self.list.retain(|a| a.id != id);
         if was_current {
             self.generation += 1;
+            self.session = None;
             self.status = match self.list.first() {
                 Some(a) => AccountStatus::Checking(a.name.clone()),
                 None => AccountStatus::None,
@@ -946,8 +950,12 @@ pub(crate) mod tests {
                 may_play_online: true
             }
         );
+        let playing_as = |a: &Accounts| a.session().map(|s| s.profile.name.clone());
+        assert_eq!(playing_as(&a).as_deref(), Some("Alex"));
         a.use_account("id-Steve");
         assert_eq!(names(&a), ["Steve", "Alex"]);
+        // Nobody can be played as until Steve has signed in, least of all Alex.
+        assert_eq!(playing_as(&a), None);
         wait(&mut a, |a| {
             a.status()
                 == &AccountStatus::SignedIn {
@@ -955,18 +963,21 @@ pub(crate) mod tests {
                     may_play_online: true,
                 }
         });
+        assert_eq!(playing_as(&a).as_deref(), Some("Steve"));
         // Kept on disk.
         let store = AccountStore::with_secrets(&dir, Box::new(MemorySecrets::default()));
         assert_eq!(store.current().unwrap().name, "Steve");
         // Signing out the one in use hands over to the next.
         a.sign_out("id-Steve");
         assert_eq!(a.status(), &AccountStatus::Checking("Alex".into()));
+        assert_eq!(playing_as(&a), None);
         wait(
             &mut a,
             |a| matches!(a.status(), AccountStatus::SignedIn { name, .. } if name == "Alex"),
         );
         a.sign_out("id-Alex");
         assert_eq!(a.status(), &AccountStatus::None);
+        assert_eq!(playing_as(&a), None);
         assert!(a.list().is_empty());
         // Forgotten on disk too. The worker saves that after the list has changed: waited
         // for here, or its save could land after the test, making the folder again.

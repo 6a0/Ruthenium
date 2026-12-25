@@ -5,7 +5,9 @@
 //!   host-visible buffer, and after that frame has finished the CPU compares the bytes;
 //! - a texture in the table gets a background first upload, then random partial updates
 //!   of all its mip levels; after each step the whole texture is read back and compared
-//!   with a CPU copy. Now and then a texture is destroyed before its upload arrived.
+//!   with a CPU copy. Now and then a texture is destroyed before its upload arrived;
+//! - a [`DynamicBuffer`] is dropped as soon as the frame has been told to copy it, and
+//!   what the frame copied is compared once it has finished.
 //!
 //! Run under validation (with synchronization checks) it covers the ring's wrap-around,
 //! the per-frame budget, retries when full, partial image writes and, on GPUs with a copy
@@ -20,6 +22,7 @@ use ash::vk;
 use crate::Error;
 use crate::device::Gpu;
 use crate::frame::FrameCtx;
+use crate::frame_data::DynamicBuffer;
 use crate::memory::{Buffer, MemoryUse};
 use crate::textures::{Arrival, TextureDesc, TextureId, TextureTable};
 use crate::upload::{ImageRegion, UploadError, UploadRing, UploadTicket};
@@ -29,6 +32,9 @@ const CHUNKS: usize = 16;
 /// The largest chunk; sizes are random multiples of 4 up to this. Sixteen of them are
 /// twice the discrete per-frame budget, so uploads regularly have to wait a frame.
 const CHUNK_BYTES: usize = 512 << 10;
+/// Bytes of the buffer dropped under the frame that reads it; they are read back behind
+/// the chunks.
+const DROPPED_BYTES: usize = 64 << 10;
 /// Mismatches printed in detail; the rest are only counted.
 const PRINTED: u64 = 8;
 /// The checked texture: RGBA8, three mip levels.
@@ -104,6 +110,12 @@ pub struct UploadCheckReport {
     pub orphans: u64,
     /// `Arrival::NextFrame` textures that were not ready in the next frame.
     pub late_textures: u64,
+    /// The rectangles written, by whether their x and their width are even
+    /// (`[x even][width even]`), and those of them a read-back found wrong texels in.
+    pub rect_kinds: [[u64; 2]; 2],
+    pub wrong_rect_kinds: [[u64; 2]; 2],
+    /// Wrong texels no rectangle of their round covers.
+    pub wrong_texels_elsewhere: u64,
 }
 
 impl UploadCheckReport {
@@ -122,6 +134,8 @@ pub struct UploadCheck {
     target: Option<Buffer>,
     readback: Option<Buffer>,
     chunks: [State; CHUNKS],
+    /// The frame that reads a buffer already dropped, and the seed of its bytes.
+    dropped: Option<(u64, u64)>,
     rng: u64,
     scratch: Vec<u8>,
     report: UploadCheckReport,
@@ -130,6 +144,10 @@ pub struct UploadCheck {
     tex_mirror: Vec<u8>,
     /// Update data, rectangles one after another.
     tex_scratch: Vec<u8>,
+    /// What the texture held before the rectangles of this round, and those rectangles
+    /// in the order they were written (none: its first upload).
+    tex_before: Vec<u8>,
+    tex_round: Vec<ImageRegion>,
     tex_readback: Option<Buffer>,
 }
 
@@ -155,7 +173,7 @@ impl UploadCheck {
         )?;
         let readback = match Buffer::new(
             &gpu,
-            size,
+            size + DROPPED_BYTES as u64,
             vk::BufferUsageFlags::TRANSFER_DST,
             MemoryUse::Readback,
         ) {
@@ -191,12 +209,15 @@ impl UploadCheck {
             target: Some(target),
             readback: Some(readback),
             chunks: [State::Idle; CHUNKS],
+            dropped: None,
             rng: 0x9E37_79B9_7F4A_7C15,
             scratch: vec![0; CHUNK_BYTES],
             report: UploadCheckReport::default(),
             tex: TexState::None,
             tex_mirror: vec![0; TEX_BYTES],
             tex_scratch: vec![0; TEX_BYTES],
+            tex_before: vec![0; TEX_BYTES],
+            tex_round: Vec::with_capacity(2 * MAX_RECTS),
             tex_readback: Some(tex_readback),
         })
     }
@@ -242,7 +263,10 @@ impl UploadCheck {
     ) -> Result<(), Error> {
         profiling::scope!("upload_check");
         // SAFETY: forwarded from the caller.
-        unsafe { self.step_texture(ring, table, ctx, completed)? };
+        unsafe {
+            self.step_texture(ring, table, ctx, completed)?;
+            self.step_dropped(ctx, completed)?;
+        }
         let target = self.target.as_ref().expect("live").raw;
         let readback = self.readback.as_ref().expect("live").raw;
         let mapped = self.readback.as_ref().expect("live").memory.mapped;
@@ -347,6 +371,66 @@ impl UploadCheck {
         Ok(())
     }
 
+    /// The dropped buffer's part of [`Self::step`].
+    ///
+    /// # Safety
+    /// As [`Self::step`].
+    unsafe fn step_dropped(&mut self, ctx: &FrameCtx, completed: u64) -> Result<(), Error> {
+        let readback = self.readback.as_ref().expect("live");
+        let (to, mapped) = (readback.raw, readback.memory.mapped);
+        let offset = CHUNKS * CHUNK_BYTES;
+        if let Some((frame, seed)) = self.dropped {
+            if frame > completed {
+                return Ok(());
+            }
+            self.pattern(seed, DROPPED_BYTES);
+            // SAFETY: the copy into this range finished with its frame; the memory is
+            // host-coherent and nothing writes it until the next buffer below.
+            let got = unsafe { std::slice::from_raw_parts(mapped.add(offset), DROPPED_BYTES) };
+            if got != &self.scratch[..DROPPED_BYTES] {
+                if self.report.mismatches < PRINTED {
+                    eprintln!(
+                        "[upload-check] a buffer dropped under frame {frame} was not read whole"
+                    );
+                }
+                self.report.mismatches += 1;
+            }
+        }
+        let seed = self.next();
+        self.pattern(seed, DROPPED_BYTES);
+        let mut buffer = DynamicBuffer::new(
+            self.gpu.clone(),
+            DROPPED_BYTES as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?;
+        buffer
+            .as_mut_slice(DROPPED_BYTES)
+            .copy_from_slice(&self.scratch[..DROPPED_BYTES]);
+        let copy = [vk::BufferCopy {
+            src_offset: 0,
+            dst_offset: offset as u64,
+            size: DROPPED_BYTES as u64,
+        }];
+        let after = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        // SAFETY: guaranteed by the caller; the range read back is in no other work's use,
+        // and the dropped buffer is kept until this frame has finished.
+        unsafe {
+            self.gpu
+                .device
+                .cmd_copy_buffer(ctx.cmd, buffer.raw(), to, &copy);
+            self.gpu.cmd_pipeline_barrier2(
+                ctx.cmd,
+                &vk::DependencyInfo::default().memory_barriers(&after),
+            );
+        }
+        self.dropped = Some((ctx.number, seed));
+        Ok(())
+    }
+
     /// The texture half of [`Self::step`].
     ///
     /// # Safety
@@ -365,6 +449,7 @@ impl UploadCheck {
                     self.tex_mirror[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
                 }
                 // Now and then, a texture destroyed before its upload arrives.
+                self.tex_round.clear();
                 let orphan = self.next().is_multiple_of(4);
                 // Half of them must show in the next frame.
                 let next_frame = self.next().is_multiple_of(2);
@@ -420,13 +505,10 @@ impl UploadCheck {
                 // nothing else writes.
                 let got = unsafe { std::slice::from_raw_parts(mapped, TEX_BYTES) };
                 if got != &self.tex_mirror[..] {
-                    if self.report.texture_mismatches < PRINTED {
-                        let at = got.iter().zip(&self.tex_mirror).position(|(a, b)| a != b);
-                        eprintln!(
-                            "[upload-check] texture {id:?} read back in frame {frame} differs (first at byte {at:?})"
-                        );
-                    }
+                    self.texture_differs(id, frame, got);
                     self.report.texture_mismatches += 1;
+                    // Judge the next rounds by what they write, not by this one again.
+                    self.tex_mirror.copy_from_slice(got);
                 }
                 self.report.textures += 1;
                 if self.next().is_multiple_of(16) {
@@ -437,6 +519,8 @@ impl UploadCheck {
                 }
             }
             TexState::Updating(id) => {
+                self.tex_before.copy_from_slice(&self.tex_mirror);
+                self.tex_round.clear();
                 // One or two update calls in the same frame, 1-4 rectangles each.
                 let calls = 1 + (self.next() % 2) as usize;
                 let mut staged = false;
@@ -510,9 +594,91 @@ impl UploadCheck {
                 let dst = base + (r.y as usize + y) * row + r.x as usize * 4;
                 self.tex_mirror[dst..dst + w].copy_from_slice(&data[y * w..y * w + w]);
             }
+            self.report.rect_kinds[usize::from(r.x % 2 == 0)][usize::from(r.width % 2 == 0)] += 1;
+            self.tex_round.push(*r);
         }
         self.report.texture_rects += count as u64;
         Ok(())
+    }
+
+    /// Says where a read-back differs from what the texture should hold, and which of
+    /// the round's rectangles wrote those texels.
+    fn texture_differs(&mut self, id: TextureId, frame: u64, got: &[u8]) {
+        let printed = self.report.texture_mismatches < PRINTED;
+        let texel = |bytes: &[u8], at: usize| -> [u8; 4] {
+            [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]
+        };
+        // Per rectangle of the round: its wrong texels, how many of them still hold what
+        // was there before, and the first one (its index in the rectangle's data, what it
+        // should be, what it is).
+        let mut wrong = vec![(0u32, 0u32, None::<(u32, [u8; 4], [u8; 4])>); self.tex_round.len()];
+        let mut elsewhere = 0u32;
+        let mut first_elsewhere = None;
+        for mip in 0..TEX_MIPS {
+            let (w, h) = (TEX_WIDTH >> mip, TEX_HEIGHT >> mip);
+            for y in 0..h {
+                for x in 0..w {
+                    let at = TEX_OFFSETS[mip as usize] + ((y * w + x) * 4) as usize;
+                    let (is, should) = (texel(got, at), texel(&self.tex_mirror, at));
+                    if is == should {
+                        continue;
+                    }
+                    let writer = self.tex_round.iter().rposition(|r| {
+                        r.mip == mip
+                            && (r.x..r.x + r.width).contains(&x)
+                            && (r.y..r.y + r.height).contains(&y)
+                    });
+                    match writer {
+                        Some(i) => {
+                            let r = &self.tex_round[i];
+                            wrong[i].0 += 1;
+                            wrong[i].1 += u32::from(is == texel(&self.tex_before, at));
+                            wrong[i]
+                                .2
+                                .get_or_insert(((y - r.y) * r.width + x - r.x, should, is));
+                        }
+                        None => {
+                            elsewhere += 1;
+                            first_elsewhere.get_or_insert((mip, x, y, should, is));
+                        }
+                    }
+                }
+            }
+        }
+        self.report.wrong_texels_elsewhere += u64::from(elsewhere);
+        if printed {
+            eprintln!(
+                "[upload-check] texture {id:?} read back in frame {frame} differs, after {}",
+                match self.tex_round.len() {
+                    0 => "its first upload".to_owned(),
+                    n => format!("{n} rectangle(s)"),
+                }
+            );
+        }
+        for (i, (r, (texels, unwritten, first))) in self.tex_round.iter().zip(&wrong).enumerate() {
+            let Some((index, should, is)) = first else {
+                continue;
+            };
+            self.report.wrong_rect_kinds[usize::from(r.x % 2 == 0)]
+                [usize::from(r.width % 2 == 0)] += 1;
+            if printed {
+                eprintln!(
+                    "[upload-check]   rectangle {i}: level {} x {} y {} {}x{}: {texels} of its texels wrong ({unwritten} still as before it), first its texel {index} (column {}, row {}): {is:?} for {should:?}",
+                    r.mip,
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    index % r.width,
+                    index / r.width,
+                );
+            }
+        }
+        if printed && let Some((mip, x, y, should, is)) = first_elsewhere {
+            eprintln!(
+                "[upload-check]   {elsewhere} wrong texel(s) no rectangle of this round wrote, first level {mip} x {x} y {y}: {is:?} for {should:?}"
+            );
+        }
     }
 
     /// Records a copy of every mip level of the texture into the readback buffer.

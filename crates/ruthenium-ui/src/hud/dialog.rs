@@ -104,6 +104,22 @@ impl DialogLayers {
     }
 }
 
+/// How far to the left a label `excess` wider than its room is at `millis` on the clock
+/// (`ActiveTextCollector.defaultScrollingHelper`): to its end and back, two pixels a
+/// second and never in less than three seconds.
+pub(in crate::hud) fn scrolled(excess: i32, millis: i64) -> i32 {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let max = f64::from(excess);
+    let period = (max * 0.5).max(3.0);
+    let turn = (TAU * (millis as f64 / 1000.0) / period).cos();
+    (((FRAC_PI_2 * turn).sin() / 2.0 + 0.5) * max) as i32
+}
+
+/// Whether something of an item at `x`, `y` is inside `clip` (x0, y0, x1, y1).
+pub(in crate::hud) fn item_shows([x, y]: [i32; 2], clip: [i32; 4]) -> bool {
+    x < clip[2] && y < clip[3] && x + 16 > clip[0] && y + 16 > clip[1]
+}
+
 /// Clips a quad to `clip` (x0, y0, x1, y1), its texture coordinates with it; `None` if
 /// nothing of it is left. A slanted quad's slant is kept as it is, and a shape
 /// ([`crate::Quad::shape`]) that is partly inside is kept whole.

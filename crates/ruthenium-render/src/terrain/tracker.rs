@@ -87,6 +87,10 @@ struct Entry {
     urgent: bool,
     /// It is currently present in the distance-ordered min-heap.
     in_queue: bool,
+    /// It is in `dirty_keys`, where it is once however often it changes.
+    listed: bool,
+    /// Its job is for the player's own change.
+    own_job: bool,
     /// Since when it has been dirty, and since when the change its job is for was
     /// known.
     since: Option<Since>,
@@ -274,6 +278,9 @@ pub(crate) struct Tracker<M> {
     heap: BinaryHeap<Reverse<(i64, SectionKey)>>,
     /// The sections of a chunk, by y: from the level's lowest section, so many.
     range: (i32, i32),
+    /// The sections, by chunk, that had been meshed when their chunk left, of the chunks
+    /// not far from the camera ([`Self::was_meshed`]).
+    left: HashMap<(i32, i32), Vec<i32>>,
     /// Scratch of [`Self::sync`] and [`Self::evict_hidden`].
     around: Around,
     /// The camera's section `heap` is ordered for (`None` until first `next_job`).
@@ -328,6 +335,7 @@ impl<M> Tracker<M> {
             urgent: VecDeque::new(),
             heap: BinaryHeap::new(),
             range: (0, 0),
+            left: HashMap::new(),
             around: Around::default(),
             sorted_for: None,
             keys: Vec::new(),
@@ -474,6 +482,41 @@ impl<M> Tracker<M> {
     /// Since when the section has had a mesh, whether or not it is reached now.
     pub fn meshed_since(&self, key: SectionKey) -> Option<Instant> {
         self.sections.get(&key).and_then(|e| e.first_at)
+    }
+
+    /// Whether the section has had a mesh in this level, its chunk having left since. The
+    /// game keeps a section's mesh as long as the section is within the render distance,
+    /// whether its chunk is there or not (`ViewArea`, `RenderSection.reset`).
+    pub fn was_meshed(&self, key: SectionKey) -> bool {
+        self.left
+            .get(&(key[0], key[2]))
+            .is_some_and(|ys| ys.contains(&key[1]))
+    }
+
+    /// Forgets the chunks that left and are more than `within` chunks from the camera's
+    /// section, each frame: the game has no sections there (`ViewArea.repositionCamera`),
+    /// so one that is back within starts without a mesh.
+    pub fn forget_left(&mut self, camera: SectionKey, within: i32) {
+        let near = |a: i32, b: i32| i64::from(a.abs_diff(b)) <= i64::from(within);
+        self.left
+            .retain(|&(x, z), _| near(x, camera[0]) && near(z, camera[2]));
+    }
+
+    /// The level the sections are of ([`ruthenium_sim::scene::Terrain::epoch`]), as of
+    /// the last [`Self::sync`].
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Whether the section's mesh is made from the level as it is now.
+    pub fn is_current(&self, scene: &Scene, key: SectionKey) -> bool {
+        self.sections.get(&key).is_some_and(|e| {
+            e.dirty == 0
+                && !e.meshing
+                && e.stamp
+                    .as_ref()
+                    .is_some_and(|s| scene.is_current_where_loaded(s))
+        })
     }
 
     /// Whether the section is of a loaded chunk.
@@ -627,7 +670,9 @@ impl<M> Tracker<M> {
                         // Only now does its change wait to be shown.
                         e.since = Some(self.now);
                         self.dirty_count += 1;
-                        self.dirty_keys.push(*key);
+                        if !std::mem::replace(&mut e.listed, true) {
+                            self.dirty_keys.push(*key);
+                        }
                         if !e.meshing
                             && !e.in_queue
                             && let Some(camera) = self.sorted_for
@@ -784,7 +829,9 @@ impl<M> Tracker<M> {
     ) {
         if e.dirty == 0 && e.reached {
             *dirty_count += 1;
-            dirty_keys.push(key);
+            if !std::mem::replace(&mut e.listed, true) {
+                dirty_keys.push(key);
+            }
             if !e.meshing
                 && !e.in_queue
                 && let Some(camera) = sorted_for
@@ -812,6 +859,7 @@ impl<M> Tracker<M> {
     /// Forgets everything; the meshes go to `removed`.
     pub fn clear(&mut self, removed: &mut Vec<M>) {
         self.sections.clear();
+        self.left.clear();
         removed.extend(self.meshes.drain(..).map(|s| s.mesh));
         self.cull.clear();
         self.shown_count = 0;
@@ -832,16 +880,23 @@ impl<M> Tracker<M> {
     fn remove_column(&mut self, x: i32, z: i32, removed: &mut Vec<M>) {
         let (lowest, count) = self.range;
         let mut any_removed = false;
+        let mut meshed = Vec::new();
         for y in lowest..lowest + count {
             let Some(e) = self.sections.remove(&[x, y, z]) else {
                 continue;
             };
             any_removed = true;
+            if e.first_at.is_some() {
+                meshed.push(y);
+            }
             self.dirty_count -= usize::from(e.dirty != 0 && e.reached);
             self.reached -= usize::from(e.reached);
             if let Some(index) = e.mesh {
                 removed.push(self.take_mesh(index));
             }
+        }
+        if !meshed.is_empty() {
+            self.left.insert((x, z), meshed);
         }
         if any_removed {
             self.tracked_revision = self.tracked_revision.wrapping_add(1);
@@ -1113,7 +1168,9 @@ impl<M> Tracker<M> {
             self.sync_columns = sync_columns;
         }
         if rescan && !keys.is_empty() {
-            // Drain keys that arrived alongside a rescan (e.g., URGENT flags).
+            // The sections the player changed among them are still to go first. The chunks
+            // have just been gone through as they are now.
+            keys.retain(|(key, _)| key[1] != WHOLE_COLUMN);
             let mut sync_columns = std::mem::take(&mut self.sync_columns);
             sync_columns.clear();
             scene.with_terrain(|t| {
@@ -1124,23 +1181,7 @@ impl<M> Tracker<M> {
             });
             let (lowest, count) = self.range;
             for (&(key, flags), col) in keys.iter().zip(sync_columns.iter()) {
-                let (x, z) = (key[0], key[2]);
-                if key[1] == WHOLE_COLUMN {
-                    let Some(col) = col.as_ref() else {
-                        self.remove_column(x, z, removed);
-                        continue;
-                    };
-                    let anew = flags & (dirty::LOADED | dirty::UNLOADED) != 0;
-                    self.refresh_column(
-                        scene,
-                        x,
-                        z,
-                        Some(col),
-                        flags & !dirty::UNLOADED,
-                        anew,
-                        removed,
-                    );
-                } else if (lowest..lowest + count).contains(&key[1])
+                if (lowest..lowest + count).contains(&key[1])
                     && (self.sections.contains_key(&key) || col.is_some())
                 {
                     if let Some(e) = self.sections.get_mut(&key) {
@@ -1186,11 +1227,6 @@ impl<M> Tracker<M> {
                 e.in_queue = false;
             }
         }
-        if self.dirty_count == 0 {
-            self.dirty_keys.clear();
-            self.sorted_for = Some(camera);
-            return;
-        }
         let mut items = Vec::with_capacity(self.dirty_count);
         // Scan only `dirty_keys` rather than all ~15,000 sections in `self.sections`.
         let mut write = 0usize;
@@ -1211,6 +1247,8 @@ impl<M> Tracker<M> {
                     self.dirty_keys[write] = key;
                     write += 1;
                 }
+            } else {
+                e.listed = false;
             }
         }
         self.dirty_keys.truncate(write);
@@ -1291,6 +1329,7 @@ impl<M> Tracker<M> {
             e.dirty = 0;
             self.dirty_count -= counted;
             e.meshing = true;
+            e.own_job = urgent;
             let since = e.since.take().unwrap_or(self.now);
             e.in_flight = Some(since);
             self.stats.jobs += 1;
@@ -1338,7 +1377,10 @@ impl<M> Tracker<M> {
                 e.since = Some(since);
             }
             let waiting = e.dirty != 0;
-            self.mark(key, dirty::BLOCKS);
+            // The player's own change goes first again, whether the job was for it or it
+            // came while the job was out.
+            let own = e.own_job || e.dirty & dirty::URGENT != 0;
+            self.mark(key, dirty::BLOCKS | if own { dirty::URGENT } else { 0 });
             // It was left out of the order of work while its job was out.
             if waiting
                 && let Some(camera) = self.sorted_for
@@ -1429,6 +1471,11 @@ impl<M> Tracker<M> {
         match &mut e.stamp {
             Some(kept) => **kept = stamp,
             None => e.stamp = Some(Box::new(stamp)),
+        }
+        if e.dirty & dirty::URGENT != 0 && !e.urgent {
+            // As below, for the player's own change: its turn went by meanwhile.
+            e.urgent = true;
+            self.urgent.push_back(key);
         }
         if e.dirty != 0
             && e.reached
@@ -1637,13 +1684,24 @@ mod tests {
         assert_eq!(removed, vec![[0, -1, 0], [0, 0, 0], [0, 1, 0], [0, 2, 0]]);
         assert_eq!(t.counts().1, 0);
         assert_eq!(t.meshes().count(), 0);
+        // What had a mesh is remembered, until it is far away or the level is another.
+        assert!(t.was_meshed([0, 1, 0]) && t.meshed_since([0, 1, 0]).is_none());
+        assert!(!t.was_meshed([0, 9, 0]) && !t.was_meshed([1, 1, 0]));
         // It comes back as another chunk: meshed anew.
         removed.clear();
         world.load(0, 0);
         world.publish();
         t.sync(&world.scene, &mut removed);
+        assert!(t.was_meshed([0, 1, 0]));
         assert_eq!(mesh_all(&mut t, &world).len(), 4);
         assert!(removed.is_empty());
+        // Respawned where it is the player finds it again; one that has been out of sight
+        // of it does not.
+        t.forget_left([-8, 0, 8], 8);
+        assert!(t.was_meshed([0, 1, 0]));
+        t.forget_left([0, 0, 9], 8);
+        t.forget_left([0, 0, 0], 8);
+        assert!(!t.was_meshed([0, 1, 0]));
     }
 
     /// Since when a section has been there to draw, if it has a mesh.
@@ -1968,6 +2026,27 @@ mod tests {
         // Once: the next sync takes in changes only.
         fresh.sync(&world.scene, &mut removed);
         assert!(mesh_all(&mut fresh, &world).is_empty());
+    }
+
+    /// The player leaves a server, or is transferred: the next session's level has the
+    /// same chunks at the same places, and nothing of the level before stands in it.
+    #[test]
+    fn another_sessions_first_level_empties_the_tracker() {
+        let mut world = World::new(&surrounded());
+        world.set(1, 1, 1, testing::stone());
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::new();
+        let mut removed = Vec::new();
+        assert!(t.sync(&world.scene, &mut removed));
+        mesh_all(&mut t, &world);
+        let meshes = t.meshes().count();
+        assert!(meshes > 0 && removed.is_empty());
+
+        let mut other = World::new(&surrounded());
+        other.publish();
+        assert!(t.sync(&other.scene, &mut removed), "another level");
+        assert_eq!(removed.len(), meshes);
+        assert_eq!(t.meshes().count(), 0);
     }
 
     #[test]
@@ -2358,6 +2437,128 @@ mod tests {
         assert_eq!(job.neighbourhood.section(), under[4]);
         // It was never counted as waiting: nothing reached waited.
         assert_eq!(c.t.counts().2, 0);
+    }
+
+    #[test]
+    fn the_players_own_change_goes_first_after_a_job_that_was_out() {
+        let mut world = World::new(&surrounded());
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::new();
+        let mut removed = Vec::new();
+        t.sync(&world.scene, &mut removed);
+        mesh_all(&mut t, &world);
+        let far = [0, 2, 0];
+        let job_out = |t: &mut Tracker<SectionKey>, world: &World| {
+            t.mark(far, dirty::BLOCKS);
+            let job = t.next_job(&world.scene, CAMERA).unwrap();
+            assert_eq!((job.neighbourhood.section(), job.urgent), (far, false));
+            // The player changes the section while its job is out, and a nearer one
+            // changes too.
+            t.mark(far, dirty::BLOCKS | dirty::URGENT);
+            t.mark([0, 0, 0], dirty::LIGHT);
+            job
+        };
+        let own_first = |t: &mut Tracker<SectionKey>, world: &World| {
+            let job = t.next_job(&world.scene, CAMERA).unwrap();
+            assert_eq!((job.neighbourhood.section(), job.urgent), (far, true));
+            job
+        };
+        let finish = |t: &mut Tracker<SectionKey>, world: &World, job: Job| {
+            t.install(job.neighbourhood.stamp().clone(), Some(far));
+            assert_eq!(mesh_all(t, world), vec![[0, 0, 0]]);
+        };
+        // Whether the queue is asked again before the job comes back or not.
+        for asked in [false, true] {
+            let job = job_out(&mut t, &world);
+            if asked {
+                let near = t.next_job(&world.scene, CAMERA).unwrap();
+                assert_eq!(near.neighbourhood.section(), [0, 0, 0]);
+                t.install(near.neighbourhood.stamp().clone(), Some([0, 0, 0]));
+                t.mark([0, 0, 0], dirty::LIGHT);
+            }
+            t.keep(job.neighbourhood.stamp().clone());
+            let own = own_first(&mut t, &world);
+            finish(&mut t, &world, own);
+
+            let job = job_out(&mut t, &world);
+            if asked {
+                let near = t.next_job(&world.scene, CAMERA).unwrap();
+                assert_eq!(near.neighbourhood.section(), [0, 0, 0]);
+                t.install(near.neighbourhood.stamp().clone(), Some([0, 0, 0]));
+                t.mark([0, 0, 0], dirty::LIGHT);
+            }
+            t.give_up(job.neighbourhood.section());
+            let own = own_first(&mut t, &world);
+            // Its own job comes to nothing as well: it is still the player's change.
+            t.give_up(own.neighbourhood.section());
+            let own = own_first(&mut t, &world);
+            finish(&mut t, &world, own);
+        }
+        assert!(t.next_job(&world.scene, CAMERA).is_none());
+        assert_eq!(t.counts().2, 0);
+    }
+
+    #[test]
+    fn changes_seen_from_one_place_do_not_pile_up() {
+        let mut world = World::new(&surrounded());
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::new();
+        let mut removed = Vec::new();
+        t.sync(&world.scene, &mut removed);
+        mesh_all(&mut t, &world);
+        for i in 0..200 {
+            world.set(3, 3, 3, if i % 2 == 0 { testing::stone() } else { 0 });
+            world.publish();
+            t.sync(&world.scene, &mut removed);
+            assert!(mesh_all(&mut t, &world).contains(&[0, 0, 0]));
+        }
+        assert!(t.dirty_keys.len() <= t.sections.len());
+        // What changed is still found from another section, with a job out or not.
+        t.mark([0, 0, 0], dirty::BLOCKS);
+        let out = t.next_job(&world.scene, CAMERA).unwrap();
+        t.mark([0, 0, 0], dirty::BLOCKS);
+        t.mark([0, 1, 0], dirty::BLOCKS);
+        let next = t.next_job(&world.scene, [0, 2, 0]).unwrap();
+        assert_eq!(next.neighbourhood.section(), [0, 1, 0]);
+        t.keep(next.neighbourhood.stamp().clone());
+        t.keep(out.neighbourhood.stamp().clone());
+        assert_eq!(mesh_all(&mut t, &world), vec![[0, 0, 0]]);
+        // Nothing is left of it once the camera has moved on.
+        assert!(t.next_job(&world.scene, [0, 1, 0]).is_none());
+        assert!(t.dirty_keys.is_empty());
+        t.mark([0, 0, 0], dirty::BLOCKS);
+        assert_eq!(t.dirty_keys, vec![[0, 0, 0]]);
+    }
+
+    #[test]
+    fn a_rescan_tells_the_graph_of_each_chunk_once() {
+        let mut world = World::new(&surrounded());
+        world.set(3, 3, 3, testing::stone());
+        world.publish();
+        let mut c = Culled::new([0, 1, 0]);
+        // A level begins with a rescan, and with keys for the chunks loaded since.
+        c.t.sync(&world.scene, &mut c.removed);
+        assert_eq!(c.t.stats().rescans, 1);
+        let chunks = |events: &[Event]| {
+            let told = events.iter().filter(|e| matches!(e, Event::Chunk { .. }));
+            told.count()
+        };
+        assert_eq!(chunks(&c.t.events), 9);
+        c.tell();
+        assert_eq!(c.mesh_all(&world), vec![[0, 0, 0]]);
+        // With one asked for as chunks come and go: what left is gone, and the player's
+        // own change goes first.
+        world.load(1, 0);
+        world.level.forget_chunk(1, 1);
+        world.level.replace_block(5, 5, 5, testing::stone());
+        world.publish();
+        c.t.rescan_next();
+        c.t.sync(&world.scene, &mut c.removed);
+        assert_eq!(chunks(&c.t.events), 8);
+        assert_eq!(c.t.counts().0, 8 * 4);
+        c.tell();
+        let own = c.t.next_job(&world.scene, c.camera).unwrap();
+        assert_eq!((own.neighbourhood.section(), own.urgent), ([0, 0, 0], true));
     }
 
     #[test]

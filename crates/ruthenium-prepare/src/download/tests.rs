@@ -537,3 +537,111 @@ fn a_runtime_naming_a_file_outside_its_folder_is_refused() {
     assert!(matches!(err, DownloadError::Metadata(_)), "{err}");
     assert!(!cache.join("runtime/escape").exists());
 }
+
+/// A launcher whose files are all there, some of them damaged.
+fn launcher(root: &Path, server: &Server, lib: &[u8], sound: &[u8]) {
+    put(&root.join("versions/9.9/9.9.jar"), CLIENT);
+    put(&root.join("libraries/org/example/lib/1.0/lib-1.0.jar"), lib);
+    put(
+        &root.join("libraries/org/example/older/1.0/older-1.0.jar"),
+        OLDER,
+    );
+    let index = server.files.lock().unwrap().bytes["/index.json"].clone();
+    put(&root.join("assets/indexes/99.json"), &index);
+    put(&object(root, SOUND), sound);
+    put(&object(root, LANG), LANG);
+}
+
+/// A library and a sound of the right names and wrong bytes (the library of the right
+/// size too): the download brings those two, and only those.
+#[test]
+fn a_launchers_damaged_files_are_downloaded_instead() {
+    use crate::job::{Error, Request};
+    let server = Server::start();
+    let version = serve_version(&server);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".minecraft");
+    let bad_lib = vec![b'x'; LIB.len()];
+    launcher(&root, &server, &bad_lib, b"a so");
+    let cache = tmp.path().join("game");
+    let mut request = Request {
+        version,
+        cache: cache.clone(),
+        env: Default::default(),
+        from: Some(root.clone()),
+        java: Some(tmp.path().join("no-java")),
+        exporters: None,
+        download: None,
+    };
+    // Without downloads there is nothing to replace them with.
+    let err = crate::job::run(&request, &Monitor::default(), &mut |_| {}).unwrap_err();
+    assert!(matches!(err, Error::Import(_)), "{err}");
+    assert!(import::open(version, &cache).is_none());
+
+    request.download = Some(server.source());
+    let err = crate::job::run(&request, &Monitor::default(), &mut |_| {}).unwrap_err();
+    assert!(matches!(err, Error::NoJava(_)), "{err}");
+    let imported = import::open(version, &cache).expect("the import is complete");
+    let lib = imported.libraries.join("org/example/lib/1.0/lib-1.0.jar");
+    assert_eq!(std::fs::read(lib).unwrap(), LIB);
+    assert_eq!(std::fs::read(object(&cache, SOUND)).unwrap(), SOUND);
+    let of = |b: &[u8]| {
+        let h = sha1_hex(b);
+        server.asked(&format!("/resources/{}/{h}", &h[..2]))
+    };
+    assert_eq!((of(SOUND), of(LANG)), (1, 0));
+    assert_eq!(server.asked("/libraries/lib-1.0.jar"), 1);
+    assert_eq!(server.asked("/client.jar"), 0);
+    // The launcher's own files are left as they are.
+    assert_eq!(std::fs::read(object(&root, SOUND)).unwrap(), b"a so");
+
+    // The library alone.
+    let root = tmp.path().join("other");
+    launcher(&root, &server, &bad_lib, SOUND);
+    let cache = tmp.path().join("other-game");
+    let found = crate::discover::search_folder(&root, version);
+    let install = crate::discover::first_install(&found).unwrap();
+    let (_, stats) =
+        import::import_what_is_there(install, version, &cache, &Monitor::default()).unwrap();
+    assert_eq!(stats.missing, 1);
+    assert!(import::open(version, &cache).is_none());
+}
+
+/// Without downloads, the next launcher's files are used where the first's are damaged.
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn the_next_launcher_is_used_where_the_first_ones_files_are_damaged() {
+    use crate::discover::{Env, default_roots};
+    use crate::job::{Error, Event, Request};
+    let server = Server::start();
+    let version = serve_version(&server);
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env {
+        home: Some(tmp.path().join("home")),
+        ..Default::default()
+    };
+    // The official launcher's folder, and its Flatpak's.
+    let roots = default_roots(&env);
+    launcher(&roots[0].1, &server, LIB, b"a so");
+    launcher(&roots[1].1, &server, LIB, SOUND);
+    let cache = tmp.path().join("game");
+    let request = Request {
+        version,
+        cache: cache.clone(),
+        env,
+        from: None,
+        java: Some(tmp.path().join("no-java")),
+        exporters: None,
+        download: None,
+    };
+    let mut used = Vec::new();
+    let err = crate::job::run(&request, &Monitor::default(), &mut |e| {
+        if let Event::Using(i) = e {
+            used.push(i.root.clone());
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::NoJava(_)), "{err}");
+    assert_eq!(used, [roots[0].1.clone(), roots[1].1.clone()]);
+    assert!(import::open(version, &cache).is_some());
+}

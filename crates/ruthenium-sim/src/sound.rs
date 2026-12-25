@@ -167,8 +167,8 @@ enum Pitch {
     Range(f32, f32),
     /// The wind charge's `0.4 / (nextFloat * 0.4 + 0.8)`.
     WindCharge,
-    /// The end gateway's `(1 + (nextFloat - nextFloat) * 0.2) * 0.7`.
-    Gateway,
+    /// The end gateway's and an explosion's `(1 + (nextFloat - nextFloat) * 0.2) * 0.7`.
+    Low,
 }
 
 const R1: Pitch = Pitch::Spread(1.0, 0.2);
@@ -476,7 +476,7 @@ const LEVEL_EVENTS: &[(i32, &str, SoundSource, f32, Pitch)] = &[
         "minecraft:block.end_gateway.spawn",
         SoundSource::Blocks,
         10.0,
-        Pitch::Gateway,
+        Pitch::Low,
     ),
     (
         3001,
@@ -774,6 +774,16 @@ impl GameSounds {
         );
     }
 
+    /// `handleExplosion`'s sound (ClientPacketListener.java:1364): the server sends no
+    /// sound of its own for an explosion.
+    pub fn explosion(&mut self, event: &SoundEventRef, center: [f64; 3]) {
+        let Some(event) = event_name(event) else {
+            return;
+        };
+        let pitch = self.pitch(Pitch::Low);
+        self.local_at(event, SoundSource::Blocks, 4.0, pitch, center, false);
+    }
+
     /// `playLocalSound(BlockPos, ...)`: at the block's centre.
     pub fn at_block(
         &mut self,
@@ -796,7 +806,7 @@ impl GameSounds {
             }
             Pitch::Range(base, range) => self.next_float() * range + base,
             Pitch::WindCharge => 0.4 / (self.next_float() * 0.4 + 0.8),
-            Pitch::Gateway => {
+            Pitch::Low => {
                 let a = self.next_float();
                 (1.0 + (a - self.next_float()) * 0.2) * 0.7
             }

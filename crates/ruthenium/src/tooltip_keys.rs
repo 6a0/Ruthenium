@@ -6,8 +6,7 @@
 //! game's bindings on the key don't see it, and the first in a hold of the modifier takes
 //! back what the modifier's own press did when it is the debug screen's key too
 //! (vanilla's `usedDebugKeyAsModifier`: the screen toggles as F3 is let go, unless it
-//! was used for a debug key; Ruthenium toggles its frame stats as F3 goes down, so the
-//! first debug key toggles them back).
+//! was used for a debug key).
 //!
 //! Holding the crash key with the modifier (F3 + C) for ten seconds crashes the game
 //! (`debugCrashKeyTime`, `KeyboardHandler.tick`): a second in, the chat says so, then
@@ -50,6 +49,12 @@ pub enum DebugKey {
     CopyLocation,
     /// F3 + V: the client's version in the chat.
     DumpVersion,
+    /// F3 + F6: the screen that says what the debug screen shows, and back.
+    DebugOptions,
+    /// F3 + 2, 3 and 4: the debug screen's charts and the light map's picture.
+    FpsCharts,
+    NetworkCharts,
+    Lightmap,
     /// F3 + Escape over the world: the game paused (`pauseGame(true)`; on a server the
     /// game can't really pause, so the Game Menu shows as for Escape alone).
     Pause,
@@ -118,6 +123,7 @@ pub const DEBUG_KEYS: &[(Action, DebugKey, Acts)] = &[
         DebugKey::SwitchGameMode,
         level_without_screen,
     ),
+    (Action::DebugDebugOptions, DebugKey::DebugOptions, always),
     (Action::DebugFocusPause, DebugKey::FocusPause, always),
     (
         Action::DebugDumpDynamicTextures,
@@ -136,6 +142,9 @@ pub const DEBUG_KEYS: &[(Action, DebugKey, Acts)] = &[
         player_with_debug_info,
     ),
     (Action::DebugDumpVersion, DebugKey::DumpVersion, always),
+    (Action::DebugFpsCharts, DebugKey::FpsCharts, always),
+    (Action::DebugNetworkCharts, DebugKey::NetworkCharts, always),
+    (Action::DebugLightmapTexture, DebugKey::Lightmap, always),
 ];
 
 /// `KeyboardHandler.DEBUG_CRASH_TIME`: how long the crash keys are held.
@@ -178,8 +187,8 @@ pub struct TooltipKeys {
     pressed: Vec<DebugKey>,
     /// The modifier's hold has been used for a debug key (`usedDebugKeyAsModifier`).
     used: bool,
-    /// The last press was the hold's first debug key.
-    first: bool,
+    /// The last key toggles the debug screen.
+    overlay: bool,
     shift: [bool; 2],
     control: [bool; 2],
     crash_key: bool,
@@ -188,9 +197,9 @@ pub struct TooltipKeys {
 
 impl TooltipKeys {
     /// A key went down or up (`keyPress`). Whether it was a debug key, the press the
-    /// debug keys' alone ([`Self::pressed`] says what it does, [`Self::undo`] whether it
-    /// takes back the modifier's own press): a key pressed while the debug modifier is
-    /// held (and no key is being bound) whose binding is a debug action in `state`.
+    /// debug keys' alone ([`Self::pressed`] says what it does): a key pressed while the
+    /// debug modifier is held (and no key is being bound) whose binding is a debug action
+    /// in `state`. [`Self::overlay`] says whether it toggles the debug screen.
     pub fn key(
         &mut self,
         binds: &KeyBinds,
@@ -212,7 +221,16 @@ impl TooltipKeys {
         now: Instant,
     ) -> bool {
         self.pressed.clear();
-        self.first = false;
+        // `KeyboardHandler.keyPress`: with the modifier's key the debug screen's too, it
+        // toggles as the key is let go, unless the hold was used for a debug key; else
+        // as its own key is pressed. Over screens too.
+        let is_overlay = !capturing && binds.matches(Action::DebugOverlay, key);
+        self.overlay = is_overlay
+            && if binds.get(Action::DebugOverlay) == binds.get(Action::DebugModifier) {
+                !down && self.modifier && !self.used
+            } else {
+                down
+            };
         for (i, code) in SCANCODES_SHIFT.into_iter().enumerate() {
             if key == Key::scancode(code) {
                 self.shift[i] = down;
@@ -280,13 +298,9 @@ impl TooltipKeys {
         self.used_now(action)
     }
 
-    /// The hold is used now if `used` (and the last press was its first use, if it
-    /// is): `used` back.
+    /// The hold is used now if `used`: `used` back.
     fn used_now(&mut self, used: bool) -> bool {
-        if used {
-            self.first |= !self.used;
-            self.used = true;
-        }
+        self.used |= used;
         used
     }
 
@@ -296,11 +310,9 @@ impl TooltipKeys {
         &self.pressed
     }
 
-    /// Whether the last key press was the first use of the modifier's hold (a debug key,
-    /// or the crash countdown's start, which may leave the key to the game): what the
-    /// modifier's own press did is taken back (once a hold).
-    pub fn undo(&self) -> bool {
-        self.first
+    /// Whether the last key toggles the debug screen (`toggleDebugOverlay`).
+    pub fn overlay(&self) -> bool {
+        self.overlay
     }
 
     /// Whether a Shift key is held (`hasShiftDown`).
@@ -473,31 +485,46 @@ mod tests {
         let mut keys = TooltipKeys::default();
         keys.key(&binds, false, modifier, true, &reduced);
         assert!(!keys.key(&binds, false, binds.get(Action::DebugCrash), true, &reduced));
-        assert!(keys.undo());
+        keys.key(&binds, false, modifier, false, &reduced);
+        assert!(!keys.overlay());
     }
 
-    /// A hold of the modifier takes back its own press once, at its first debug key.
+    /// F3 alone toggles the debug screen as it is let go, over screens too; used for a
+    /// debug key, it does not. On a key of its own, the debug screen toggles as that is
+    /// pressed.
     #[test]
-    fn only_the_holds_first_debug_key_takes_the_modifier_back() {
+    fn the_debug_screen_toggles_as_its_key_is_let_go() {
         let binds = KeyBinds::DEFAULT;
-        let modifier = binds.get(Action::DebugModifier);
-        let h = binds.get(Action::DebugShowAdvancedTooltips);
+        let f3 = binds.get(Action::DebugModifier);
         let d = binds.get(Action::DebugClearChat);
         let mut keys = TooltipKeys::default();
+        let mut press = |binds: &KeyBinds, key, down, state: &DebugState| {
+            keys.key(binds, false, key, down, state);
+            keys.overlay()
+        };
         let s = &ANYWHERE;
-        keys.key(&binds, false, modifier, true, s);
-        assert!(!keys.undo());
-        assert!(keys.key(&binds, false, h, true, s));
-        assert!(keys.undo());
-        assert!(keys.key(&binds, false, d, true, s));
-        assert!(!keys.undo(), "the second key of the hold");
-        // Another key between them changes nothing; a new hold starts again.
-        assert!(!keys.key(&binds, false, binds.get(Action::Jump), true, s));
-        assert!(!keys.undo());
-        keys.key(&binds, false, modifier, false, s);
-        keys.key(&binds, false, modifier, true, s);
-        assert!(keys.key(&binds, false, d, true, s));
-        assert!(keys.undo());
+        assert!(!press(&binds, f3, true, s));
+        assert!(press(&binds, f3, false, s));
+        assert!(!press(&binds, f3, true, s));
+        assert!(!press(&binds, d, true, s));
+        assert!(!press(&binds, d, false, s));
+        assert!(!press(&binds, f3, false, s), "it was held for another");
+        assert!(!press(&binds, f3, true, s));
+        assert!(press(&binds, f3, false, s), "a new hold");
+        let screen = DebugState {
+            in_world: false,
+            ..ANYWHERE
+        };
+        assert!(!press(&binds, f3, true, &screen));
+        assert!(press(&binds, f3, false, &screen));
+        // Two keys.
+        let mut apart = KeyBinds::DEFAULT;
+        let f7 = Key::scancode(64);
+        apart.set(Action::DebugOverlay, f7);
+        assert!(!press(&apart, f3, true, s));
+        assert!(!press(&apart, f3, false, s));
+        assert!(press(&apart, f7, true, s));
+        assert!(!press(&apart, f7, false, s));
     }
 
     /// F3 + C held: a second in the chat says so, then counts down; ten seconds in, the

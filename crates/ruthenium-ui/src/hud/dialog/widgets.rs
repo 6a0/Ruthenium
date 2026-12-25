@@ -13,9 +13,9 @@ use ruthenium_sim::item::Stack;
 use ruthenium_sim::menu::work::edit_box::{EditBox, EditKey};
 use ruthenium_sim::session::ItemTooltip;
 
-use super::DialogLayers;
 use super::layout::{self, Cell, Grid, Node, Scroll};
 use super::multiline::{self, MultiField};
+use super::{DialogLayers, item_shows};
 use crate::draw::SpriteInfo;
 use crate::hud::text::{HudMemory, TextLine, Wrap, head_by_width};
 use crate::hud::{
@@ -349,10 +349,6 @@ fn translated(key: &str, args: Vec<Tag>) -> Text {
 }
 
 /// `Mth.lerp` of doubles.
-fn lerp(t: f64, a: f64, b: f64) -> f64 {
-    a + t * (b - a)
-}
-
 fn inside(r: [i32; 4], x: f64, y: f64) -> bool {
     x >= f64::from(r[0])
         && y >= f64::from(r[1])
@@ -1773,11 +1769,9 @@ impl DialogScreen {
                 else {
                     return;
                 };
-                let fits = p
-                    .layers
-                    .current_clip()
-                    .is_none_or(|c| x >= c[0] && y >= c[1] && x + 16 <= c[2] && y + 16 <= c[3]);
-                if fits && !item.stack.is_empty() {
+                let clip = p.layers.current_clip();
+                let shows = clip.is_none_or(|c| item_shows([x, y], c));
+                if shows && !item.stack.is_empty() {
                     let slot = p.layers.stacks.len();
                     p.layers.stacks.push(item.stack.clone());
                     p.layers.current().items.push(crate::hud::HudItem {
@@ -1786,6 +1780,7 @@ impl DialogScreen {
                         y,
                         squeeze: None,
                         z: 0.0,
+                        owner: crate::hud::HudItemOwner::Player,
                     });
                 }
                 if *show_decorations {
@@ -2345,18 +2340,11 @@ impl Painter<'_, '_> {
         let text_top = (top + bottom - 9) / 2 + 1;
         let room = right - left;
         if width > room {
-            let max = f64::from(width - room);
-            let time = self.millis as f64 / 1000.0;
-            let period = (max * 0.5).max(3.0);
-            let alpha =
-                (std::f64::consts::FRAC_PI_2 * (std::f64::consts::TAU * time / period).cos()).sin()
-                    / 2.0
-                    + 0.5;
-            let pos = lerp(alpha, 0.0, max);
+            let x = left - super::scrolled(width - room, self.millis);
             let old = self.layers.current_clip();
             self.layers
                 .layer(Some(intersect(old, [left, top, right, bottom])));
-            self.text(&line, left - pos as i32, text_top, colour);
+            self.text(&line, x, text_top, colour);
             self.layers.layer(old);
         } else {
             let centre = (left + right) / 2;

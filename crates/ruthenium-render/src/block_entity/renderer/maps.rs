@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use ruthenium_gpu::{Arrival, ImageRegion, TextureDesc};
+use ruthenium_gpu::{ImageRegion, UploadError};
 use ruthenium_sim::map::{Decoration, MAP_SIZE, MapData, MapsView};
 use ruthenium_ui::hud::MapDecorationSprites;
 
@@ -20,11 +20,14 @@ const SIDE: u32 = MAP_SIZE as u32;
 const ACROSS: u32 = sign::PAGE / SIDE;
 const ON_PAGE: u32 = ACROSS * ACROSS;
 /// Textures of maps at most: of more maps in view than they hold, the last are not drawn.
-const MAX_PAGES: u32 = 16;
+const MAX_PAGES: usize = 16;
 /// Pictures staged in one frame at most (2 MiB).
 const STAGED_AT_ONCE: usize = 32;
 /// A map not drawn for this many frames may lose its place to another.
 const UNSEEN: u64 = 4;
+/// A texture none of whose maps was drawn for this many frames may go
+/// ([`FramedMaps::let_go_unused`]).
+const UNUSED: u64 = crate::UNUSED_FRAMES;
 /// The light of a map in a glowing frame (`15728850`).
 pub(super) const GLOWING: u32 = 210 | 240 << 8;
 
@@ -45,26 +48,24 @@ struct Held {
 struct Places {
     held: HashMap<i32, Held>,
     free: Vec<u32>,
-    pages: u32,
 }
 
 impl Places {
-    /// A place for map `id` in frame `now`: a free one, or that of the map unseen for the
-    /// longest. Nothing if a page has to be made first, or every place is in use.
+    /// Frees the place of the map unseen for the longest and says which map it was; nothing
+    /// if all were drawn just now.
+    fn give_up(&mut self, now: u64) -> Option<i32> {
+        let (&old, h) = self.held.iter().min_by_key(|(id, h)| (h.seen, **id))?;
+        if h.seen + UNSEEN > now {
+            return None;
+        }
+        self.free.push(h.place);
+        self.held.remove(&old);
+        Some(old)
+    }
+
+    /// A free place for map `id` in frame `now`, if there is one.
     fn take(&mut self, id: i32, now: u64) -> Option<u32> {
-        let place = match self.free.pop() {
-            Some(place) => place,
-            None if self.pages < MAX_PAGES => return None,
-            None => {
-                let (&old, h) = self.held.iter().min_by_key(|(id, h)| (h.seen, **id))?;
-                if h.seen + UNSEEN > now {
-                    return None;
-                }
-                let place = h.place;
-                self.held.remove(&old);
-                place
-            }
-        };
+        let place = self.free.pop()?;
         self.held.insert(
             id,
             Held {
@@ -77,12 +78,22 @@ impl Places {
         Some(place)
     }
 
-    /// Another page's places.
-    fn add_page(&mut self) {
-        let first = self.pages * ON_PAGE;
+    /// The places of page `page`, new.
+    fn add_page(&mut self, page: usize) {
+        let first = page as u32 * ON_PAGE;
         self.free.extend((first..first + ON_PAGE).rev());
-        self.pages += 1;
     }
+
+    /// Forgets the places of the pages not `kept`, and the maps in them.
+    fn keep_pages(&mut self, kept: impl Fn(usize) -> bool) {
+        self.held.retain(|_, h| kept(page_of(h.place)));
+        self.free.retain(|place| kept(page_of(*place)));
+    }
+}
+
+/// The page a place is on.
+fn page_of(place: u32) -> usize {
+    (place / ON_PAGE) as usize
 }
 
 /// The first column and row of a place on its page.
@@ -96,8 +107,8 @@ struct Marks {
     version: u64,
     /// Quads, each run in a space of its own within the map's.
     runs: Vec<(Affine, Vec<[u32; GLYPH_WORDS]>)>,
-    /// The newest picture they need.
-    newest: u64,
+    /// The pictures they need.
+    newest: sign::Needs,
 }
 
 /// A map to draw this frame.
@@ -117,7 +128,8 @@ pub(super) struct FramedMaps {
     store: u64,
     /// Counts the frames.
     now: u64,
-    pages: Vec<TextureId>,
+    /// By the places' pages; nothing where one was let go of.
+    pages: Vec<Option<TextureId>>,
     places: Places,
     /// The maps whose pictures are missing or out of date.
     wanted: BTreeMap<i32, Arc<MapData>>,
@@ -159,6 +171,54 @@ impl FramedMaps {
         (h.from <= self.now).then_some(h.place)
     }
 
+    /// Whether there may be more pages. On a small texture table the last slots are kept
+    /// for what cannot wait ([`KEPT_BACK`]): past the first page the maps there is no
+    /// room for take the places of those out of sight.
+    fn may_grow(&self, textures: &TextureTable) -> bool {
+        let pages = self.pages.iter().flatten().count();
+        let kept_back = textures.few_slots() && textures.spare() < KEPT_BACK;
+        pages < MAX_PAGES && (pages == 0 || !kept_back)
+    }
+
+    /// Puts a new page where one was let go of, or after the last.
+    fn add_page(&mut self, page: TextureId) {
+        let at = self.pages.iter().position(Option::is_none);
+        let at = at.unwrap_or_else(|| {
+            self.pages.push(None);
+            self.pages.len() - 1
+        });
+        self.pages[at] = Some(page);
+        self.places.add_page(at);
+    }
+
+    /// Lets go of the pages none of whose maps was drawn lately, and says how many. They
+    /// are made again when their maps are next in view.
+    pub fn let_go_unused(&mut self, textures: &mut TextureTable) -> usize {
+        let gone = self.take_unused();
+        for &page in &gone {
+            textures.destroy(page);
+        }
+        gone.len()
+    }
+
+    fn take_unused(&mut self) -> Vec<TextureId> {
+        let mut used = [false; MAX_PAGES];
+        for h in self.places.held.values() {
+            used[page_of(h.place)] |= h.seen + UNUSED > self.now;
+        }
+        let gone: Vec<TextureId> = (self.pages.iter_mut().zip(used))
+            .filter(|(_, used)| !used)
+            .filter_map(|(page, _)| page.take())
+            .collect();
+        if !gone.is_empty() {
+            let pages = &self.pages;
+            self.places.keep_pages(|i| pages[i].is_some());
+            let held = &self.places.held;
+            self.marks.retain(|id, _| held.contains_key(id));
+        }
+        gone
+    }
+
     /// Stages the pictures the last frame asked for: before the frame's
     /// `UploadRing::record`.
     fn stage(
@@ -172,7 +232,7 @@ impl FramedMaps {
         self.now += 1;
         if maps.store != self.store {
             // Another level's maps (`MapTextureManager.resetData`).
-            for page in self.pages.drain(..) {
+            for page in self.pages.drain(..).flatten() {
                 textures.destroy(page);
             }
             self.places = Places::default();
@@ -181,26 +241,62 @@ impl FramedMaps {
             self.runs.clear();
             self.store = maps.store;
         }
-        // (Those not staged now are asked for again by the next frame that draws them.)
-        for (id, data) in std::mem::take(&mut self.wanted)
+        if self.wanted.is_empty() {
+            return;
+        }
+        // Those not staged now are asked for again by the next frame that draws them.
+        let wanted = std::mem::take(&mut self.wanted);
+        let held = &self.places.held;
+        let new = (wanted.keys().filter(|id| !held.contains_key(id))).count();
+        let mut give_way = false;
+        if new > self.places.free.len() {
+            // (A page a frame; it takes pictures from the next on.)
+            let page = self
+                .may_grow(textures)
+                .then(|| sign::blank_page(textures, uploads))
+                .flatten();
+            match page {
+                Some(page) => self.add_page(page),
+                None => give_way = true,
+            }
+        }
+        self.stage_wanted(wanted, give_way, |page, region, data| {
+            if !textures.is_ready(page) {
+                return Err(UploadError::NotReady);
+            }
+            textures.update(uploads, page, &[(region, &data.rgba())])
+        });
+    }
+
+    /// Stages the `wanted` maps' pictures, `give_way`: in the places of maps out of sight
+    /// too. Those with a place go first: one there is no room for keeps no other from its
+    /// changes.
+    fn stage_wanted(
+        &mut self,
+        wanted: BTreeMap<i32, Arc<MapData>>,
+        give_way: bool,
+        mut stage: impl FnMut(TextureId, ImageRegion, &MapData) -> Result<(), UploadError>,
+    ) {
+        let (held, new): (Vec<_>, Vec<_>) = wanted
             .into_iter()
-            .take(STAGED_AT_ONCE)
-        {
-            let held = self.places.held.get(&id).map(|h| h.place);
-            let Some(place) = held.or_else(|| self.places.take(id, self.now)) else {
-                if self.places.pages < MAX_PAGES {
-                    let empty = vec![0; (sign::PAGE * sign::PAGE * 4) as usize];
-                    if let Ok(page) = textures.create_with(
-                        uploads,
-                        TextureDesc::rgba8(sign::PAGE, sign::PAGE),
-                        &[&empty],
-                        Arrival::NextFrame,
-                    ) {
-                        self.pages.push(page);
-                        self.places.add_page();
-                    }
-                }
+            .partition(|(id, _)| self.places.held.contains_key(id));
+        let mut staged = 0;
+        for (id, data) in held.into_iter().chain(new) {
+            if staged == STAGED_AT_ONCE {
                 return;
+            }
+            let held = self.places.held.get(&id).map(|h| h.place);
+            if held.is_none() && self.places.free.is_empty() {
+                let Some(old) = give_way.then(|| self.places.give_up(self.now)).flatten() else {
+                    return;
+                };
+                self.marks.remove(&old);
+            }
+            let Some(place) = held.or_else(|| self.places.take(id, self.now)) else {
+                return;
+            };
+            let Some(page) = self.pages[page_of(place)] else {
+                continue;
             };
             let [x, y] = corner(place);
             let region = ImageRegion {
@@ -210,13 +306,10 @@ impl FramedMaps {
                 width: SIDE,
                 height: SIDE,
             };
-            let page = self.pages[(place / ON_PAGE) as usize];
-            if !textures.is_ready(page)
-                || textures
-                    .update(uploads, page, &[(region, &data.rgba())])
-                    .is_err()
-            {
-                return;
+            match stage(page, region, &data) {
+                Ok(()) => staged += 1,
+                Err(UploadError::Full) => return,
+                Err(_) => continue,
             }
             if let Some(h) = self.places.held.get_mut(&id) {
                 if h.version.is_none() {
@@ -270,6 +363,12 @@ impl BlockEntityRenderer {
         self.maps.stage(maps, on, textures, uploads);
     }
 
+    /// Lets go of textures not drawn from lately that are made again when next wanted, and
+    /// says how many.
+    pub fn let_go_unused(&mut self, textures: &mut TextureTable) -> usize {
+        self.maps.let_go_unused(textures)
+    }
+
     /// The map a framed `item` is drawn as: one whose data the server has sent.
     pub(super) fn framed_map(&self, item: &Stack, maps: &MapsView) -> Option<(i32, Arc<MapData>)> {
         if !self.maps.on || !item.c.work.map_id {
@@ -307,7 +406,7 @@ impl BlockEntityRenderer {
         let mut marks = Marks {
             version: data.version,
             runs: Vec::new(),
-            newest: 0,
+            newest: sign::Needs::default(),
         };
         let shown = data.decorations.iter().filter(|d| d.render_on_frame());
         for (count, d) in shown.enumerate() {
@@ -329,7 +428,7 @@ impl BlockEntityRenderer {
                 let (records, newest) = sign::records(quads, pages, &self.font, false);
                 if !records.is_empty() {
                     marks.runs.push((at, records));
-                    marks.newest = marks.newest.max(newest);
+                    marks.newest = marks.newest.and(newest);
                 }
             };
             add(mark_at(d), &[sprite], &mut self.pages);
@@ -405,7 +504,7 @@ impl BlockEntityRenderer {
             return;
         }
         // (Those on one texture together.)
-        runs.sort_by_key(|r| r.place / ON_PAGE);
+        runs.sort_by_key(|r| page_of(r.place));
         let marked: Vec<(&MapRun, &Marks)> = runs
             .iter()
             .filter_map(|r| Some((r, marks.get(&r.id)?)))
@@ -447,7 +546,9 @@ impl BlockEntityRenderer {
             let record =
                 sign::picture_record([0.0, 0.0, side, side], -0.01, corner(r.place), [SIDE; 2]);
             write_glyph(glyph, &record, space);
-            let page = pages[(r.place / ON_PAGE) as usize].index();
+            let page = pages[page_of(r.place)]
+                .unwrap_or(TextureId::MISSING)
+                .index();
             push_glyph_tex_run(&mut slot.runs, page, quad);
             space += 1;
             quad += 1;
@@ -544,12 +645,12 @@ mod tests {
     #[test]
     fn maps_unseen_give_up_their_places() {
         let mut p = Places::default();
-        let all = (MAX_PAGES * ON_PAGE) as i32;
+        let all = MAX_PAGES as i32 * ON_PAGE as i32;
         let mut places: Vec<u32> = (0..all)
             .map(|id| {
                 // A page is made once those before it are full.
                 p.take(id, 1).unwrap_or_else(|| {
-                    p.add_page();
+                    p.add_page((id as u32 / ON_PAGE) as usize);
                     p.take(id, 1).unwrap()
                 })
             })
@@ -559,13 +660,90 @@ mod tests {
         places.dedup();
         assert_eq!(places.len() as i32, all);
         // All were seen just now.
-        assert_eq!(p.take(all, 2), None);
+        assert_eq!((p.take(all, 2), p.give_up(2)), (None, None));
         for (id, h) in &mut p.held {
             h.seen = if *id == 7 { 90 } else { 100 };
         }
-        assert_eq!(p.take(all, 100), Some(7));
+        assert_eq!(p.give_up(100), Some(7));
         assert!(!p.held.contains_key(&7));
-        assert_eq!(p.take(all + 1, 100), None);
+        assert_eq!(p.take(all, 100), Some(7));
+        assert_eq!(p.give_up(100), None);
+    }
+
+    fn marks() -> Marks {
+        Marks {
+            version: 1,
+            runs: Vec::new(),
+            newest: sign::Needs::default(),
+        }
+    }
+
+    /// Pages whose places are all taken by the maps from 0 on, their pictures staged.
+    fn full(pages: usize) -> FramedMaps {
+        let mut maps = FramedMaps {
+            now: 1,
+            ..FramedMaps::default()
+        };
+        for _ in 0..pages {
+            maps.add_page(TextureId::MISSING);
+        }
+        for id in 0..pages as i32 * ON_PAGE as i32 {
+            maps.places.take(id, 1).unwrap();
+            maps.marks.insert(id, marks());
+        }
+        maps
+    }
+
+    fn wanted(ids: impl IntoIterator<Item = i32>) -> BTreeMap<i32, Arc<MapData>> {
+        ids.into_iter()
+            .map(|id| (id, Arc::new(MapData::for_client(0, false))))
+            .collect()
+    }
+
+    #[test]
+    fn a_map_without_a_place_holds_up_no_other() {
+        let mut maps = full(1);
+        let mut staged = 0;
+        // All are in view: the new one, though its number is lower, is left out.
+        maps.stage_wanted(wanted([-5, 3, 9]), true, |_, _, _| {
+            staged += 1;
+            Ok(())
+        });
+        assert_eq!(staged, 2);
+        assert!(maps.places.held[&9].version.is_some());
+        assert!(!maps.places.held.contains_key(&-5));
+    }
+
+    #[test]
+    fn a_map_that_loses_its_place_loses_its_marks() {
+        let mut maps = full(1);
+        maps.now = 100;
+        for h in maps.places.held.values_mut() {
+            h.seen = if h.place == 3 { 90 } else { 100 };
+        }
+        // Not while another page is on its way.
+        maps.stage_wanted(wanted([50]), false, |_, _, _| Ok(()));
+        assert_eq!(maps.places.held.len(), maps.marks.len());
+        maps.stage_wanted(wanted([50]), true, |_, _, _| Ok(()));
+        assert_eq!(maps.places.held[&50].place, 3);
+        assert!(!maps.marks.contains_key(&3));
+        assert_eq!(maps.marks.len(), ON_PAGE as usize - 1);
+    }
+
+    #[test]
+    fn a_page_out_of_sight_goes_and_is_made_again() {
+        let mut maps = full(2);
+        assert!(maps.take_unused().is_empty());
+        maps.now += UNUSED;
+        let on_second = |h: &&mut Held| h.place == ON_PAGE;
+        (maps.places.held.values_mut().find(on_second).unwrap()).seen = maps.now;
+        assert_eq!(maps.take_unused().len(), 1);
+        assert!(maps.places.held.values().all(|h| page_of(h.place) == 1));
+        assert_eq!(maps.places.held.len(), maps.marks.len());
+        assert!(maps.places.free.is_empty());
+        maps.add_page(TextureId::MISSING);
+        assert_eq!(maps.pages.len(), 2);
+        assert_eq!(maps.places.take(200, maps.now), Some(0));
     }
 
     #[test]

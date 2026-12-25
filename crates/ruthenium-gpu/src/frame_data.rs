@@ -254,6 +254,9 @@ impl Drop for FrameData {
 
 /// A persistently mapped dynamic GPU buffer (`MemoryUse::Dynamic`: BAR/unified device-local
 /// host-visible memory) owned directly by a renderer for per-slot cached vertex/instance data.
+///
+/// It may be dropped at any time, also while a frame that reads it is being recorded or
+/// drawn: the device keeps the buffer until that frame has finished.
 pub struct DynamicBuffer {
     gpu: Arc<Gpu>,
     buffer: Option<Buffer>,
@@ -313,8 +316,7 @@ impl DynamicBuffer {
 impl Drop for DynamicBuffer {
     fn drop(&mut self) {
         if let Some(b) = self.buffer.take() {
-            // SAFETY: caller drops only when the slot/GPU is idle.
-            unsafe { b.destroy(&self.gpu) };
+            self.gpu.retire(b);
         }
     }
 }

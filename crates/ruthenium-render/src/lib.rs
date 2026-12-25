@@ -41,6 +41,7 @@ pub use atmosphere::{
     AtmosphereOptions, Fog, FogInputs, LookOverrides, Medium, fog, rain_fog_target,
 };
 pub use backdrop::Veil;
+pub use block_entity::cape::CapePhysics;
 pub use block_entity::nametag::NametagStyle;
 pub use block_entity::renderer::{OverlayTweaks, ViewOptions};
 pub use block_marks::{BlockOverlay, MarkStats, STAGES as CRACK_STAGES};
@@ -48,7 +49,27 @@ pub use camera_overlays::OverlayImage;
 pub use colour_check::ColourCheckReport;
 pub use gui::GuiFrame;
 pub use hitboxes::HitboxStyle;
-pub use hud::{HudParams, HudStats, MenuItem};
+pub use hud::{HudCacheStats, HudParams, HudStats, MenuItem};
+
+/// Frames a picture that can be made again goes undrawn before it may be let go of.
+pub(crate) const UNUSED_FRAMES: u64 = 600;
+
+/// Which screen [`Renderer::dialog_frame`] lays out: what it shows is made for it alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    Dialog,
+    Book,
+    Advancements,
+    /// The toasts, drawn from the GUI's sprites alone.
+    Toasts,
+}
+
+impl DialogKind {
+    /// Whether the in-world menu background lies behind it.
+    fn has_background(self) -> bool {
+        matches!(self, DialogKind::Dialog | DialogKind::Advancements)
+    }
+}
 
 /// What a dialog's or book's screen is laid out and drawn with ([`Renderer::dialog_frame`]).
 #[allow(missing_debug_implementations)]
@@ -93,7 +114,7 @@ use ruthenium_gpu::{
 };
 use ruthenium_platform::{Platform, Window};
 use ruthenium_sim::avatar::SkinSource;
-use ruthenium_sim::scene::{Frame, Scene};
+use ruthenium_sim::scene::{Frame, OthersTick, Scene};
 
 use atmosphere::{Atmosphere, Look, WaterOverlay};
 use block_entity::affine::Affine;
@@ -322,6 +343,11 @@ pub struct WorldFrame<'a> {
     /// The same while the level is frozen too (`getGameTimeDeltaPartialTick(true)`): what
     /// players, what carries one, and the local player's hands and view bob go by.
     pub unfrozen_partial_tick: f32,
+    /// The same going on for a little past 1 while the next tick is late
+    /// ([`Frame::motion_tick_unfrozen`]): where what moves is, and how it is turned.
+    pub motion_tick: f32,
+    /// Where the other entities are drawn ([`Frame::others_tick`]).
+    pub others_tick: OthersTick,
     /// The HUD over it, unless it is hidden.
     pub hud: Option<HudParams>,
     /// A screen stands for the world until it has loaded (the level loading screen):
@@ -946,6 +972,7 @@ impl Made {
     /// frame. `Ok(None)`: no picture, or one the GPU can't take, which is left out.
     /// `Err`: the upload ring or the texture table is full for now
     /// ([`ruthenium_gpu::Error::try_again`]).
+    #[track_caller]
     pub(crate) fn picture(
         &mut self,
         textures: &mut TextureTable,
@@ -1055,6 +1082,8 @@ pub struct Renderer {
     occlusion: Occlusion,
     occlusion_ready: bool,
     terrain_occlusion: TerrainOcclusion,
+    /// How often the world was cleared ([`Self::worlds_cleared`]).
+    worlds_cleared: u64,
     /// How the terrain's sections are to be drawn, for the world once it is loaded.
     terrain_draws: TerrainDraws,
     terrain_bands: TerrainBands,
@@ -1119,6 +1148,7 @@ pub struct Renderer {
     /// strongly they tumble.
     item_physics: bool,
     item_physics_tumble: f32,
+    cape_physics: Option<CapePhysics>,
     /// First-person overlay tweaks (low fire, low shield, small totem pop).
     overlay_tweaks: OverlayTweaks,
     /// Entity hurt tint colour (ABGR) and whether worn armour tints too.
@@ -1150,8 +1180,14 @@ pub struct Renderer {
     overlay_fill_each_box: bool,
     /// F3 + F4's game mode switcher, while it is open over the world.
     game_mode_switcher: Option<ruthenium_ui::hud::GameModeSwitcherView>,
+    debug_screen: Option<ruthenium_ui::hud::debug_screen::DebugScreenView>,
     /// Whether the player's own hands are drawn, and how its view moves with it.
     show_hand: bool,
+    /// Whether the hotbar's items that stay as they are get drawn once into a picture
+    /// and shown from it ([`hud::Hud::prepare_hotbar_atlas`]). Not on Mesa's driver for
+    /// older Intel GPUs: on an HD 4000 (Mesa 26.3.2) those items were missing, while the
+    /// ones drawn as models in each frame were there.
+    hotbar_picture: bool,
     view_options: ViewOptions,
     /// The HUD, with the world's assets.
     hud: Option<hud::Hud>,
@@ -1235,6 +1271,8 @@ pub struct Renderer {
     /// Whether the outline's passes are kept to the tiles of the screen its shapes
     /// reach (`--outline-regions off` gives them the whole screen).
     outline_regions: bool,
+    /// Development (`--skin-page-cells`): the cells of a page of skins that are used.
+    skin_page_cells: Option<u32>,
     post: Option<post::Targets>,
     post_requests: post::Requests,
     /// A target could not be made: said once until one is.
@@ -1288,14 +1326,25 @@ impl Renderer {
             }
         );
         eprintln!(
-            "[render] upload ring {} MiB, {:.1} MiB per frame, buffer copies and background textures on the {}",
+            "[render] upload ring {} MiB, {:.1} MiB per frame, buffer copies and background textures on the {}{}",
             uploads.capacity() >> 20,
             uploads.budget() as f64 / f64::from(1 << 20),
             match gpu.transfer_family() {
                 Some(f) => format!("transfer queue (family {f})"),
                 None => "graphics queue".to_owned(),
+            },
+            if gpu.caps().split_image_copies {
+                ", image copies split"
+            } else {
+                ""
             }
         );
+        let hotbar_picture = !gpu.caps().old_intel_mesa;
+        if !hotbar_picture {
+            eprintln!(
+                "[render] hotbar items drawn as models in every frame, not from a picture of them (Mesa's driver for older Intel GPUs)"
+            );
+        }
         let frame_data = FrameData::new(gpu.clone(), FRAME_DATA_BYTES)?;
         let occlusion = Occlusion::new(gpu.clone(), &frame_data, CULL_SECTIONS)?;
         let layout = PipelineLayout::new(
@@ -1340,6 +1389,7 @@ impl Renderer {
             occlusion,
             occlusion_ready,
             terrain_occlusion: TerrainOcclusion::default(),
+            worlds_cleared: 0,
             terrain_draws,
             terrain_bands,
             terrain_culling: true,
@@ -1379,6 +1429,7 @@ impl Renderer {
             enchant_book_shown: true,
             item_physics: false,
             item_physics_tumble: 1.0,
+            cape_physics: None,
             overlay_tweaks: OverlayTweaks::default(),
             hurt_colour_abgr: terrain::world::VANILLA_HURT_COLOUR,
             hurt_armour: false,
@@ -1395,7 +1446,9 @@ impl Renderer {
             debug_crosshair: false,
             overlay_fill_each_box: false,
             game_mode_switcher: None,
+            debug_screen: None,
             show_hand: true,
+            hotbar_picture,
             view_options: ViewOptions::default(),
             hud: None,
             gui_book_shown: true,
@@ -1436,6 +1489,7 @@ impl Renderer {
             glass_fallbacks: 0,
             post_effects: true,
             outline_regions: true,
+            skin_page_cells: None,
             post: None,
             post_requests: post::Requests::default(),
             post_failed: false,
@@ -1535,6 +1589,19 @@ impl Renderer {
                         assets: None,
                     });
                 }
+                // The new textures are made before the old ones go, so on a table of few
+                // slots (the fixed one) a world and what is in it can leave no room for
+                // a second world's. What is made again when wanted makes room, and the
+                // next frames try again. (Whatever is on its way out already: a slot or
+                // two being freed are not the room of a world.)
+                if let ruthenium_gpu::Error::TextureTableFull { .. } = error {
+                    let gone = self.make_room();
+                    if gone > 0 {
+                        eprintln!(
+                            "[render] the texture table is full: {gone} textures let go of to make room for the world's new ones"
+                        );
+                    }
+                }
                 let assets = error.try_again().then(|| Box::new(assets));
                 return Err(WorldRefused { error, assets });
             }
@@ -1564,6 +1631,20 @@ impl Renderer {
             self.replace_rest(fresh, assets);
         }
         Ok(())
+    }
+
+    /// Lets go of textures that are made again when they are next drawn, to make room in a
+    /// full texture table, and says how many. Each cache that has such textures has a line
+    /// here.
+    fn make_room(&mut self) -> usize {
+        let mut gone = 0;
+        if let Some(b) = &mut self.block_entities {
+            gone += b.make_room(&mut self.textures);
+        }
+        if let Some(h) = &mut self.hud {
+            gone += h.let_go_unused(&mut self.textures);
+        }
+        gone
     }
 
     /// Makes every texture of a world's assets, the block atlas last (its levels are taken
@@ -1654,9 +1735,13 @@ impl Renderer {
         if let Some(b) = &mut self.block_entities {
             b.map_sprites_set(rest.map_decorations.clone());
             b.set_shadows(self.entity_shadows);
+            if let Some(cells) = self.skin_page_cells {
+                b.set_skin_page_cells(cells);
+            }
             b.set_cull_model_backs(self.cull_model_backs);
             b.enchant_set_book_shown(self.enchant_book_shown);
             b.set_gui_glint_options(self.gui_glint_options);
+            b.set_cape_physics(self.cape_physics);
             b.item_physics_set(self.item_physics);
             b.item_physics_tumble_set(self.item_physics_tumble);
             b.set_overlay_tweaks(self.overlay_tweaks);
@@ -1776,9 +1861,13 @@ impl Renderer {
                         .ok();
                 if let Some(b) = &mut self.block_entities {
                     b.set_shadows(self.entity_shadows);
+                    if let Some(cells) = self.skin_page_cells {
+                        b.set_skin_page_cells(cells);
+                    }
                     b.set_cull_model_backs(self.cull_model_backs);
                     b.enchant_set_book_shown(self.enchant_book_shown);
                     b.set_gui_glint_options(self.gui_glint_options);
+                    b.set_cape_physics(self.cape_physics);
                     b.item_physics_set(self.item_physics);
                     b.item_physics_tumble_set(self.item_physics_tumble);
                     b.set_overlay_tweaks(self.overlay_tweaks);
@@ -1819,11 +1908,7 @@ impl Renderer {
         }
         match &mut self.marks {
             Some(marks) => marks.replace_pictures(&mut self.textures, fresh.cracks),
-            None => {
-                for id in fresh.cracks.into_iter().flatten() {
-                    self.textures.destroy(id);
-                }
-            }
+            None => block_marks::destroy_stages(&mut self.textures, fresh.cracks),
         }
         if let Some(w) = &mut self.world {
             w.replace_assets(
@@ -2013,6 +2098,12 @@ impl Renderer {
         self.show_hand
     }
 
+    /// Whether the hotbar's unchanging items are shown from a picture of them (by the
+    /// driver unless said otherwise; development, for A/B comparisons).
+    pub fn set_hotbar_picture(&mut self, on: bool) {
+        self.hotbar_picture = on;
+    }
+
     /// Whether the block the crosshair is on is outlined (it is unless said otherwise;
     /// the game leaves the outline out with its HUD).
     pub fn set_block_outline(&mut self, on: bool) {
@@ -2054,6 +2145,14 @@ impl Renderer {
     /// shown. Off unless said otherwise.
     pub fn set_debug_crosshair(&mut self, on: bool) {
         self.debug_crosshair = on;
+    }
+
+    /// What the debug screen shows (`None`: nothing of it).
+    pub fn set_debug_screen(
+        &mut self,
+        view: Option<ruthenium_ui::hud::debug_screen::DebugScreenView>,
+    ) {
+        self.debug_screen = view;
     }
 
     /// F3 + F4's game mode switcher, drawn over the HUD while it is open.
@@ -2183,6 +2282,14 @@ impl Renderer {
         self.enchant_book_shown
     }
 
+    /// Use flexible capes in the world, or the original rigid model when disabled.
+    pub fn set_cape_physics(&mut self, physics: Option<CapePhysics>) {
+        self.cape_physics = physics;
+        if let Some(b) = &mut self.block_entities {
+            b.set_cape_physics(physics);
+        }
+    }
+
     /// Whether dropped items tumble as they fly and come to rest on a side, drawn only
     /// (the Item Physics module; off unless said otherwise, and then they bob and turn as
     /// in the game).
@@ -2281,6 +2388,12 @@ impl Renderer {
         }
     }
 
+    /// Whether the terrain is drawn with multi-draw indirect
+    /// (`isChunkRenderingUsingMultiDrawIndirect`).
+    pub fn terrain_multi_draws(&self) -> bool {
+        self.world.as_ref().is_some_and(WorldRenderer::multi_draws)
+    }
+
     /// How the terrain's texels are filtered (as vanilla's RGSS unless said otherwise).
     pub fn set_terrain_shader(&mut self, shader: TerrainShader) {
         self.terrain_shader = shader;
@@ -2368,6 +2481,13 @@ impl Renderer {
         {
             w.set_biome_blend(self.biome_blend);
             w.remesh_all(&mut self.uploads, self.last_frame);
+        }
+    }
+
+    /// Whether Shift is held, which items' definitions may ask (`extended_view`).
+    pub fn set_shift(&mut self, held: bool) {
+        if let Some(models) = &mut self.block_entities {
+            models.set_shift(held);
         }
     }
 
@@ -2541,6 +2661,23 @@ impl Renderer {
         self.world.as_ref().is_some_and(|w| w.ready(&self.textures))
     }
 
+    /// Whether a camera at `position` in the level `epoch` is in a section that is
+    /// drawn: the world's draws have what they read, and that section has its mesh (or
+    /// is known to be air) and is a third faded in. What vanilla waits for before the
+    /// player counts as loaded into a level (`isSectionCompiledAndVisible` of the
+    /// camera's block, LevelRenderer.java:315-320).
+    pub fn camera_section_shows(&self, epoch: u64, position: [f64; 3]) -> bool {
+        self.depth.is_some()
+            && self.world.as_ref().is_some_and(|w| {
+                w.ready(&self.textures)
+                    && w.section_shows(
+                        epoch,
+                        position.map(|c| c.floor() as i32),
+                        std::time::Instant::now(),
+                    )
+            })
+    }
+
     /// Whether the initial world mesh queue has drained at least once since join/reload.
     pub fn world_initial_load_done(&self) -> bool {
         self.world
@@ -2565,11 +2702,37 @@ impl Renderer {
             .map_or(0.0, |w| w.atlas_progress(&self.textures))
     }
 
-    /// Forgets every section's mesh: the session they were of has ended. The assets
+    /// How many times [`Self::clear_world`] has run: a [`WorldFrame`] taken before the
+    /// last of them is of a session that is over, and not to be drawn.
+    pub fn worlds_cleared(&self) -> u64 {
+        self.worlds_cleared
+    }
+
+    /// Forgets every section's mesh, what was kept of the entities and block entities,
+    /// and the images only a world needs: the session they were of has ended. The assets
     /// stay for the next one.
     pub fn clear_world(&mut self) {
+        self.worlds_cleared += 1;
         if let Some(w) = &mut self.world {
             w.clear(&mut self.uploads, self.last_frame);
+        }
+        if let Some(b) = &mut self.block_entities {
+            b.forget_level();
+        }
+        if let Some(p) = &mut self.particles {
+            p.forget_level();
+        }
+        if let Some(h) = &mut self.hud {
+            // (No frame is being made: the last one may still read them.)
+            h.drop_targets(
+                &mut self.textures,
+                &mut self.retired_depths,
+                self.last_frame + 1,
+            );
+        }
+        // As large as the window, and the menus draw without one.
+        if let Some(old) = self.depth.take() {
+            self.retired_depths.push((self.last_frame, old));
         }
     }
 
@@ -2598,13 +2761,22 @@ impl Renderer {
 
     /// Lets `f` lay out and fill a dialog's screen for this frame with the GUI's sprites
     /// and the game's font and language, once they are there (`None` before); it is
-    /// drawn over the HUD. Layers left empty draw nothing.
-    pub fn dialog_frame<R>(&mut self, f: impl FnOnce(Option<DialogFrame<'_>>) -> R) -> R {
+    /// drawn over the HUD. Layers left empty draw nothing. `screen` says what it is: the
+    /// textures other screens show stay `None`.
+    pub fn dialog_frame<R>(
+        &mut self,
+        screen: DialogKind,
+        f: impl FnOnce(Option<DialogFrame<'_>>) -> R,
+    ) -> R {
         let keys = self.key_bindings.clone();
         match (self.hud.as_mut(), self.block_entities.as_ref()) {
             (Some(hud), Some(models)) => {
-                let advancement_textures = hud.advancement_textures(&self.textures);
-                match hud.dialog_parts(&self.textures) {
+                let advancement_textures = if screen == DialogKind::Advancements {
+                    hud.advancement_textures(&self.textures)
+                } else {
+                    Default::default()
+                };
+                match hud.dialog_parts(screen, &self.textures) {
                     Some((sprites, layers, background, book_texture, nick)) => {
                         let lang = ruthenium_protocol::text::WithKeys {
                             lang: models.lang(),
@@ -2673,6 +2845,11 @@ impl Renderer {
             .as_ref()
             .map(hud::Hud::parts_shown)
             .unwrap_or_default()
+    }
+
+    /// How often the HUD was laid out so far, and why.
+    pub fn hud_cache_stats(&self) -> Option<HudCacheStats> {
+        self.hud.as_ref().map(hud::Hud::cache_stats)
     }
 
     pub fn hud_stats(&self) -> Option<HudStats> {
@@ -2895,6 +3072,17 @@ impl Renderer {
         self.textures.stats()
     }
 
+    /// The textures there are, counted by the code that made them
+    /// ([`TextureTable::census`]): what a full table is full of.
+    pub fn texture_census(&self) -> String {
+        let pictures = self
+            .block_entities
+            .as_ref()
+            .map(|b| format!("; {}", b.pictures_census()))
+            .unwrap_or_default();
+        format!("{}{pictures}", self.textures.census())
+    }
+
     /// Whether there are clouds to draw: the last picture of them could be read.
     pub fn has_clouds(&self) -> bool {
         self.clouds.is_some()
@@ -2945,19 +3133,31 @@ impl Renderer {
         }
     }
 
-    /// Asks for the vertices of the first `count` items' models and stages them, as a
+    /// Asks for the vertices of items' models by their numbers and stages them, as a
     /// frame with those items in it does (for `--exercise-reloads`, which draws no world:
-    /// call it before a frame's [`Self::render`]).
-    pub fn exercise_items(&mut self, count: u32) {
+    /// call it before a frame's [`Self::render`]). How many of them there are, and how
+    /// many have their vertices.
+    pub fn exercise_items(&mut self, meshes: std::ops::Range<u32>) -> (u32, u32) {
+        let Some(b) = &mut self.block_entities else {
+            return (0, 0);
+        };
+        b.note_ready(&self.uploads);
+        let there = b.want_items(meshes);
+        b.stage(&mut self.textures, &mut self.uploads);
+        there
+    }
+
+    /// The most bytes the items' vertices take (for `--exercise-reloads`).
+    pub fn exercise_item_budget(&mut self, bytes: u64) {
         if let Some(b) = &mut self.block_entities {
-            b.want_items(count);
-            b.stage(&mut self.textures, &mut self.uploads);
+            b.set_item_budget(bytes);
         }
     }
 
     /// Creates a texture and stages its levels (see [`TextureTable::create_with`]). A
     /// full upload ring or texture table ([`ruthenium_gpu::Error::try_again`]) is an error
     /// the caller retries in a later frame.
+    #[track_caller]
     pub fn create_texture(
         &mut self,
         desc: TextureDesc,
@@ -3164,6 +3364,15 @@ impl Renderer {
     /// shapes reach (they are unless said otherwise; the picture is the same).
     pub fn set_outline_regions(&mut self, on: bool) {
         self.outline_regions = on;
+    }
+
+    /// Development: only the first `cells` cells of each page of skins and capes are
+    /// used (64 by default), so that a handful of skins is enough to take several pages.
+    pub fn set_skin_page_cells(&mut self, cells: u32) {
+        self.skin_page_cells = Some(cells);
+        if let Some(b) = &mut self.block_entities {
+            b.set_skin_page_cells(cells);
+        }
     }
 
     /// The icons' image, while a menu over the world shows items.
@@ -3414,6 +3623,15 @@ impl Renderer {
                         &mut self.uploads,
                     );
                 }
+                // A table with few slots left: what stands idle makes room for what waits.
+                if self.textures.spare() < block_entity::renderer::KEPT_BACK {
+                    if let Some(models) = &mut self.block_entities {
+                        models.let_go_unused(&mut self.textures);
+                    }
+                    if let Some(hud) = &mut self.hud {
+                        hud.let_go_unused(&mut self.textures);
+                    }
+                }
                 lap.was(&mut self.world_times, part::STAGE_OTHER);
                 renderer.set_environment(&w.frame.environment);
                 let mut extra_animated = self
@@ -3482,7 +3700,7 @@ impl Renderer {
                 let bob = self.view_options.bob(
                     Affine::IDENTITY,
                     &w.frame.player.first_person,
-                    w.unfrozen_partial_tick,
+                    w.motion_tick,
                 );
                 // Nausea's and a portal's warp, under the sway (`renderLevel`).
                 let bob = screen_warp(
@@ -3524,15 +3742,23 @@ impl Renderer {
             if let (Some(hud), Some(params)) =
                 (&mut self.hud, world.as_ref().and_then(|w| w.hud.as_ref()))
             {
-                hud.prepare_hotbar_atlas(
-                    self.frames.gpu(),
-                    self.pipelines.format(),
-                    [s.extent.width, s.extent.height],
-                    params,
-                    &mut self.textures,
-                    &mut self.retired_depths,
-                    self.last_frame,
-                );
+                if self.hotbar_picture {
+                    hud.prepare_hotbar_atlas(
+                        self.frames.gpu(),
+                        self.pipelines.format(),
+                        [s.extent.width, s.extent.height],
+                        params,
+                        &mut self.textures,
+                        &mut self.retired_depths,
+                        self.last_frame,
+                    );
+                } else {
+                    hud.drop_hotbar_atlas(
+                        &mut self.textures,
+                        &mut self.retired_depths,
+                        self.last_frame,
+                    );
+                }
                 hud.prepare_space_cache(
                     self.pipelines.format(),
                     [s.extent.width, s.extent.height],
@@ -3628,7 +3854,8 @@ impl Renderer {
                 marks.set_extra_lines(|out| {
                     hitboxes::gather(
                         w.frame,
-                        w.unfrozen_partial_tick,
+                        w.others_tick,
+                        w.motion_tick,
                         w.camera.position,
                         block_marks::line_width(seen.size[0]),
                         style,
@@ -3663,7 +3890,9 @@ impl Renderer {
                     h.gui_scale,
                     h.force_unicode,
                 );
-                (forward, scale.scale)
+                // (`render3dHud`: in the hands' view, which neither sways with the steps
+                // nor widens with the Field of View option.)
+                (forward, scale.scale, &seen.hand)
             });
             marks.debug_crosshair_set(crosshair);
             let spent = started.elapsed().as_nanos() as u64;
@@ -3680,6 +3909,7 @@ impl Renderer {
             let mut lap = Lap::start(self.frame_parts);
             models.begin();
             models.portal_set_time(w.frame.game_time, w.partial_tick);
+            models.set_item_world(w.frame, self.atmosphere.day, self.atmosphere.moon);
             models.set_camera_axes(w.camera.axes());
             if let Some(hud) = &mut self.hud {
                 hud.begin();
@@ -3707,6 +3937,15 @@ impl Renderer {
                     view,
                     &self.textures,
                 );
+                renderer.gather_pistons(
+                    models,
+                    w.scene,
+                    w.frame,
+                    w.partial_tick,
+                    w.camera.position,
+                    view,
+                    &self.textures,
+                );
                 models.gather_beams(
                     w.frame,
                     w.partial_tick,
@@ -3724,6 +3963,8 @@ impl Renderer {
                 view_distance: w.view_distance,
                 entity_distance: self.entity_distance,
                 partial: w.unfrozen_partial_tick,
+                motion: w.motion_tick,
+                others: w.others_tick,
                 sky_darken: look.sky_darken,
                 screen: seen.size,
             };
@@ -3772,6 +4013,14 @@ impl Renderer {
                     self.container_screen
                         .as_ref()
                         .map(|(v, pointer)| (&**v, *pointer)),
+                );
+                hud.gather_debug_screen(
+                    self.debug_screen.as_ref(),
+                    [s.extent.width, s.extent.height],
+                    params,
+                    renderer.lightmap_rgb(),
+                    models,
+                    &self.textures,
                 );
                 // The nether portal's sprite, which a portal's swirl is drawn from.
                 let portal = ruthenium_data::v26_3::registries::Block::NetherPortal.default_state();

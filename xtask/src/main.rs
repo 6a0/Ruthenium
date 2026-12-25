@@ -17,6 +17,7 @@ mod gpu;
 mod javamath_dump;
 mod jvm;
 mod launch_pins;
+mod licences;
 mod mods;
 mod moltenvk;
 mod pin_version;
@@ -120,6 +121,10 @@ tasks:
       second launch finding the pipeline cache of the first. Builds the debug
       client unless --bin names one. Output and the adapter report go to
       target/fixtures.
+  licences [--out <folder>]
+      Write the licences of everything in a release build to target/licences: the
+      text, and the compressed form release builds carry. Fails if a crate has no
+      licence text.
   moltenvk
       Download the pinned MoltenVK release (checked by SHA-256) and unpack its
       library and licence into cache/moltenvk.
@@ -182,6 +187,7 @@ fn main() -> ExitCode {
         Some("fixtures") => fixtures::run(workspace_root(), &args[1..]),
         Some("update-key") => update::key(&args[1..]),
         Some("update-list") => update::list(&args[1..]),
+        Some("licences") => licences::run(workspace_root(), &args[1..]),
         Some("moltenvk") => moltenvk::run_fetch(workspace_root(), &args[1..]),
         Some("bundle") => moltenvk::run_bundle(workspace_root(), &args[1..]),
         _ => {

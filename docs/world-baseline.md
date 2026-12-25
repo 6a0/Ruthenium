@@ -811,8 +811,26 @@ How a frame is handed over is the driver's matter, and the two measured want opp
 |---|---|---|---|
 | NVIDIA 620.85, Linux | starts 43 to 53 µs after that frame's end | 18 µs after the submit, but 50 µs when submitted in the first 5 to 10 µs after the end | hold the submit until 10 µs after the end |
 | RADV (Radeon 890M), Linux | starts 14 to 28 µs after the end | 150 to 180 µs after the submit | submit 100 µs before the expected end |
+| Intel 101.7088 (N100), Windows | no sooner than after the end | 0.31 ms after the end in a window of 854×480, 0.64 ms in one of 1366×745 | hold the submit, as on NVIDIA ([below](#intel-on-windows)) |
 
 On the Radeon 890M (its frames cross to the compositor on the NVIDIA GPU, so only the comparison counts): base 1179 → 1568 frames a second (1% low 701 → 872), crowd 580 → 723 (387 → 451). A frame ahead (`--frames-ahead 1`) reaches the same rates there with lower lows (768, 382) and input a GPU frame older. Other drivers hold the submit as on NVIDIA, which on both was at least as fast as not overlapping (Radeon: 1363 and 649); they are not measured.
+
+### Intel on Windows
+
+Two frame logs of one build from an Intel N100 (driver 101.7088, IMMEDIATE, 2026-12-23), with the GPU's idle time before each frame (`gpu_gap_ns` in `--frame-log`), medians with the submit held until after the end:
+
+| Window | Menus | World |
+|---|---:|---:|
+| 854×480 | 0.31 ms | 0.32 ms |
+| 1366×745 | 0.58 ms | 0.64 ms |
+
+The gap goes with the window's size and with nothing else: it is the same after a frame of 2 ms as after one of 8. About 0.1 ms and 0.55 ms a million pixels is what a copy of the picture looks like, made on the GPU after each present and outside the frame's timestamps (an inference: no tool that names the present path has been run there). It is a cost a frame presented, so it shows most at high frame rates.
+
+Submitting before the expected end, by a time learnt from that gap, was tried and taken out again the same day. The gap stayed (0.70 ms in the menus, 1.5 ms in a world, with the lead at up to 1 ms), a submit took 0.11 ms instead of 0.04 in the small window's menus, and there were fewer frames: 1,156 a second against 1,294 there, and at the same GPU time in a world (2.4 to 2.8 ms, maximised) 4.5 ms a frame against 3.4. The two runs were not on the same server at the same moment; the menus are the fair comparison.
+
+An imitation on Linux had promised the opposite (688 → 1,216 frames a second). It assumed that the driver answers late, which the first log could not tell from a copy; the window's size could, and was in that log.
+
+The wait before a frame's start ends in steps of about 0.5 ms on Windows, its timer's, where 0.3 ms are kept for polling. The sleep is now shorter by how late the last ones ended: in the imitation 672 frames a second against 615; on the N100 the frames that started late went from 49 to 44 of a hundred in a world and from 57 to 46 in the menus, between two builds and two evenings.
 
 ### Fullscreen on KWin
 

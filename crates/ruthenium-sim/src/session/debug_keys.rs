@@ -364,7 +364,7 @@ impl Game {
 
     /// `Minecraft.hitResult`: what the crosshair is on, as the frame sees it; none for
     /// a miss (`HitResult.Type.MISS` copies nothing).
-    fn debug_hit(&self, w: &World) -> Option<HitResult> {
+    pub(super) fn debug_hit(&self, w: &World) -> Option<HitResult> {
         let physics = self.physics.as_ref()?;
         if !w.loaded || !w.player.is_alive() {
             return None;

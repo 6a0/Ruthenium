@@ -81,7 +81,9 @@ use ruthenium_javamath::mth;
 use ruthenium_protocol::nbt::{Compound, Tag};
 use ruthenium_protocol::text::{Lang, Style, StyledText};
 use ruthenium_sim::avatar::SkinSource;
-use ruthenium_sim::hud_text::{CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, ListedPlayer};
+use ruthenium_sim::hud_text::{
+    CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, ListedPlayer, Overlay, Title,
+};
 
 use super::{
     BLACK, ChatHits, ChatInput, ChatPart, ChatPose, ChatShown, ChatStamps, ChatTip, ChatTooltip,
@@ -166,7 +168,7 @@ pub struct TextLine {
 }
 
 impl TextLine {
-    fn new(chars: Vec<(char, Style)>, font: &Font) -> TextLine {
+    pub(super) fn new(chars: Vec<(char, Style)>, font: &Font) -> TextLine {
         let width: f32 = chars
             .iter()
             .map(|(c, s)| font_of(font, *s).glyph(*c).advance(s.bold))
@@ -204,7 +206,7 @@ pub(super) fn tail_by_width<'a>(s: &'a str, width: i32, font: &Font) -> &'a str 
 }
 
 /// A component's characters.
-fn characters(tag: &Tag, lang: &dyn Lang) -> Vec<(char, Style)> {
+pub(super) fn characters(tag: &Tag, lang: &dyn Lang) -> Vec<(char, Style)> {
     StyledText::from_nbt_in(tag, lang)
         .spans
         .iter()
@@ -519,6 +521,8 @@ pub struct HudText {
     pub alt: bool,
     /// It lies under the items, among the layout's `under`: a container's labels.
     pub under: bool,
+    /// What it is cut to (x0, y0, x1, y1, in GUI units): a label scrolling in its button.
+    pub clip: Option<[i32; 4]>,
 }
 
 /// A player's face (`PlayerFaceExtractor`): eight by eight units, unless its part was
@@ -731,6 +735,7 @@ impl HudLayout {
         t.at = at;
         t.alt = false;
         t.under = false;
+        t.clip = None;
         t
     }
 
@@ -745,6 +750,32 @@ impl HudLayout {
             let at = self.under.quads().len();
             let t = &mut self.texts[before];
             (t.under, t.at) = (true, at);
+        }
+    }
+
+    /// A label between `left` and `right`, and `top` and `bottom`
+    /// (`ActiveTextCollector.defaultScrollingHelper`): centred if it fits, else scrolling
+    /// to and fro in its room, by the clock's `millis`.
+    pub(super) fn scrolling_label(
+        &mut self,
+        line: &Arc<TextLine>,
+        [left, top, right, bottom]: [i32; 4],
+        color: u32,
+        millis: i64,
+    ) {
+        let y = (top + bottom - 9) / 2 + 1;
+        let excess = line.width - (right - left);
+        if excess <= 0 {
+            let half = line.width / 2;
+            let centre = ((left + right) / 2).clamp(left + half, right - half);
+            self.styled(line, [0, 0], 1, centre - half, y, color, true);
+            return;
+        }
+        let before = self.texts_used;
+        let x = left - super::dialog::scrolled(excess, millis);
+        self.styled(line, [0, 0], 1, x, y, color, true);
+        if self.texts_used > before {
+            self.texts[before].clip = Some([left, top, right, bottom]);
         }
     }
 
@@ -1117,7 +1148,7 @@ impl HudLayout {
             return;
         };
         let t = overlay.time as f32 - v.partial;
-        let alpha = ((t * 255.0 / 20.0) as i32).min(255);
+        let alpha = overlay_alpha(overlay, v.partial);
         if alpha <= 0 {
             return;
         }
@@ -1177,16 +1208,7 @@ impl HudLayout {
         let Some(title) = &v.hud.texts.title else {
             return;
         };
-        let t = title.time as f32 - v.partial;
-        let mut alpha = 255;
-        if title.time > title.fade_out + title.stay {
-            let gone = (title.fade_in + title.stay + title.fade_out) as f32 - t;
-            alpha = (gone * 255.0 / title.fade_in as f32) as i32;
-        }
-        if title.time <= title.fade_out {
-            alpha = (t * 255.0 / title.fade_out as f32) as i32;
-        }
-        let alpha = alpha.clamp(0, 255);
+        let alpha = title_alpha(title, v.partial);
         if alpha == 0 {
             return;
         }
@@ -2174,6 +2196,37 @@ pub(super) fn chat_tag_bar(
 ) -> Option<([i32; 4], &Arc<Tag>)> {
     let text = message.tooltip()?;
     Some(([-4, entry_bottom - entry, -2, entry_bottom], text))
+}
+
+/// How opaque the message over the hotbar is: whole until its last second.
+fn overlay_alpha(overlay: &Overlay, partial: f32) -> i32 {
+    let t = overlay.time as f32 - partial;
+    ((t * 255.0 / 20.0) as i32).min(255)
+}
+
+/// Whether the message over the hotbar looks the same from frame to frame: it neither
+/// fades yet nor goes round the rainbow.
+pub fn overlay_holds(overlay: &Overlay, partial: f32) -> bool {
+    !overlay.animated && overlay_alpha(overlay, partial) == 255
+}
+
+/// How opaque the title is, 0 to 255.
+fn title_alpha(title: &Title, partial: f32) -> i32 {
+    let t = title.time as f32 - partial;
+    let mut alpha = 255;
+    if title.time > title.fade_out + title.stay {
+        let gone = (title.fade_in + title.stay + title.fade_out) as f32 - t;
+        alpha = (gone * 255.0 / title.fade_in as f32) as i32;
+    }
+    if title.time <= title.fade_out {
+        alpha = (t * 255.0 / title.fade_out as f32) as i32;
+    }
+    alpha.clamp(0, 255)
+}
+
+/// Whether the title is between its fades, where it looks the same from frame to frame.
+pub fn title_holds(title: &Title) -> bool {
+    title.time > title.fade_out && title.time <= title.fade_out + title.stay
 }
 
 /// One of the extras' sprites over its quad `q` (already moved and scaled by the layout),

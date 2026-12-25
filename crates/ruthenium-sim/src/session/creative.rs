@@ -320,6 +320,7 @@ impl Game {
         let message = self.creative_ctx(|c, _| creative::hotbar_load_or_save(c, slot, load, save));
         if let Some(Some(m)) = message {
             self.hud_text.set_overlay(m, false);
+            self.hud_dirty = true;
         }
         true
     }

@@ -85,6 +85,8 @@ enum State {
     Failed {
         why: String,
         files_fine: bool,
+        /// It was the launcher's files: another folder may have better ones.
+        from_launcher: bool,
     },
     Done(Instant),
 }
@@ -121,7 +123,8 @@ impl Speed {
 
     /// Seconds left for `remaining` bytes, once there is enough to go by.
     fn left(&self, remaining: usize) -> Option<f32> {
-        (self.measured >= 2.0 && self.per_second > 0.0).then(|| remaining as f32 / self.per_second)
+        (self.measured >= 2.0 && self.per_second > 0.0)
+            .then_some(remaining as f32 / self.per_second)
     }
 }
 
@@ -320,6 +323,7 @@ impl Setup {
             Err(e) => State::Failed {
                 why: format!("no thread for the preparation: {e}"),
                 files_fine: true,
+                from_launcher: false,
             },
         };
     }
@@ -360,7 +364,8 @@ impl Setup {
                     Err(e) => {
                         eprintln!("[ruthenium] setup: {e}");
                         State::Failed {
-                            files_fine: !matches!(e, Error::Download(_)),
+                            files_fine: !matches!(e, Error::Download(_) | Error::Import(_)),
+                            from_launcher: matches!(e, Error::Import(_)),
                             why: e.to_string(),
                         }
                     }
@@ -631,14 +636,23 @@ impl Setup {
                 view.buttons = vec![SetupButton::TryAgain, SetupButton::Quit];
                 view.primary = true;
             }
-            State::Failed { why, files_fine } => {
+            State::Failed {
+                why,
+                files_fine,
+                from_launcher,
+            } => {
                 view.heading = "Couldn't prepare the game".into();
                 view.lines = vec![if *files_fine {
                     "The game files are fine. Trying again usually works.".into()
+                } else if *from_launcher {
+                    "The launcher's files couldn't be used.".into()
                 } else {
                     "Trying again usually works.".into()
                 }];
                 view.buttons = vec![SetupButton::TryAgain, SetupButton::Quit];
+                if *from_launcher {
+                    view.buttons.insert(1, SetupButton::ChooseFolder);
+                }
                 view.primary = true;
                 view.footnote = Some(short(why, 90));
             }
@@ -1089,6 +1103,30 @@ mod tests {
         assert!(matches!(setup.state, State::Done(_)));
         assert_eq!(setup.view().heading, "Ruthenium is installed");
         assert_eq!(setup.installed(), None);
+    }
+
+    #[test]
+    fn launcher_files_that_cannot_be_used_offer_another_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer = offer_in(dir.path(), false, None);
+        let mut setup = Setup::install_first(request_in(dir.path()), false, false, offer);
+        let failed = |from_launcher, files_fine| State::Failed {
+            why: "damaged".into(),
+            files_fine,
+            from_launcher,
+        };
+        setup.state = failed(true, false);
+        let view = setup.view();
+        let (again, choose, quit) = (
+            SetupButton::TryAgain,
+            SetupButton::ChooseFolder,
+            SetupButton::Quit,
+        );
+        assert_eq!(view.buttons, [again, choose, quit]);
+        assert!(!view.lines[0].contains("fine"), "{:?}", view.lines);
+        assert_eq!(setup.press(choose), Some(Ask::ChooseFolder));
+        setup.state = failed(false, true);
+        assert_eq!(setup.view().buttons, [again, quit]);
     }
 
     #[test]

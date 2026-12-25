@@ -652,6 +652,13 @@ impl PacksScreen {
         }
     }
 
+    /// Whether row `i` of a list shows, or is about to: it is no more than two rows out
+    /// of view.
+    pub fn row_near(&self, side: Side, i: usize) -> bool {
+        let l = &self.lists[side as usize];
+        l.shows(l.row_rect(i), 2.0 * ROW_H)
+    }
+
     /// The search's words.
     pub fn search(&self) -> &str {
         self.search.value()

@@ -5,7 +5,9 @@ use std::collections::{HashMap, VecDeque};
 
 use ruthenium_assets::Font;
 use ruthenium_assets::font::Glyph;
-use ruthenium_gpu::{Arrival, ImageRegion, TextureDesc, TextureId, TextureTable, UploadRing};
+use ruthenium_gpu::{
+    Arrival, ImageRegion, TextureDesc, TextureId, TextureTable, UploadError, UploadRing,
+};
 use ruthenium_protocol::nbt;
 use ruthenium_protocol::text::{FontName, Lang, Style, StyledText};
 use ruthenium_shaders::interface::GLYPH;
@@ -328,7 +330,34 @@ pub(crate) fn picture_record(
     r
 }
 
-/// A side's quads as records, and the newest picture they need: their texture word holds
+/// Which glyphs' pictures a text needs: on some pages, those up to a serial.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Needs {
+    /// A bit for each page.
+    pages: u32,
+    newest: u64,
+}
+
+const _: () = assert!(MAX_PAGES <= u32::BITS as usize);
+
+impl Needs {
+    fn of(slot: &Slot) -> Needs {
+        Needs {
+            pages: 1 << slot.page,
+            newest: slot.serial,
+        }
+    }
+
+    /// What both need.
+    pub fn and(self, other: Needs) -> Needs {
+        Needs {
+            pages: self.pages | other.pages,
+            newest: self.newest.max(other.newest),
+        }
+    }
+}
+
+/// A side's quads as records, and the pictures they need: their texture word holds
 /// their page's number until they are written for a frame. With `arrived_only` the quads
 /// whose picture is not there yet are left out.
 pub(crate) fn records(
@@ -336,17 +365,17 @@ pub(crate) fn records(
     pages: &mut GlyphPages,
     font: &Font,
     arrived_only: bool,
-) -> (Vec<[u32; GLYPH_WORDS]>, u64) {
-    let mut newest = 0;
+) -> (Vec<[u32; GLYPH_WORDS]>, Needs) {
+    let mut needs = Needs::default();
     let mut out = Vec::with_capacity(quads.len());
     for q in quads {
         let Some(slot) = pages.slot(q.ink, font) else {
             continue;
         };
-        if arrived_only && !pages.arrived(slot.serial) {
+        if arrived_only && !pages.arrived(Needs::of(&slot)) {
             continue;
         }
-        newest = newest.max(slot.serial);
+        needs = needs.and(Needs::of(&slot));
         let mut r = [0u32; GLYPH_WORDS];
         let mut put = |field: &str, words: &[u32]| {
             let at = GLYPH.offset(field) as usize;
@@ -379,7 +408,7 @@ pub(crate) fn records(
         put("around", &[q.around.to_bits()]);
         out.push(r);
     }
-    (out, newest)
+    (out, needs)
 }
 
 /// Side of a page of glyphs' pictures, in texels.
@@ -401,7 +430,7 @@ pub(crate) struct Slot {
     /// Tight visible-ink sub-rect normalized to the original glyph cell `[x0, y0, x1, y1]`
     /// so transparent margin texels are never rasterised or discarded on the GPU.
     pub trim: [f32; 4],
-    /// Pictures are staged in the order of their serials.
+    /// The pictures of a page are staged in the order of their serials.
     pub serial: u64,
 }
 
@@ -413,15 +442,77 @@ impl Slot {
     }
 }
 
-struct Page {
-    texture: Option<TextureId>,
-    /// The shelf being filled: its top and height, and how much of it is taken.
+/// A row of pictures on a page: its top and height, and how much of its width is taken.
+struct Shelf {
     top: u32,
     height: u32,
     taken: u32,
+}
+
+struct Page {
+    texture: Option<TextureId>,
+    shelves: Vec<Shelf>,
+    /// The first of its pictures that cannot be sampled yet, by serial (`u64::MAX`: all
+    /// can).
+    waiting: u64,
     /// True while every glyph texel uploaded to this page has strictly binary alpha
     /// (`0` or `255`), allowing opaque sign/nametag passes to use `Blend::Opaque`.
     binary_alpha: bool,
+}
+
+impl Page {
+    fn new() -> Page {
+        Page {
+            texture: None,
+            shelves: Vec::new(),
+            waiting: u64::MAX,
+            binary_alpha: true,
+        }
+    }
+
+    /// The place of a picture `w` wide and `h` high: on the lowest shelf that holds it. One
+    /// much too high is taken only once there is no room for a new shelf, so that low and
+    /// high glyphs in turn fill shelves of their own.
+    fn room(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        let end = self.shelves.last().map_or(0, |s| s.top + s.height);
+        let new = end + h <= PAGE;
+        let fits = (self.shelves.iter_mut())
+            .filter(|s| h <= s.height && s.taken + w <= PAGE)
+            .min_by_key(|s| s.height)
+            .filter(|s| !new || s.height <= h + (h / 4).max(2));
+        if let Some(s) = fits {
+            let x = s.taken;
+            s.taken += w;
+            return Some((x, s.top));
+        }
+        new.then(|| {
+            self.shelves.push(Shelf {
+                top: end,
+                height: h,
+                taken: w,
+            });
+            (0, end)
+        })
+    }
+}
+
+/// An empty page's texture, shown from the next frame recorded on. Its slot is taken
+/// before its texels are made: in a full table asking again costs next to nothing.
+#[track_caller]
+pub(crate) fn blank_page(
+    textures: &mut TextureTable,
+    uploads: &mut UploadRing,
+) -> Option<TextureId> {
+    let id = textures.create(TextureDesc::rgba8(PAGE, PAGE)).ok()?;
+    let empty = vec![0; (PAGE * PAGE * 4) as usize];
+    if textures
+        .upload(uploads, id, &[&empty], Arrival::NextFrame)
+        .is_err()
+    {
+        textures.destroy(id);
+        return None;
+    }
+    Some(id)
 }
 
 struct Pending {
@@ -439,8 +530,7 @@ pub(crate) struct GlyphPages {
     slots: HashMap<Ink, Option<Slot>>,
     pending: VecDeque<Pending>,
     serial: u64,
-    /// Every picture up to these has been staged, and can be sampled.
-    staged: u64,
+    /// Every picture up to this one can be sampled, whatever its page.
     ready: u64,
 }
 
@@ -461,29 +551,17 @@ impl GlyphPages {
             return None;
         }
         for (i, p) in self.pages.iter_mut().enumerate() {
-            if h > p.height || p.taken + w > PAGE {
-                // A new shelf, under the last.
-                let top = p.top + p.height;
-                if top + h > PAGE {
-                    continue;
-                }
-                (p.top, p.height, p.taken) = (top, h, 0);
+            if let Some((x, y)) = p.room(w, h) {
+                return Some((i, x, y));
             }
-            let x = p.taken;
-            p.taken += w;
-            return Some((i, x, p.top));
         }
         if self.pages.len() == MAX_PAGES {
             return None;
         }
-        self.pages.push(Page {
-            texture: None,
-            top: 0,
-            height: h,
-            taken: w,
-            binary_alpha: true,
-        });
-        Some((self.pages.len() - 1, 0, 0))
+        let mut page = Page::new();
+        let at = page.room(w, h);
+        self.pages.push(page);
+        at.map(|(x, y)| (self.pages.len() - 1, x, y))
     }
 
     fn slot(&mut self, ink: Ink, font: &Font) -> Option<Slot> {
@@ -510,18 +588,21 @@ impl GlyphPages {
                 } else {
                     match font.texels(c) {
                         Some(i) if i.width < PAGE && i.height < PAGE => {
-                            let rgba = i.to_rgba8();
+                            let mut rgba = i.to_rgba8();
                             let (ow, oh) = (i.width, i.height);
                             let (mut min_x, mut min_y, mut max_x, mut max_y) = (ow, oh, 0u32, 0u32);
                             let mut binary = true;
                             for y in 0..oh {
                                 let row = (y * ow) as usize;
                                 for x in 0..ow {
-                                    // Match the 0.1 alpha discard threshold (26/255) of
-                                    // `gui_uniform.frag` and `sign_text.frag`.
-                                    let a = rgba[(row + x as usize) * 4 + 3];
-                                    if a >= 26 {
-                                        if a != 255 {
+                                    // The game's text leaves out what covers less than a
+                                    // tenth (`text.fsh`). `gui_uniform.frag` draws all
+                                    // that is not wholly clear, so it is made clear here.
+                                    let a = &mut rgba[(row + x as usize) * 4 + 3];
+                                    if *a < 26 {
+                                        *a = 0;
+                                    } else {
+                                        if *a != 255 {
                                             binary = false;
                                         }
                                         min_x = min_x.min(x);
@@ -576,8 +657,10 @@ impl GlyphPages {
             .then(|| self.room(width, height))
             .flatten()
             .map(|(page, x, y)| {
-                self.pages[page].binary_alpha &= binary;
                 self.serial += 1;
+                let p = &mut self.pages[page];
+                p.binary_alpha &= binary;
+                p.waiting = p.waiting.min(self.serial);
                 self.pending.push_back(Pending {
                     serial: self.serial,
                     page,
@@ -627,39 +710,68 @@ impl GlyphPages {
     /// Makes the pages and stages the pictures that wait for it: before the frame's
     /// `UploadRing::record`.
     pub fn stage(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {
-        // What was staged a frame ago has arrived.
-        self.ready = self.staged;
+        self.note_arrived();
         for page in &mut self.pages {
             if page.texture.is_none() {
-                let empty = vec![0; (PAGE * PAGE * 4) as usize];
-                page.texture = textures
-                    .create_with(
-                        uploads,
-                        TextureDesc::rgba8(PAGE, PAGE),
-                        &[&empty],
-                        Arrival::NextFrame,
-                    )
-                    .ok();
+                page.texture = blank_page(textures, uploads);
+                if page.texture.is_none() {
+                    break;
+                }
             }
         }
-        while let Some(first) = self.pending.front() {
-            let page = first.page;
-            let Some(texture) = self.pages[page].texture.filter(|t| textures.is_ready(*t)) else {
-                break;
+        self.send(|texture, run| textures.update(uploads, texture, run));
+    }
+
+    /// What was staged a frame ago has arrived: all but what still waits.
+    fn note_arrived(&mut self) {
+        if self.ready == self.serial {
+            return;
+        }
+        self.ready = (self.pending.front()).map_or(self.serial, |p| p.serial - 1);
+        for page in &mut self.pages {
+            page.waiting = u64::MAX;
+        }
+        for p in self.pending.iter().rev() {
+            self.pages[p.page].waiting = p.serial;
+        }
+    }
+
+    /// Stages what waits, page by page: one that has no texture (the table is full) or
+    /// cannot take its pictures yet holds up no other.
+    fn send(
+        &mut self,
+        mut stage: impl FnMut(TextureId, &[(ImageRegion, &[u8])]) -> Result<(), UploadError>,
+    ) {
+        if self.pending.is_empty() {
+            return;
+        }
+        for (i, page) in self.pages.iter().enumerate() {
+            let Some(texture) = page.texture else {
+                continue;
             };
-            let run: Vec<(ImageRegion, &[u8])> = self
-                .pending
-                .iter()
-                .take_while(|p| p.page == page)
-                .take(STAGED_AT_ONCE)
-                .map(|p| (p.region, p.texels.as_slice()))
-                .collect();
-            let count = run.len();
-            if textures.update(uploads, texture, &run).is_err() {
-                break;
+            loop {
+                let run: Vec<(ImageRegion, &[u8])> = self
+                    .pending
+                    .iter()
+                    .filter(|p| p.page == i)
+                    .take(STAGED_AT_ONCE)
+                    .map(|p| (p.region, p.texels.as_slice()))
+                    .collect();
+                if run.is_empty() {
+                    break;
+                }
+                match stage(texture, &run) {
+                    Ok(()) => {}
+                    Err(UploadError::Full) => return,
+                    Err(_) => break,
+                }
+                let mut left = run.len();
+                self.pending.retain(|p| {
+                    let staged = p.page == i && left > 0;
+                    left -= usize::from(staged);
+                    !staged
+                });
             }
-            self.staged = self.pending[count - 1].serial;
-            self.pending.drain(..count);
         }
     }
 
@@ -667,13 +779,7 @@ impl GlyphPages {
     #[cfg(test)]
     pub fn with_a_page() -> GlyphPages {
         GlyphPages {
-            pages: vec![Page {
-                texture: None,
-                top: 0,
-                height: 0,
-                taken: 0,
-                binary_alpha: true,
-            }],
+            pages: vec![Page::new()],
             ..GlyphPages::default()
         }
     }
@@ -681,14 +787,18 @@ impl GlyphPages {
     /// A glyph's picture for a GUI's quad: its page's texture, UV rect, and tight
     /// normalized ink trim `[x0, y0, x1, y1]` once it can be sampled.
     pub fn picture(&mut self, ink: Ink, font: &Font) -> Option<(u32, [f32; 4], [f32; 4])> {
-        let slot = self.slot(ink, font).filter(|s| self.arrived(s.serial))?;
+        let slot = self
+            .slot(ink, font)
+            .filter(|s| self.arrived(Needs::of(s)))?;
         let texture = self.pages.get(slot.page)?.texture?.index();
         Some((texture, slot.uv(), slot.trim))
     }
 
-    /// Whether the pictures up to `serial` can be sampled.
-    pub fn arrived(&self, serial: u64) -> bool {
-        serial <= self.ready
+    /// Whether the pictures a text needs can be sampled.
+    pub fn arrived(&self, needs: Needs) -> bool {
+        needs.newest <= self.ready
+            || (self.pages.iter().enumerate())
+                .all(|(i, p)| needs.pages & 1 << i == 0 || needs.newest < p.waiting)
     }
 
     /// Whether the page owning `tex` contains only binary-alpha (`0` or `255`) texels.
@@ -1119,6 +1229,90 @@ mod tests {
         assert_eq!(records(&[q], &mut pages, &f, true).0.len(), 1);
     }
 
+    /// A page the full texture table has no slot for: text of other pages is drawn, also
+    /// what was first seen after it, and its own once it has its texture.
+    #[test]
+    fn a_page_without_a_texture_holds_up_no_other() {
+        let mut pages = GlyphPages::default();
+        let put = |pages: &mut GlyphPages, side: u32| {
+            let texels = vec![255; (side * side * 4) as usize];
+            let whole = [0.0, 0.0, 1.0, 1.0];
+            pages.keep((side, side), texels, whole, true).unwrap()
+        };
+        let first = put(&mut pages, 8);
+        pages.pages[0].texture = Some(TextureId::MISSING);
+        // Too high for what is left of the first page, and it is the first to wait.
+        let big = put(&mut pages, 505);
+        let small = put(&mut pages, 8);
+        assert_eq!([first.page, big.page, small.page], [0, 1, 0]);
+        let frame = |pages: &mut GlyphPages| {
+            let mut staged = 0;
+            pages.note_arrived();
+            pages.send(|_, run| {
+                staged += run.len();
+                Ok(())
+            });
+            staged
+        };
+        assert_eq!(frame(&mut pages), 2);
+        let all = [first, big, small].map(|s| Needs::of(&s));
+        let arrived = |pages: &GlyphPages| all.map(|n| pages.arrived(n));
+        assert_eq!(arrived(&pages), [false; 3]);
+        assert_eq!(frame(&mut pages), 0);
+        assert_eq!(arrived(&pages), [true, false, true]);
+        assert!(!pages.arrived(all[1].and(all[2])));
+        // One first seen meanwhile waits for its own picture alone.
+        let new = Needs::of(&put(&mut pages, 8));
+        assert!(!pages.arrived(new) && pages.arrived(all[2]));
+        frame(&mut pages);
+        frame(&mut pages);
+        assert!(pages.arrived(new) && !pages.arrived(all[1]));
+        pages.pages[1].texture = Some(TextureId::MISSING);
+        assert_eq!(frame(&mut pages), 1);
+        frame(&mut pages);
+        assert_eq!(arrived(&pages), [true; 3]);
+        assert_eq!(pages.ready, pages.serial);
+    }
+
+    /// A page that cannot take its pictures yet holds up no other; a full ring ends the
+    /// frame's staging, and nothing is lost.
+    #[test]
+    fn what_is_refused_is_staged_later() {
+        let mut pages = GlyphPages::default();
+        for side in [505, 505, 505] {
+            pages.keep((side, side), Vec::new(), [0.0; 4], true);
+        }
+        for p in &mut pages.pages {
+            p.texture = Some(TextureId::MISSING);
+        }
+        let mut asked = 0;
+        pages.send(|_, _| {
+            asked += 1;
+            if asked == 1 {
+                Err(UploadError::NotReady)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!((asked, pages.pending.len()), (3, 1));
+        pages.send(|_, _| Err(UploadError::Full));
+        assert_eq!(pages.pending.len(), 1);
+    }
+
+    /// Low glyphs between high ones: each kind fills shelves of its own.
+    #[test]
+    fn low_and_high_glyphs_in_turn_fill_the_page() {
+        let mut pages = GlyphPages::default();
+        let area: u32 = (0..3000u32)
+            .map(|i| {
+                let (w, h) = if i % 2 == 0 { (5, 7) } else { (15, 15) };
+                pages.room(w, h).unwrap();
+                (w + 1) * (h + 1)
+            })
+            .sum();
+        assert_eq!(pages.pages.len() as u32, area.div_ceil(PAGE * PAGE));
+    }
+
     #[test]
     fn styles_thicken_slant_and_underline() {
         let s = |json: serde_json::Value| SignText {
@@ -1284,6 +1478,44 @@ mod tests {
         assert_eq!(width(&gone, &font), Glyph::MISSING.advance);
     }
 
+    /// What the game's text shader leaves out (under a tenth covered) is clear on the page:
+    /// a page of otherwise whole texels is drawn without blending, where it would show as
+    /// solid.
+    #[test]
+    fn the_faint_edge_of_a_glyph_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("ruthenium-faint-font-{}", std::process::id()));
+        let put = |path: &str, bytes: &[u8]| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let mut image = ruthenium_assets::image::Image::new(8, 8);
+        image.pixels.fill(u32::MAX);
+        image.pixels[9] = 25 << 24 | 0xFF_FFFF;
+        put(
+            "pack.mcmeta",
+            br#"{"pack":{"description":"","min_format":97,"max_format":97}}"#,
+        );
+        put("assets/minecraft/textures/faint.png", &image.encode_png());
+        put(
+            "assets/minecraft/font/default.json",
+            br#"{"providers":[{"type":"bitmap","file":"faint.png","ascent":7,"chars":["m"]}]}"#,
+        );
+        let pack = ruthenium_assets::Pack::open(&dir).unwrap();
+        let font = Font::load_all(
+            &ruthenium_assets::Resources::new(vec![pack]),
+            ruthenium_assets::font::FontOptions::default(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut pages = GlyphPages::default();
+        pages.slot(Ink::Char('m'), &font).unwrap();
+        assert!(pages.pages[0].binary_alpha);
+        let alphas: Vec<u8> =
+            (pages.pending[0].texels.iter().skip(3).step_by(4).copied()).collect();
+        assert_eq!(alphas.iter().filter(|a| **a == 255).count(), 63);
+        assert_eq!(alphas[9], 0);
+    }
+
     #[test]
     fn every_glyph_of_a_page_has_its_own_texels() {
         let mut pages = GlyphPages::default();
@@ -1319,8 +1551,12 @@ mod tests {
             ink: Ink::Char('a'),
             around: 8.0,
         };
-        let (r, newest) = records(&[q, q], &mut pages, &f, false);
-        assert_eq!((r.len(), newest), (2, 1));
+        let (r, needs) = records(&[q, q], &mut pages, &f, false);
+        let one = Needs {
+            pages: 1,
+            newest: 1,
+        };
+        assert_eq!((r.len(), needs), (2, one));
         for (i, v) in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
             .into_iter()
             .enumerate()
@@ -1341,6 +1577,6 @@ mod tests {
             next(&mut pages, c);
         }
         assert_eq!(next(&mut pages, 'c'), 9 << 16);
-        assert!(!pages.arrived(newest));
+        assert!(!pages.arrived(needs));
     }
 }

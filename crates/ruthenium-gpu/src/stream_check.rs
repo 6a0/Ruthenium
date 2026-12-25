@@ -1069,7 +1069,9 @@ impl StreamCheck {
                 // Under the gameplay budget's time-derived ceiling.
                 ring.pace(self.last_step.elapsed(), None, None);
                 self.report.paced_frames += 1;
-                if stream.progress().submitted == 0 || self.waited < 6 {
+                // Before long frames, which get more of the budget, have sent all of it.
+                let submitted = stream.progress().submitted;
+                if submitted == 0 || (self.waited < 6 && submitted < total / 2) {
                     self.wait("the replacement's first submissions");
                     return Ok(());
                 }

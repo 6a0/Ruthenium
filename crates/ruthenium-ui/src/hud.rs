@@ -19,6 +19,7 @@ mod chat_hits;
 mod chat_hits_golden;
 mod container;
 mod crosshair;
+pub mod debug_screen;
 pub mod dialog;
 mod extras;
 mod game_mode_switcher;
@@ -56,15 +57,15 @@ pub use self::game_mode_switcher::{
 };
 pub use self::hit_marker::{
     HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerShape,
-    HitMarkerStyle, hit_marker_units,
+    HitMarkerStyle, hit_marker_shows, hit_marker_units,
 };
 pub use self::parts::{
     ActionBarPart, BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace,
     PartsOff, PartsShown, SidebarPart, TitlePart, VanillaParts,
 };
-pub use self::saturation::{SaturationRim, SaturationStyle};
+pub use self::saturation::{SaturationRim, SaturationStyle, saturation_flashes};
 use self::text::Words;
-pub use self::text::{HudFace, HudMemory, HudText, TextLine};
+pub use self::text::{HudFace, HudMemory, HudText, TextLine, overlay_holds, title_holds};
 use crate::draw::{DrawList, SpriteInfo, Sprites};
 
 const WHITE: u32 = 0xFFFF_FFFF;
@@ -605,6 +606,16 @@ impl HudHealth {
     }
 }
 
+/// Whose stack an item's definition is told it draws (`GuiGraphicsExtractor.item`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudItemOwner {
+    Player,
+    /// The player's, on the cursor.
+    Cursor,
+    /// Nobody's: a picture of an item (`fakeItem`).
+    Nobody,
+}
+
 /// An item of the hotbar: which of the record's slots, and where its 16 by 16 units are.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudItem {
@@ -614,9 +625,9 @@ pub struct HudItem {
     /// A stack that just grew is squeezed sideways and stretched upwards about the
     /// middle of its lower part, `(x + 8, y + 12)`: the two factors.
     pub squeeze: Option<[f32; 2]>,
-    /// How much nearer than the others it is drawn, in GUI units (a stack on the
-    /// cursor over the slots').
+    /// How much nearer than the others it is drawn, in GUI units.
     pub z: f32,
+    pub owner: HudItemOwner,
 }
 
 /// What a frame's HUD is laid out from.
@@ -1097,6 +1108,7 @@ impl HudLayout {
             y,
             squeeze,
             z: 0.0,
+            owner: HudItemOwner::Player,
         });
         if let Some((width, colour)) = item_bar(stack) {
             self.over.fill(x + 2, y + 13, x + 15, y + 15, BLACK);

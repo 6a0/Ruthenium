@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -14,7 +17,9 @@ jobs:
     name: No Mojang content
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo xtask check-content
 
@@ -23,8 +28,9 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Check Signed-off-by on every commit
         run: |
@@ -38,24 +44,32 @@ jobs:
           exit $fail
 
   fmt:
-    name: rustfmt
+    name: rustfmt, Cargo.lock
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      # Release builds are made with --locked. The other jobs aren't, and would bring a
+      # Cargo.lock that is behind up to date without a word.
+      - name: Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo fmt --all --check
 
   exporters:
     name: Exporter bundle and generated tables
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4.9.1
         with:
           distribution: temurin
           java-version: '25'
@@ -67,6 +81,8 @@ jobs:
       - run: cargo xtask codegen --deps cache/compile-deps --check
       # Fails if the bundle holds any class outside dev/ruthenium/.
       - run: cargo xtask exporters --deps cache/compile-deps
+      # Fails if a crate that goes into a release has no licence text.
+      - run: cargo xtask licences
       # The bundle in the executable, as release builds carry it.
       - run: cargo clippy -p ruthenium-prepare --all-targets --features bundled-exporters
       - run: cargo test -p ruthenium-prepare --features bundled-exporters
@@ -74,20 +90,25 @@ jobs:
       # compile against the game and the pinned Fabric jars.
       - run: cargo xtask build-mod bench
       - run: cargo xtask build-mod trace
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
-          name: ruthenium-exporters
-          path: target/java/ruthenium-exporters.jar
+          # What release builds carry. Unpacked in target/.
+          name: bundled-files
+          path: |
+            target/java/ruthenium-exporters.jar
+            target/licences
           if-no-files-found: error
 
   shaders:
     name: Shaders (pinned glslc)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       # Only the glslc binary from the pinned Vulkan SDK (Apache-2.0), not the SDK.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v4.3.0
         with:
           path: cache/glslc
           key: glslc-${{ hashFiles('xtask/src/shaders.rs') }}
@@ -110,10 +131,12 @@ jobs:
           - { os: windows-11-arm, arch: aarch64 }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       # Microsoft's OpenJDK build, as in Mojang's own Java runtime.
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4.9.1
         with:
           distribution: microsoft
           java-version: '25'
@@ -140,12 +163,17 @@ jobs:
       # SDL3 is built from source and linked statically: always on Windows and
       # macOS, and on Linux through this feature (Ubuntu 24.04 has no libsdl3-dev).
       FEATURES: ${{ startsWith(matrix.os, 'ubuntu') && '--features ruthenium/sdl-static' || '' }}
+      # RUSTFLAGS replaces .cargo/config.toml's: the C runtime linked in on Windows, as in
+      # the builds that are released (and as SDL is built, whatever this says).
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: SDL3 build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -169,9 +197,11 @@ jobs:
     name: Renderer fixtures (lavapipe)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: SDL3 build dependencies, lavapipe and a virtual display
         run: |
           sudo apt-get update
@@ -184,7 +214,7 @@ jobs:
       - run: >
           xvfb-run -a -s "-screen 0 1920x1080x24"
           cargo xtask fixtures --features ruthenium/sdl-static --gpu llvmpipe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         if: always()
         with:
           name: fixtures-lavapipe
@@ -200,18 +230,20 @@ jobs:
     continue-on-error: true
     needs: exporters
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4.4.0
         with:
-          name: ruthenium-exporters
-          path: target/java
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: bundled-files
+          path: target
       - run: cargo xtask bundle
       # The first launch compiles every pipeline, about 12 s on this runner's GPU; the
       # default 6 s would end the run before a frame is checked.
       - run: cargo xtask fixtures --seconds 25 --bin target/bundle/Ruthenium.app/Contents/MacOS/ruthenium
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         if: always()
         with:
           name: fixtures-macos
@@ -223,9 +255,11 @@ jobs:
     runs-on: ubuntu-24.04
     needs: exporters
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: SDL3 build dependencies
         run: |
           sudo apt-get update
@@ -234,10 +268,10 @@ jobs:
             libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
             libegl1-mesa-dev libdrm-dev libgbm-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev \
             libasound2-dev
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4.3.0
         with:
-          name: ruthenium-exporters
-          path: target/java
+          name: bundled-files
+          path: target
       - run: cargo build --release -p ruthenium --features ruthenium/sdl-static,ruthenium/self-install
       - name: Check the binary for the dev-offline marker
         run: |
@@ -250,5 +284,11 @@ jobs:
         run: |
           if ! grep -q -a dev/ruthenium/exporters/Main.class target/release/ruthenium; then
             echo "::error::the release binary has no exporter bundle"
+            exit 1
+          fi
+      - name: Check the binary for the licences
+        run: |
+          if ! target/release/ruthenium licences | grep -c 'SIL OPEN FONT LICENSE'; then
+            echo "::error::the release binary doesn't carry the licences"
             exit 1
           fi

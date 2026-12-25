@@ -23,7 +23,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use rustybuzz::Face;
+use harfrust::font::Variation;
+use harfrust::font::glyph::GlyphSourceOrder;
+use harfrust::{Font as Face, GlyphId, Tag};
+use read_fonts::tables::cmap::{Cmap, PlatformId};
+use read_fonts::{FontData, FontRead};
 use ruthenium_assets::Font;
 use ruthenium_assets::map::MappedFile;
 
@@ -284,7 +288,7 @@ impl Chain {
 
 struct File {
     path: PathBuf,
-    face: OnceLock<Option<Face<'static>>>,
+    face: OnceLock<Option<Face>>,
     /// The file's `cmap` table, read on its own.
     cmap: OnceLock<Option<Vec<u8>>>,
 }
@@ -347,33 +351,37 @@ impl File {
             return face.as_ref().is_some_and(|f| has_outline(f, c));
         }
         self.cmap()
-            .and_then(rustybuzz::ttf_parser::cmap::Table::parse)
-            .is_some_and(|t| {
-                t.subtables
-                    .into_iter()
-                    .any(|s| s.is_unicode() && s.glyph_index(u32::from(c)).is_some())
+            .and_then(|bytes| Cmap::read(FontData::new(bytes)).ok())
+            .and_then(|cmap| {
+                // The subtable the whole face takes its characters from.
+                let (_, record, subtable) = cmap.best_subtable()?;
+                let unicode = match record.platform_id() {
+                    PlatformId::Unicode => true,
+                    PlatformId::Windows => matches!(record.encoding_id(), 1 | 10),
+                    _ => false,
+                };
+                unicode.then(|| subtable.map_codepoint(c)).flatten()
             })
+            .is_some_and(|g| g != GlyphId::NOTDEF)
     }
 
     /// The face, mapped and parsed the first time; kept for the rest of the run.
-    fn face(&self) -> Option<&Face<'static>> {
+    fn face(&self) -> Option<&Face> {
         self.face
             .get_or_init(|| {
                 // Faces borrow their bytes; a font, once mapped, stays mapped as long as
                 // the game runs.
                 let bytes = MappedFile::open_for_good(&self.path).ok()?;
-                let Some(mut face) = Face::from_slice(bytes, 0) else {
+                let Some(face) = Face::new(bytes, 0) else {
                     eprintln!("[ui] couldn't read the font {}", self.path.display());
                     return None;
                 };
                 // A variable font's default may be its lightest: take the regular weight.
-                if face.is_variable() {
-                    face.set_variations(&[rustybuzz::Variation {
-                        tag: rustybuzz::ttf_parser::Tag::from_bytes(b"wght"),
-                        value: 400.0,
-                    }]);
+                if face.axes().is_empty() {
+                    return Some(face);
                 }
-                Some(face)
+                let regular = Variation::new(Tag::new(b"wght"), 400.0);
+                Some(face.instance_builder().variations([regular]).build())
             })
             .as_ref()
     }
@@ -557,7 +565,7 @@ impl SystemFonts {
     }
 
     /// The file `i`'s face (see [`FaceId::System`](super::FaceId::System)).
-    pub(crate) fn face(&self, file: u16) -> Option<&Face<'static>> {
+    pub(crate) fn face(&self, file: u16) -> Option<&Face> {
         self.files.get(usize::from(file))?.face()
     }
 
@@ -602,9 +610,25 @@ fn private_use(c: char) -> bool {
 }
 
 /// Whether `face` draws `c` with an outline (a blank glyph counts for spaces).
-pub(crate) fn has_outline(face: &Face<'_>, c: char) -> bool {
-    face.glyph_index(c)
-        .is_some_and(|g| c.is_whitespace() || face.glyph_bounding_box(g).is_some())
+pub(crate) fn has_outline(face: &Face, c: char) -> bool {
+    glyph_index(face, c).is_some_and(|g| c.is_whitespace() || has_ink(face, g))
+}
+
+/// `face`'s glyph for `c`, if its characters are Unicode's.
+pub(crate) fn glyph_index(face: &Face, c: char) -> Option<GlyphId> {
+    let map = face.charmap();
+    if map.unicode_is_symbol() || map.unicode_is_mac_roman() {
+        return None;
+    }
+    map.map_unicode(c)
+}
+
+/// Whether a glyph has an outline (not a bitmap, nor colour layers) with anything in it.
+pub(crate) fn has_ink(face: &Face, glyph: GlyphId) -> bool {
+    face.glyph_metrics()
+        .with_extents_source_order(GlyphSourceOrder::BASE_OUTLINES)
+        .extents(glyph)
+        .is_some_and(|e| e.width > 0.0 || e.height > 0.0)
 }
 
 #[cfg(test)]
@@ -652,7 +676,7 @@ mod tests {
         assert!(!private_use('a') && !private_use('\u{F900}') && !private_use('\u{EFFFF}'));
         // A glyph without an outline doesn't count, unless the character is a space.
         let face = whole.face().unwrap();
-        assert!(face.glyph_index('\u{200B}').is_some());
+        assert!(glyph_index(face, '\u{200B}').is_some());
         assert!(!has_outline(face, '\u{200B}') && has_outline(face, ' '));
     }
 

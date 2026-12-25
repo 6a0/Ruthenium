@@ -14,6 +14,7 @@ use ruthenium_protocol::item::{
     BlockPredicate, Component, ComponentPatch, Holder, HolderSet, ItemStack, TrimPart,
 };
 use ruthenium_protocol::nbt::{Compound, Tag};
+use ruthenium_protocol::wire::{Reader, WireError};
 
 use crate::transform::TransformerRef;
 
@@ -564,8 +565,15 @@ pub struct Components {
     pub item_name: Option<Arc<Tag>>,
     /// `rarity`'s id: common, uncommon, rare or epic.
     pub rarity: u8,
-    /// `lodestone_tracker`.
+    /// `lodestone_tracker`, and where the lodestone is, if it still is: its dimension
+    /// and position.
     pub lodestone: bool,
+    pub lodestone_at: Option<GlobalPos>,
+    /// `custom_model_data`.
+    pub custom_model_data: Option<Arc<CustomModelData>>,
+    /// The mean of `firework_explosion`'s colours (`Firework.calculate`), 0xRRGGBB, if
+    /// it has any.
+    pub firework_color: Option<u32>,
     /// `potion_contents`, and what they are called in a potion's name (`swiftness`).
     pub potion_name: Option<Arc<str>>,
     /// `written_book_content`'s title.
@@ -592,6 +600,86 @@ pub struct Components {
     /// (`BundleContents.selectedItem`), which no packet carries: a copy keeps it, a stack
     /// from the server has none ([`crate::menu::bundle`]).
     pub bundle_selected: Option<i32>,
+    /// That stack, as it is drawn in the open bundle (`BundleItem.getSelectedItem`).
+    pub bundle_item: Option<Arc<Stack>>,
+    /// `BundleItem.getFullnessDisplay`: what its bundle's stacks weigh, 1 for a full one.
+    pub bundle_fullness: f32,
+}
+
+/// A block's place in a dimension (`GlobalPos`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalPos {
+    /// `minecraft:overworld`.
+    pub dimension: Arc<str>,
+    pub at: [i32; 3],
+}
+
+/// `custom_model_data` (`CustomModelData`): what a stack tells its item definition.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CustomModelData {
+    pub floats: Vec<f32>,
+    pub flags: Vec<bool>,
+    pub strings: Vec<String>,
+    pub colors: Vec<i32>,
+}
+
+impl CustomModelData {
+    /// From the component's bytes.
+    fn read(data: &[u8]) -> Result<CustomModelData, WireError> {
+        fn list<'a, T>(
+            r: &mut Reader<'a>,
+            read: impl Fn(&mut Reader<'a>) -> Result<T, WireError>,
+        ) -> Result<Vec<T>, WireError> {
+            let n = r.count(usize::MAX)?;
+            (0..n).map(|_| read(r)).collect()
+        }
+        let r = &mut Reader::new(data);
+        Ok(CustomModelData {
+            floats: list(r, |r| r.f32())?,
+            flags: list(r, |r| r.bool())?,
+            strings: list(r, |r| r.string(32767).map(str::to_owned))?,
+            colors: list(r, |r| r.i32())?,
+        })
+    }
+}
+
+/// The bytes of a component that is kept as it was sent.
+fn raw(c: &Component) -> Option<&[u8]> {
+    match c {
+        Component::Other { data, .. } => Some(data),
+        _ => None,
+    }
+}
+
+/// Where a `lodestone_tracker`'s bytes say its lodestone is.
+fn lodestone_at(data: &[u8]) -> Result<Option<GlobalPos>, WireError> {
+    let r = &mut Reader::new(data);
+    if !r.bool()? {
+        return Ok(None);
+    }
+    Ok(Some(GlobalPos {
+        dimension: r.identifier()?.into(),
+        at: ruthenium_protocol::packets::play::unpack_block_pos(r.i64()?),
+    }))
+}
+
+/// The mean of the colours of a `firework_explosion`, by its bytes
+/// (`Firework.calculate`): each channel's, rounded down.
+fn firework_color(data: &[u8]) -> Result<Option<u32>, WireError> {
+    let r = &mut Reader::new(data);
+    let _shape = r.varint()?;
+    let n = r.count(usize::MAX)?;
+    let mut sum = [0u64; 3];
+    for _ in 0..n {
+        let rgb = r.i32()?;
+        for (sum, shift) in sum.iter_mut().zip([16, 8, 0]) {
+            *sum += u64::from((rgb >> shift) as u8);
+        }
+    }
+    Ok((n > 0).then(|| {
+        sum.iter()
+            .fold(0, |rgb, s| rgb << 8 | (s / n as u64) as u32)
+    }))
 }
 
 /// What the registered potion `id` is called in names (`Potion.name`): longer and
@@ -774,7 +862,12 @@ impl Components {
                 Some(Kind::CustomName) => self.custom_name = None,
                 Some(Kind::ItemName) => self.item_name = None,
                 Some(Kind::Rarity) => self.rarity = 0,
-                Some(Kind::LodestoneTracker) => self.lodestone = false,
+                Some(Kind::LodestoneTracker) => {
+                    self.lodestone = false;
+                    self.lodestone_at = None;
+                }
+                Some(Kind::CustomModelData) => self.custom_model_data = None,
+                Some(Kind::FireworkExplosion) => self.firework_color = None,
                 Some(Kind::WrittenBookContent) => self.book_title = None,
                 Some(Kind::WritableBookContent) => self.writable_book = false,
                 Some(Kind::BaseColor) => self.base_color = None,
@@ -1005,7 +1098,18 @@ impl Components {
                 Some(Kind::BrewingFuel) => self.brewing_fuel = true,
                 Some(Kind::Enchantable) => self.enchantable = true,
                 Some(Kind::JukeboxPlayable) => self.jukebox_playable = true,
-                Some(Kind::LodestoneTracker) => self.lodestone = true,
+                Some(Kind::LodestoneTracker) => {
+                    self.lodestone = true;
+                    self.lodestone_at = raw(c).and_then(|d| lodestone_at(d).ok().flatten());
+                }
+                Some(Kind::CustomModelData) => {
+                    self.custom_model_data = raw(c)
+                        .and_then(|d| CustomModelData::read(d).ok())
+                        .map(Arc::new);
+                }
+                Some(Kind::FireworkExplosion) => {
+                    self.firework_color = raw(c).and_then(|d| firework_color(d).ok().flatten());
+                }
                 Some(Kind::CustomName) => self.custom_name = text(c),
                 Some(Kind::ItemName) => self.item_name = text(c),
                 Some(Kind::Rarity) => {
@@ -1635,6 +1739,14 @@ impl Items {
 
     /// A stack from the server: a new object.
     pub fn stack(&self, s: &ItemStack) -> Stack {
+        let mut stack = self.stack_unweighed(s);
+        crate::tooltip::bundle::weigh(&mut stack, self);
+        stack
+    }
+
+    /// The same without [`Components::bundle_fullness`], for what a bundle's stacks are
+    /// weighed by.
+    pub(crate) fn stack_unweighed(&self, s: &ItemStack) -> Stack {
         if s.is_empty() {
             return Stack::empty();
         }
@@ -2178,6 +2290,51 @@ mod tests {
         );
         assert_eq!(colour(&given).as_deref(), Some("light_purple"));
         assert!(given.c.lodestone && !sword.c.lodestone);
+        assert_eq!(given.c.lodestone_at, None);
+        // What item definitions ask about: numbers, flags, texts and colours of its own,
+        // where its lodestone is, and a firework star's colours' mean.
+        let mut custom = vec![2];
+        custom.extend([1.5f32, -2.0].iter().flat_map(|f| f.to_be_bytes()));
+        custom.extend([1, 1, 1, 2]);
+        custom.extend(b"ab");
+        custom.push(1);
+        custom.extend(0x12_3456i32.to_be_bytes());
+        let mut lodestone = vec![1, 20];
+        lodestone.extend(b"minecraft:the_nether");
+        lodestone
+            .extend(ruthenium_protocol::packets::play::pack_block_pos([5, 70, -9]).to_be_bytes());
+        lodestone.push(1);
+        let mut star = vec![0, 2];
+        star.extend(
+            [0xFF_0003i32, 0x00_1004]
+                .iter()
+                .flat_map(|c| c.to_be_bytes()),
+        );
+        star.extend([0, 0, 0]);
+        let asked = with(
+            &items,
+            "minecraft:diamond_sword",
+            vec![
+                other(Kind::CustomModelData, custom),
+                other(Kind::LodestoneTracker, lodestone),
+                other(Kind::FireworkExplosion, star),
+            ],
+        );
+        assert_eq!(
+            asked.c.custom_model_data.as_deref(),
+            Some(&CustomModelData {
+                floats: vec![1.5, -2.0],
+                flags: vec![true],
+                strings: vec!["ab".into()],
+                colors: vec![0x12_3456],
+            })
+        );
+        let at = asked.c.lodestone_at.as_ref().unwrap();
+        assert_eq!(
+            (&*at.dimension, at.at),
+            ("minecraft:the_nether", [5, 70, -9])
+        );
+        assert_eq!(asked.c.firework_color, Some(0x7F_0803));
         let mut title = vec![5];
         title.extend(b"Title");
         let book = with(

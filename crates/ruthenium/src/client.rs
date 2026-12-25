@@ -202,9 +202,18 @@ pub struct Options {
     pub screenshot_resize: Option<(u32, u32)>,
     /// Texture-table slots to ask the GPU for (default: the GPU crate's).
     pub texture_slots: Option<u32>,
+    /// Development: the cells of a page of skins and capes that are used (default all
+    /// 64), so that a few skins take several pages.
+    pub skin_page_cells: Option<u32>,
     /// Make the texture table of this kind of descriptor set only (default: ordinary
     /// sets, update-after-bind when that gives a larger table).
     pub texture_table: Option<TextureTablePath>,
+    /// Record every image upload as copies no driver widens, or as it is (default: by
+    /// the driver).
+    pub split_image_copies: Option<bool>,
+    /// Whether the hotbar's unchanging items are shown from a picture of them (`None`:
+    /// by the driver).
+    pub hotbar_picture: Option<bool>,
     /// Development: fill, reload and read back the texture table every frame (run it
     /// under validation); a wrong slot fails the run.
     pub exercise_textures: bool,
@@ -317,6 +326,9 @@ pub struct Options {
     /// `--text-background`: Text Background Opacity, in percent, for everything (Text
     /// Background: Everywhere) for this run.
     pub text_background: Option<u32>,
+    /// `--debug-screen`: the debug screen up, with these entries (as the settings keep
+    /// them: a profile's name, or `fps=alwaysOn,...`).
+    pub debug_screen: Option<String>,
     /// Whether the frame's corners darken in the dark (the default).
     pub vignette: Option<bool>,
     /// Where sound goes: the device (the default), nowhere, or a WAV file.
@@ -422,7 +434,10 @@ impl Options {
             pretend_srgb: PretendSrgb::Never,
             screenshot_resize: None,
             texture_slots: None,
+            skin_page_cells: None,
             texture_table: None,
+            split_image_copies: None,
+            hotbar_picture: None,
             exercise_textures: false,
             exercise_colour: false,
             exercise_terrain: false,
@@ -471,6 +486,7 @@ impl Options {
             tooltip_details: None,
             gui_glint_speed: None,
             text_background: None,
+            debug_screen: None,
             vignette: None,
             sound: crate::sound::SoundMode::Device,
             game_menu: None,
@@ -754,7 +770,8 @@ impl Options {
                 }
                 "--texture-slots" => {
                     let v = value("a number of slots")?;
-                    let range = ruthenium_gpu::MIN_TEXTURE_SLOTS..=ruthenium_gpu::MAX_TEXTURE_SLOTS;
+                    let range =
+                        ruthenium_gpu::MIN_FIXED_TEXTURE_SLOTS..=ruthenium_gpu::MAX_TEXTURE_SLOTS;
                     o.texture_slots =
                         Some(v.parse().ok().filter(|n| range.contains(n)).ok_or(format!(
                             "--texture-slots: not {} to {}: {v}",
@@ -762,17 +779,45 @@ impl Options {
                             range.end()
                         ))?);
                 }
+                "--skin-page-cells" => {
+                    let v = value("a number of cells")?;
+                    o.skin_page_cells = Some(
+                        v.parse()
+                            .ok()
+                            .filter(|n| (1..=64).contains(n))
+                            .ok_or(format!("--skin-page-cells: not 1 to 64: {v}"))?,
+                    );
+                }
                 "--texture-table" => {
-                    let v = value("auto, ordinary or update-after-bind")?;
+                    let v = value("auto, ordinary, update-after-bind or fixed")?;
                     o.texture_table = match v.as_str() {
                         "auto" => None,
                         "ordinary" => Some(TextureTablePath::Ordinary),
                         "update-after-bind" => Some(TextureTablePath::UpdateAfterBind),
+                        "fixed" => Some(TextureTablePath::Fixed),
                         _ => {
                             return Err(format!(
-                                "--texture-table: not auto, ordinary or update-after-bind: {v}"
+                                "--texture-table: not auto, ordinary, update-after-bind or fixed: {v}"
                             ));
                         }
+                    };
+                }
+                "--image-copies" => {
+                    let v = value("auto, split or whole")?;
+                    o.split_image_copies = match v.as_str() {
+                        "auto" => None,
+                        "split" => Some(true),
+                        "whole" => Some(false),
+                        _ => return Err(format!("--image-copies: not auto, split or whole: {v}")),
+                    };
+                }
+                "--hotbar-picture" => {
+                    let v = value("auto, on or off")?;
+                    o.hotbar_picture = match v.as_str() {
+                        "auto" => None,
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => return Err(format!("--hotbar-picture: not auto, on or off: {v}")),
                     };
                 }
                 "--exercise-textures" => o.exercise_textures = true,
@@ -936,6 +981,9 @@ impl Options {
                     o.gui_glint_speed =
                         Some(percent.ok_or(format!("--glint-speed: not 0 to 100: {v}"))?);
                 }
+                "--debug-screen" => {
+                    o.debug_screen = Some(value("profile or entries")?);
+                }
                 "--text-background" => {
                     let v = value("percent from 0 to 100")?;
                     let percent = v.parse::<u32>().ok().filter(|p| *p <= 100);
@@ -1082,8 +1130,13 @@ fn pace_deadline(input: Instant, limiter: Option<Duration>, refresh_hz: Option<f
 
 pub fn run(opts: &Options, started: Instant) -> ExitCode {
     let mut update = None;
-    match run_inner(opts, started, &mut update) {
-        Ok(code) => {
+    // Whether the main loop had begun.
+    let mut running = false;
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_inner(opts, started, &mut update, &mut running)
+    }));
+    let stopped = match ended {
+        Ok(Ok(code)) => {
             // Restart to Update: now that the window and the threads are gone.
             if let Some(here) = update
                 && let Err(e) = crate::update::on_request(&here)
@@ -1091,21 +1144,65 @@ pub fn run(opts: &Options, started: Instant) -> ExitCode {
                 eprintln!("[ruthenium] couldn't start again: {e}");
                 return ExitCode::FAILURE;
             }
-            code
+            return code;
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             eprintln!("ruthenium: {e}");
             // (The window is gone by now: the dialog shows alone.)
             if let Some(c) = e.downcast_ref::<crate::cannot_draw::CannotDraw>() {
                 c.tell();
+                return ExitCode::FAILURE;
             }
-            ExitCode::FAILURE
+            crate::crash::Stopped::Error(e)
         }
+        // (The panic has been printed and written down.)
+        Err(_) => crate::crash::Stopped::Broke,
+    };
+    if !unattended(opts) {
+        stopped.tell(running);
+    }
+    ExitCode::FAILURE
+}
+
+/// Whether nobody may be there to close a dialog: a benchmark, a picture or a check.
+fn unattended(opts: &Options) -> bool {
+    opts.quit_after.is_some()
+        || opts.bench_out.is_some()
+        || opts.screenshot.is_some()
+        || opts.route.is_some()
+        || opts.exercise_reloads
+}
+
+/// The menu for as long as the main loop runs: however the loop ends (a graphics error, a
+/// panic), what the player has set is saved, and before anything of the GPU is taken
+/// down.
+struct SavedAtExit(Menu);
+
+impl Drop for SavedAtExit {
+    fn drop(&mut self) {
+        // (A panic in here while another unwinds would end the process.)
+        let save = std::panic::AssertUnwindSafe(|| self.0.save_at_exit());
+        let _ = std::panic::catch_unwind(save);
+    }
+}
+
+impl std::ops::Deref for SavedAtExit {
+    type Target = Menu;
+
+    fn deref(&self) -> &Menu {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SavedAtExit {
+    fn deref_mut(&mut self) -> &mut Menu {
+        &mut self.0
     }
 }
 
 /// Applies explicit command-line visual overrides on top of `game`.
 fn apply_cli_game_overrides(game: &mut GameOptions, opts: &Options) {
+    game.render_distance = opts.render_distance.unwrap_or(game.render_distance);
     game.vignette = opts.vignette.unwrap_or(game.vignette);
     game.entity_shadows = opts.entity_shadows.unwrap_or(game.entity_shadows);
     game.view_bobbing = opts.view_bobbing.unwrap_or(game.view_bobbing);
@@ -1266,6 +1363,7 @@ fn run_inner(
     opts: &Options,
     started: Instant,
     update: &mut Option<crate::update::Here>,
+    running: &mut bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     #[cfg(feature = "tracy")]
     profiling::tracy_client::Client::start();
@@ -1337,6 +1435,9 @@ fn run_inner(
     );
     // Benchmarks run on the defaults, and so do screenshots unless given a data folder.
     let kept = opts.bench_out.is_none() && (opts.screenshot.is_none() || opts.data_dir.is_some());
+    if let Some(d) = data_dir.as_ref().filter(|_| kept) {
+        crate::crash::set_data_dir(d);
+    }
     let mut settings = match &data_dir {
         Some(d) if kept => {
             let mut f = SettingsFile::load(SettingsFile::path_in(d));
@@ -1365,14 +1466,16 @@ fn run_inner(
     if let Some(v) = opts.tearing {
         settings.settings.tearing = v;
     }
-    if let Some(chunks) = opts.render_distance {
-        settings.settings.game.render_distance = chunks;
-    }
     if let Some(on) = opts.fullscreen {
         settings.settings.fullscreen = on;
     }
     if opts.overlay {
         settings.settings.frame_stats = true;
+    }
+    if let Some(saved) = &opts.debug_screen {
+        let entries = &mut settings.settings.debug_entries;
+        *entries = ruthenium_sim::debug_screen::DebugEntries::load(saved);
+        entries.set_overlay(true);
     }
     if let Some(percent) = opts.text_background {
         settings.settings.chat.background_everywhere = true;
@@ -1492,6 +1595,7 @@ fn run_inner(
     );
     joiner.set_sound(audio.handle());
     joiner.start_services_keys();
+    joiner.drawn = true;
     if let Some(code) = &opts.language {
         menu.set_language_for_run(code);
     }
@@ -1533,11 +1637,13 @@ fn run_inner(
             pretend_srgb: opts.pretend_srgb,
             texture_slots: opts.texture_slots,
             texture_table: opts.texture_table,
+            split_image_copies: opts.split_image_copies,
         },
     )
     .map_err(crate::cannot_draw::CannotDraw::gpu)?;
     {
         let c = gpu.caps();
+        crate::crash::set_graphics(format!("{}, driver {}", c.name, c.driver));
         eprintln!(
             "[ruthenium] GPU: {} ({:?}), Vulkan {}, driver {}{}",
             c.name,
@@ -1607,6 +1713,13 @@ fn run_inner(
             && opts.quality_tier.is_none()
             && applied.quality_tier == QualityPreset::Auto);
     menu.set_detected_quality_tier(detected_quality_tier, apply_detected_to_game);
+    // (Not where it was asked for, nor in the timed checks, which run on llvmpipe too.)
+    if renderer.gpu().caps().device_type == ruthenium_gpu::vk::PhysicalDeviceType::CPU
+        && opts.gpu.is_none()
+        && opts.quit_after.is_none()
+    {
+        menu.notice_software_gpu(renderer.gpu().skipped());
+    }
     if apply_detected_to_game {
         menu.update_game_options(|g| apply_cli_game_overrides(g, opts));
         applied = menu.settings().clone();
@@ -1701,6 +1814,9 @@ fn run_inner(
     if let Some(on) = opts.outline_regions {
         renderer.set_outline_regions(on);
     }
+    if let Some(cells) = opts.skin_page_cells {
+        renderer.set_skin_page_cells(cells);
+    }
     if let Some(on) = opts.translucent {
         renderer.set_translucent(on);
     }
@@ -1744,6 +1860,9 @@ fn run_inner(
     }
     if let Some(on) = opts.hand {
         renderer.set_hand(on);
+    }
+    if let Some(on) = opts.hotbar_picture {
+        renderer.set_hotbar_picture(on);
     }
     if let Some(on) = opts.block_outline {
         renderer.set_block_outline(on);
@@ -1881,10 +2000,8 @@ fn run_inner(
     let mut toggle_vsync = false;
     let mut toggle_overlay = false;
     let mut tooltip_keys = crate::tooltip_keys::TooltipKeys::default();
-    // The debug keys pressed this frame (F3 + H, F3 + T, ...), and whether one of them
-    // takes back the frame stats the modifier's press flipped.
+    // The debug keys pressed this frame (F3 + H, F3 + T, ...).
     let mut debug_pressed: Vec<crate::tooltip_keys::DebugKey> = Vec::new();
-    let mut debug_undo = false;
     let mut toggle_fullscreen = false;
     let mut fullscreen_event: Option<bool> = None;
     // Left mouse button changes (down, x, y, shift) and keys (scancode, down, repeat,
@@ -1921,6 +2038,8 @@ fn run_inner(
     // --exercise-swapchain: screenshots read back, and those of a swapchain's first frame.
     let mut captures = (0u32, 0u32);
 
+    let mut menu = SavedAtExit(menu);
+    *running = true;
     loop {
         profiling::scope!("frame");
         // 1. Wait.
@@ -1993,7 +2112,7 @@ fn run_inner(
             Event::FilesDropped => menu.files_dropped(ruthenium_platform::take_dropped_files()),
             // The debug modifier and the debug keys (F3 + H, F3 + T, ...): a press that
             // is a debug action goes nowhere else; the modifier itself goes on to what
-            // else it does.
+            // else it does. The debug screen's key shows and hides it.
             Event::Key {
                 scancode,
                 down,
@@ -2007,16 +2126,14 @@ fn run_inner(
                     down,
                     &menu.debug_state(),
                 );
-                // (The crash keys' countdown uses the hold without taking the key.)
-                debug_undo |= tooltip_keys.undo();
+                toggle_overlay ^= tooltip_keys.overlay();
                 taken
             } =>
             {
                 debug_pressed.extend_from_slice(tooltip_keys.pressed());
             }
             // The fullscreen key works everywhere (`handleGlobalKeyPress`) but just after a
-            // key was bound, the debug screen's (the frame stats) except while a key is
-            // being bound.
+            // key was bound.
             Event::Key {
                 scancode,
                 down: true,
@@ -2031,16 +2148,6 @@ fn run_inner(
             ) =>
             {
                 toggle_fullscreen = true
-            }
-            Event::Key {
-                scancode,
-                down: true,
-                repeat: false,
-                ..
-            } if global(&menu, Key::scancode(scancode)) == Some(Binding::DebugOverlay)
-                && scancode != SCANCODE_ESCAPE =>
-            {
-                toggle_overlay = true
             }
             // In the world, buttons bound to them too.
             Event::MouseButton {
@@ -2093,15 +2200,18 @@ fn run_inner(
                 use crate::input_script::Step;
                 eprintln!("[ruthenium] --input: {step:?}");
                 match step {
-                    // (A scripted modifier never flipped the frame stats.)
                     Step::Key { scancode, down, .. }
-                        if tooltip_keys.key(
-                            menu.binds(),
-                            menu.capturing(),
-                            Key::scancode(scancode),
-                            down,
-                            &menu.debug_state(),
-                        ) =>
+                        if {
+                            let taken = tooltip_keys.key(
+                                menu.binds(),
+                                menu.capturing(),
+                                Key::scancode(scancode),
+                                down,
+                                &menu.debug_state(),
+                            );
+                            toggle_overlay ^= tooltip_keys.overlay();
+                            taken
+                        } =>
                     {
                         debug_pressed.extend_from_slice(tooltip_keys.pressed())
                     }
@@ -2130,6 +2240,7 @@ fn run_inner(
                     Step::Button { button, down, .. } => menu.other_mouse_button(button, down),
                     Step::Text(text) => typed.push_str(&text),
                     Step::Size(w, h) => window.request_size(w, h),
+                    Step::Wheel(notches) => menu.wheel(notches, (0.0, notches)),
                     Step::Shot => {
                         renderer.request_screenshot();
                         screenshot_requested = true;
@@ -2229,6 +2340,7 @@ fn run_inner(
                 crate::join::Joiner::new(game, ruthenium_prepare::default_cache_dir(&env));
             joiner.set_sound(audio.handle());
             joiner.start_services_keys();
+            joiner.drawn = true;
             menu.set_joiner(joiner);
             if let Some(mut engine) = audio.handle().lock() {
                 engine.music_start_with(menu.settings().sound.music_frequency);
@@ -2316,10 +2428,7 @@ fn run_inner(
             }
         }
         if std::mem::take(&mut toggle_overlay) {
-            menu.toggle_frame_stats();
-        }
-        if std::mem::take(&mut debug_undo) {
-            menu.debug_undo();
+            menu.debug_toggle_overlay();
         }
         for key in debug_pressed.drain(..) {
             menu.debug_key(key, tooltip_keys.shift(), &mut renderer);
@@ -2550,7 +2659,11 @@ fn run_inner(
                 menu.open_form_named(&name, window.pixel_size());
             }
         }
-        if let Some(address) = start_join.take() {
+        // (Once the account's sign-in at start-up has ended, one way or the other: before
+        // that there is no session to join with.)
+        if !menu.signing_in()
+            && let Some(address) = start_join.take()
+        {
             menu.open_servers(window.pixel_size());
             menu.join_now(&address, window.pixel_size());
         }
@@ -2571,6 +2684,7 @@ fn run_inner(
         let t_gui = Instant::now();
         // The world as the game thread last published it, seen from where the mouse
         // has turned to: taken before the menus borrow themselves for the frame.
+        let worlds_cleared = renderer.worlds_cleared();
         let world = menu.world_view_at(t_gui);
         if let Some(w) = &world {
             audio.set_listener(&crate::sound::listener(&w.camera));
@@ -2600,6 +2714,7 @@ fn run_inner(
             if text_ready && text_shown.is_none() {
                 text_shown = Some(t_gui);
             }
+            menu.debug_set_refresh(refresh_hz);
             let gui = menu.frame_at(
                 &mut renderer,
                 window.pixel_size(),
@@ -2648,6 +2763,15 @@ fn run_inner(
                 .frames_mut()
                 .set_acquire_limit(ACQUIRE_TIMEOUT, Some(deadline));
         }
+        // The session can have ended while the menus took in its news: the renderer has
+        // forgotten its world by now, and isn't to be given it again.
+        let world = world.filter(|_| renderer.worlds_cleared() == worlds_cleared);
+        // A level that has just started waits to see the camera's section drawn.
+        let awaiting = world
+            .as_ref()
+            .filter(|w| w.frame.awaiting_section != 0)
+            .map(|w| (w.frame.awaiting_section, w.frame.epoch, w.camera.position));
+        renderer.set_shift(shift_held);
         let world = world.as_ref().map(|w| WorldFrame {
             scene: &w.scene,
             camera: w.camera,
@@ -2656,10 +2780,18 @@ fn run_inner(
             frame: &w.frame,
             partial_tick: w.partial_tick,
             unfrozen_partial_tick: w.unfrozen_partial_tick,
+            motion_tick: w.motion_tick,
+            others_tick: w.others_tick,
             hud,
             covered: w.covered,
         });
         let report = renderer.render(&BACKGROUND, world, gui)?;
+        // (After the frame, which took the level in: `LevelRenderer.java:315-320`.)
+        if let Some((wait, epoch, position)) = awaiting
+            && renderer.camera_section_shows(epoch, position)
+        {
+            menu.camera_section_shown(wait);
+        }
         if let Some(dir) = &opts.screenshot_burst
             && opts.screenshot.is_none()
         {
@@ -2745,7 +2877,8 @@ fn run_inner(
 
         let presented = report.presented == Presented::Yes;
         let overlay_visible = renderer.overlay_mut().visible();
-        let need_live_stats = opts.stats || overlay_visible || menu.wants_fps();
+        let need_live_stats =
+            opts.stats || overlay_visible || menu.wants_fps() || menu.debug_wants_stats();
         let mut interval_ns = 0;
         if presented {
             if first_frame.is_none() {
@@ -2762,6 +2895,7 @@ fn run_inner(
                     interval.push(interval_ns);
                 }
                 renderer.overlay_mut().push_frame(interval_ns as f32 / 1e6);
+                menu.debug_frame_time(interval_ns as i64);
             }
             last_present = Some(now);
         }
@@ -2826,10 +2960,16 @@ fn run_inner(
                 let (f, c, g) = (interval.summary(), cpu.summary(), gpu_times.summary());
                 let mode = renderer.frames().present_mode();
                 if opts.stats {
-                    print_line(&f, &c, &g, mode);
+                    let memory = (
+                        ruthenium_platform::resident_bytes(),
+                        renderer.gpu().allocated_bytes(),
+                    );
+                    print_line(&f, &c, &g, mode, memory);
                 }
                 if f.samples > 0 {
                     menu.set_fps(f.fps() as f32, f.low_1_percent_fps() as f32);
+                    let gpu_share = 100.0 * g.p50_ms / f.p50_ms.max(1e-3);
+                    menu.debug_set_stats(f.fps() as f32, gpu_share);
                 }
                 if overlay_visible && f.samples > 0 {
                     use std::fmt::Write as _;
@@ -3054,6 +3194,22 @@ fn run_inner(
             deferred,
             transferred
         );
+        if c.texture_mismatches > 0 {
+            let kind = |x: usize, w: usize| {
+                format!(
+                    "{} ({} wrong)",
+                    c.rect_kinds[x][w], c.wrong_rect_kinds[x][w]
+                )
+            };
+            eprintln!(
+                "[ruthenium] upload check, rectangles by x and width: even and even {}, even and odd {}, odd and even {}, odd and odd {}; {} wrong texels outside their round's rectangles",
+                kind(1, 1),
+                kind(1, 0),
+                kind(0, 1),
+                kind(0, 0),
+                c.wrong_texels_elsewhere
+            );
+        }
         failed |= c.mismatches > 0
             || c.chunks == 0
             || c.texture_mismatches > 0
@@ -3086,6 +3242,12 @@ fn run_inner(
             n => format!("; {n} creations refused when full"),
         }
     );
+    if table.peak_taken * 2 >= table.capacity {
+        eprintln!(
+            "[ruthenium] its textures at the end, by what made them: {}",
+            renderer.texture_census()
+        );
+    }
     if let Some(c) = renderer.table_check() {
         eprintln!(
             "[ruthenium] texture table check ({} slots, {} sets): {} grids, {} slots compared, {} wrong; {} textures created, table full {} times{}, {} reloads, {} creations deferred while slots were freed, {} stuck",
@@ -3129,6 +3291,22 @@ fn run_inner(
         for line in crate::ingame::terrain_lines(&s).lines() {
             eprintln!("[ruthenium] {line}");
         }
+    }
+    if let Some(s) = renderer.hud_cache_stats().filter(|s| s.frames > 0) {
+        let share = |n: u64| 100.0 * n as f64 / s.frames as f64;
+        let reasons: Vec<String> = (s.reasons().iter())
+            .map(|(why, n)| format!("{why} {:.1}%", share(*n)))
+            .collect();
+        eprintln!(
+            "[ruthenium] HUD: kept from the frame before in {:.1}% of {} frames; laid out for: {}",
+            share(s.kept),
+            s.frames,
+            if reasons.is_empty() {
+                "nothing".to_owned()
+            } else {
+                reasons.join(", ")
+            }
+        );
     }
     if let Some(c) = renderer.terrain_check() {
         eprintln!(
@@ -3249,6 +3427,8 @@ fn terrain_json(s: &ruthenium_render::WorldStats) -> Value {
         "occluded_quads": s.occluded_quads,
         "block_entities_drawn": s.block_entities.drawn,
         "players_drawn": s.block_entities.players,
+        "capes_bent": s.block_entities.flexible_capes,
+        "cape_bend_degrees": s.block_entities.cape_curve_degrees,
         "names_drawn": s.block_entities.names,
         "shadow_pieces": s.block_entities.shadows,
         "block_entity_parts": s.block_entities.parts,
@@ -3351,16 +3531,19 @@ fn print_line(
     cpu: &Summary,
     gpu: &Summary,
     mode: Option<ruthenium_gpu::vk::PresentModeKHR>,
+    (resident, gpu_allocated): (Option<u64>, u64),
 ) {
     eprintln!(
-        "[stats] {:7.1} fps | frame p50 {:6.3} ms, 1% low {:7.1}, 0.1% low {:7.1} | cpu p50 {:.3} ms | gpu p50 {:.3} ms | {:?}",
+        "[stats] {:7.1} fps | frame p50 {:6.3} ms, 1% low {:7.1}, 0.1% low {:7.1} | cpu p50 {:.3} ms | gpu p50 {:.3} ms | {:?} | memory {} MiB, graphics {} MiB",
         frame.fps(),
         frame.p50_ms,
         frame.low_1_percent_fps(),
         frame.low_01_percent_fps(),
         cpu.p50_ms,
         gpu.p50_ms,
-        mode.unwrap_or_default()
+        mode.unwrap_or_default(),
+        resident.map_or_else(|| "?".to_owned(), |b| (b >> 20).to_string()),
+        gpu_allocated >> 20,
     );
 }
 
@@ -3554,6 +3737,29 @@ mod tests {
             Some(240.0),
         );
         assert_eq!((p, capped), (None, false));
+    }
+
+    /// Whatever ends the main loop, an error or a panic, what the player had set is saved.
+    #[test]
+    fn a_main_loop_that_ends_badly_saves_the_settings() {
+        for breaks in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = SettingsFile::path_in(tmp.path());
+            let menu = Menu::new(
+                None,
+                crate::account::Accounts::disabled(),
+                SettingsFile::load(path.clone()),
+            );
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut menu = SavedAtExit(menu);
+                menu.update_game_options(|g| g.render_distance = 7);
+                assert!(!breaks, "broken on purpose");
+                Err::<(), _>("the device is lost")
+            }));
+            assert_eq!(ended.is_err(), breaks);
+            let saved = SettingsFile::load(path).settings;
+            assert_eq!(saved.game.render_distance, 7);
+        }
     }
 
     #[test]

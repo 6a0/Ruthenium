@@ -16,7 +16,7 @@ use ruthenium_sim::menu::creative::SearchBoxView;
 use ruthenium_sim::recipe_book::component::BookView;
 
 use super::super::text::{HudMemory, Wrap};
-use super::super::{HudItem, HudLayout, HudSprites, WHITE};
+use super::super::{HudItem, HudItemOwner, HudLayout, HudSprites, WHITE};
 use super::{ContainerDraw, PICTURE, translated};
 use crate::draw::SpriteInfo;
 
@@ -149,7 +149,7 @@ impl HudLayout {
             } else {
                 self.under.fill(x, y, x + 16, y + 16, GHOST_UNDER);
             }
-            self.item(stacks, stack.clone(), x, y, 0.0);
+            self.item_of(HudItemOwner::Nobody, stacks, stack.clone(), x, y, 0.0);
             self.over.fill(x, y, x + 16, y + 16, GHOST_OVER);
             if *result {
                 self.decorations(font, stack, x, y, None, 0.0);
@@ -218,10 +218,10 @@ impl HudLayout {
                 self.push_item(
                     stacks,
                     icon.clone(),
-                    tab.x + dx + shift,
-                    tab.y + 5,
+                    [tab.x + dx + shift, tab.y + 5],
                     [1.0, tab.squeeze],
                     0.0,
+                    HudItemOwner::Nobody,
                 );
             }
         }
@@ -269,20 +269,20 @@ impl HudLayout {
                 self.push_item(
                     stacks,
                     under.clone(),
-                    button.x + offset + 1,
-                    button.y + offset + 1,
+                    [button.x + offset + 1, button.y + offset + 1],
                     squeeze,
                     0.0,
+                    HudItemOwner::Player,
                 );
                 offset -= 1;
             }
             self.push_item(
                 stacks,
                 button.stack.clone(),
-                button.x + offset,
-                button.y + offset,
+                [button.x + offset, button.y + offset],
                 squeeze,
                 1.0,
+                HudItemOwner::Nobody,
             );
         }
         if b.forward {
@@ -312,7 +312,14 @@ impl HudLayout {
                     // Its middle at `(x + 2 + px, y + 2 + py)`; the squeeze shrinks it
                     // about `(x + 8, y + 12)` of its square (half a unit low).
                     let (cx, cy) = (o.x + 2 + px, o.y + 2 + py);
-                    front.push_item(stacks, stack, cx - 8, cy - 10, [0.375, 0.375], 0.0);
+                    front.push_item(
+                        stacks,
+                        stack,
+                        [cx - 8, cy - 10],
+                        [0.375, 0.375],
+                        0.0,
+                        HudItemOwner::Player,
+                    );
                 }
             }
         }
@@ -357,10 +364,10 @@ impl HudLayout {
         &mut self,
         stacks: &mut Vec<Stack>,
         stack: Stack,
-        x: i32,
-        y: i32,
+        [x, y]: [i32; 2],
         squeeze: [f32; 2],
         z: f32,
+        owner: HudItemOwner,
     ) {
         self.items.push(HudItem {
             slot: stacks.len(),
@@ -368,6 +375,7 @@ impl HudLayout {
             y,
             squeeze: (squeeze != [1.0, 1.0]).then_some(squeeze),
             z,
+            owner,
         });
         stacks.push(stack);
     }

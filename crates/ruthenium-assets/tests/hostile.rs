@@ -2246,6 +2246,17 @@ fn block_multipart_and_item_resolved_models_are_bounded() {
         block_state: &[],
         has_component: &|_, _| false,
         local_time: None,
+        custom: ruthenium_assets::item::CustomModelData::default(),
+        bundle_fullness: 0.0,
+        bundle_selected: false,
+        cast: false,
+        selected: false,
+        carried: false,
+        shift: false,
+        cooldown: 0.0,
+        dimension: None,
+        entity_type: None,
+        needle: None,
     };
     let mut out = Vec::new();
     im.resolve("minecraft:stone", &held, &mut out);

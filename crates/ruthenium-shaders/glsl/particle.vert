@@ -31,18 +31,23 @@ layout(push_constant) uniform Push {
 //   loc 0 (off  0, R32G32B32A32_SFLOAT): old.xyz, size
 //   loc 1 (off 16, R32G32B32A32_SFLOAT): position.xyz, size_end
 //   loc 2 (off 32, R32G32B32A32_SFLOAT): uv (u0, v0, u1, v1)
-//   loc 3 (off 48, R32G32B32A32_UINT):   colour, colour_end, packed_lights, facing
+//   loc 3 (off 56, R32G32_UINT):         packed_lights, facing
 //                                         packed_lights = b | (s<<8) | (b_end<<16) | (s_end<<24)
 //   loc 4 (off 64, R32G32B32A32_SFLOAT): turn (roll.x or quat)
 //   loc 5 (off 80, R32G32B32A32_SFLOAT): turn_end
 //   loc 6 (off 96, R32G32_SFLOAT):       age, lifetime
+//   loc 7 (off 48, R8G8B8A8_UNORM):      colour
+//   loc 8 (off 52, R8G8B8A8_UNORM):      colour_end
+// (The colours are not unpacked from words here: see model_fast_vert.glsl.)
 layout(location = 0) in vec4 a_old_size;
 layout(location = 1) in vec4 a_pos_size_end;
 layout(location = 2) in vec4 a_uv;
-layout(location = 3) in uvec4 a_col_light_facing;
+layout(location = 3) in uvec2 a_light_facing;
 layout(location = 4) in vec4 a_turn;
 layout(location = 5) in vec4 a_turn_end;
 layout(location = 6) in vec2 a_grow;
+layout(location = 7) in vec4 a_colour;
+layout(location = 8) in vec4 a_colour_end;
 
 layout(location = 0) flat out vec4 v_color;
 layout(location = 1) out vec3 v_uv_fog;
@@ -68,7 +73,7 @@ void main() {
         size *= clamp((a_grow.x + partial) / lifetime * 32.0, 0.0, 1.0);
     }
     vec3 middle = mix(a_old_size.xyz, a_pos_size_end.xyz, partial) + pc.origin;
-    uint facing = a_col_light_facing.w & 3u;
+    uint facing = a_light_facing.y & 3u;
     vec4 turn = a_turn;
     vec4 turn_end = a_turn_end;
     vec3 offset;
@@ -103,7 +108,7 @@ void main() {
     gl_Position = world_matrix_view_projection(pc.matrix) * vec4(position, 1.0);
 
     // Vanilla's sample_lightmap: sixteenths of a level, at texel centres.
-    uint packed = a_col_light_facing.z;
+    uint packed = a_light_facing.x;
     vec2 light = mix(
         vec2(packed & 0xFFu, (packed >> 8u) & 0xFFu),
         vec2((packed >> 16u) & 0xFFu, packed >> 24u),
@@ -112,7 +117,7 @@ void main() {
     vec4 lit = textureLod(
         sampler2D(u_textures[world_lightmap(pc.world)], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
-    v_color = mix(unpackUnorm4x8(a_col_light_facing.x), unpackUnorm4x8(a_col_light_facing.y), partial) * lit;
+    v_color = mix(a_colour, a_colour_end, partial) * lit;
     float fog = 0.0;
     if (pc.fog_color.a > 0.0) {
         float xz2 = dot(position.xz, position.xz);

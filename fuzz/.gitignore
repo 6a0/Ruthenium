@@ -1,0 +1,6 @@
+# What a run leaves: what it tried, what it found, and a build folder when --target-dir
+# was left out.
+/corpus/
+/artifacts/
+/coverage/
+/target/

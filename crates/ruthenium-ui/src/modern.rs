@@ -9,6 +9,7 @@ pub mod accounts;
 pub mod bed;
 pub mod colour_picker;
 pub mod context_menu;
+pub mod debug_options;
 pub mod form;
 pub mod hub;
 pub mod hud_editor;
@@ -30,6 +31,7 @@ pub mod transition;
 pub use accounts::{AccountView, AccountsScreen};
 pub use bed::BedScreen;
 pub use colour_picker::{ColourPicker, PickerEvent, PickerKey};
+pub use debug_options::{DebugOptionsEvent, DebugOptionsKey, DebugOptionsScreen};
 pub use form::{Centre, Field, FormButton, FormScreen, FormSpec, TextField};
 pub use hub::{
     HubEvent, HubKey, HubScreen, HubSpec, HubTab, ModuleSpec, PreviewFill, PreviewImage,
@@ -799,7 +801,8 @@ pub(crate) const SOFT: [f32; 4] = [0.88, 0.9, 1.0, 0.7];
 /// Shaped text with the size it was shaped at (pixels) and its cap height (pixels).
 #[derive(Debug, Clone)]
 pub(crate) struct Text {
-    pub(crate) line: Line,
+    /// (Shared with [`Fonts::shape_kept`]'s copy: labels are shaped once.)
+    pub(crate) line: std::sync::Arc<Line>,
     /// Cap height in pixels.
     pub(crate) cap: f32,
     /// The box round its ink (pixels from the origin, y down), for text centred by its
@@ -817,7 +820,7 @@ impl Text {
         tracking: f32,
     ) -> Text {
         let px = size * scale.px;
-        let line = fonts.shape(
+        let line = fonts.shape_kept(
             text,
             TextStyle {
                 size: px,
@@ -853,7 +856,7 @@ impl Text {
         };
         Text {
             cap: fonts.cap_height(weight) * px,
-            line: fonts.obf_shape(text, style),
+            line: std::sync::Arc::new(fonts.obf_shape(text, style)),
             ink: None,
         }
     }

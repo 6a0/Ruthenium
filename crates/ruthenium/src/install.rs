@@ -149,6 +149,14 @@ pub fn installed_at(env: &Env) -> Option<PathBuf> {
     is_installed(&from, &place(env)?).then_some(from)
 }
 
+/// Windows: a program that isn't in its place loads no libraries from the folder it is in
+/// (the Downloads folder, usually). The installed one's folder is its own.
+pub fn guard_libraries() {
+    if cfg!(windows) && installed_at(&Env::from_process()).is_none() {
+        ruthenium_platform::system_libraries_only();
+    }
+}
+
 /// Whether the program at `from` is an installed one, `to` being where it would go.
 fn is_installed(from: &Path, to: &Path) -> bool {
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {

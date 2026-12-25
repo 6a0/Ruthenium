@@ -1,0 +1,59 @@
+# Fuzz targets for what reads a resource pack (cargo-fuzz). How to run them is in
+# src/lib.rs. A workspace of its own: the targets need a nightly toolchain, and nothing in
+# the client's build or CI builds them.
+[package]
+name = "ruthenium-fuzz"
+description = "Fuzz targets for the readers of resource packs"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.10"
+ruthenium-assets = { path = "../crates/ruthenium-assets" }
+ruthenium-audio = { path = "../crates/ruthenium-audio" }
+ruthenium-javamath = { path = "../crates/ruthenium-javamath" }
+serde_json = "1.0.154"
+# The seed pack's zip writer; the version the client has.
+miniz_oxide = "0.9.1"
+
+[[bin]]
+name = "zip_container"
+path = "fuzz_targets/zip_container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pack_file"
+path = "fuzz_targets/pack_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_bake"
+path = "fuzz_targets/json_bake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sounds_json"
+path = "fuzz_targets/sounds_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ogg_decode"
+path = "fuzz_targets/ogg_decode.rs"
+test = false
+doc = false
+bench = false

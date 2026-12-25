@@ -1,23 +1,36 @@
 name: Release
 
-# A tag v<version> on a commit of main whose CI passed makes a release: the builds, the
-# signed update list, and the release on GitHub that installed copies look at
-# (docs/releasing.md).
+# Always started by hand, on main or another branch (docs/releasing.md):
 #
-# Started by hand instead (Actions, "Run workflow", or `gh workflow run release.yml`) it
-# is a rehearsal: the same builds, kept with the run for 14 days, and the list signed and
-# thrown away. Nothing is released. That is also how to get a build to hand to a tester.
+#   gh workflow run release.yml -f release=true
+#     makes a release of main's newest commit, once its CI has passed: the builds, the
+#     signed update list, and the release on GitHub that installed copies look at. The tag
+#     v<version> is made last, with the release: it can never be moved or deleted, so
+#     nothing that can still fail comes after it.
+#   gh workflow run release.yml
+#     is a rehearsal: the same builds, kept with the run for 14 days, and the list signed
+#     and thrown away. Nothing is released. That is also how to get a build to hand to a
+#     tester.
+#   gh workflow run release.yml --ref experimental
+#     only builds: the signing job is skipped, as the `release` environment and its key
+#     are for main.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      release:
+        description: Release it. Otherwise this is a rehearsal, and nothing is released.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# One at a time, with the renewal of the update list. All that wait keep their place:
+# without `queue`, a run that starts waiting cancels the one that waited before it.
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -39,12 +52,12 @@ jobs:
       actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
-      release: ${{ steps.version.outputs.release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - name: The version, and whether this is a release
+      - name: The version
         id: version
         run: |
           version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
@@ -54,30 +67,26 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            echo "release=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          fi
           echo "Ruthenium $version ($GITHUB_REF_TYPE $GITHUB_REF_NAME)" >> "$GITHUB_STEP_SUMMARY"
-      # A tag cannot be moved or deleted (the "versions" ruleset), so a wrong one is
-      # refused here, before anything is built.
-      - name: The tag is this version's, on main, and CI passed
-        if: steps.version.outputs.release == 'true'
+      - name: This can be released
+        if: inputs.release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if [[ "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
-            echo "::error::the tag is $GITHUB_REF_NAME, and Cargo.toml says $VERSION (so v$VERSION)"
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::releases are made from main, not from $GITHUB_REF"
             exit 1
           fi
           if [[ "$VERSION" == 0.0.0 ]]; then
             echo "::error::0.0.0 is no release: every other version is newer"
             exit 1
           fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::$GITHUB_SHA is not on main"
+          # A tag pushed by hand is fine on this very commit. On another one it is for good
+          # (the "versions" ruleset), so the version is taken.
+          if tagged=$(git rev-parse --quiet --verify "refs/tags/v$VERSION^{commit}") &&
+            [[ "$tagged" != "$GITHUB_SHA" ]]; then
+            echo "::error::v$VERSION is $tagged already: raise the version in Cargo.toml"
             exit 1
           fi
           passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
@@ -86,19 +95,21 @@ jobs:
             echo "::error::CI has not passed for $GITHUB_SHA: wait for it, then run this again"
             exit 1
           fi
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "::error::there is a release $GITHUB_REF_NAME already"
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::there is a release v$VERSION already"
             exit 1
           fi
 
   exporters:
-    name: Exporter bundle
+    name: Exporter bundle and licences
     needs: check
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4.9.1
         with:
           distribution: temurin
           java-version: '25'
@@ -107,12 +118,17 @@ jobs:
       - run: cargo xtask fetch-compile-deps
       # Fails if the bundle holds any class outside dev/ruthenium/.
       - run: cargo xtask exporters --deps cache/compile-deps
-      - uses: actions/upload-artifact@v4
+      # Fails if a crate that goes into the builds has no licence text.
+      - run: cargo xtask licences
+      - uses: actions/upload-artifact@v4.6.2
         with:
-          name: ruthenium-exporters
-          path: target/java/ruthenium-exporters.jar
+          # What the builds carry. Unpacked in target/.
+          name: bundled-files
+          path: |
+            target/java/ruthenium-exporters.jar
+            target/licences
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 14
 
   # No build cache in these jobs: a release is built from the sources and Cargo.lock alone.
   windows:
@@ -120,19 +136,21 @@ jobs:
     needs: [check, exporters]
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4.4.0
         with:
-          name: ruthenium-exporters
-          path: target/java
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: bundled-files
+          path: target
       - run: cargo build --release --locked -p ruthenium --features ruthenium/self-install
       - name: Check the build
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: bash .github/check-release-build.sh target/release/ruthenium.exe "$VERSION"
       - run: cp target/release/ruthenium.exe ruthenium-windows-x86_64.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
           name: ruthenium-windows-x86_64
           path: ruthenium-windows-x86_64.exe
@@ -160,12 +178,14 @@ jobs:
             libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
             libegl1-mesa-dev libdrm-dev libgbm-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev \
             libasound2-dev
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4.4.0
         with:
-          name: ruthenium-exporters
-          path: target/java
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: bundled-files
+          path: target
       - run: cargo build --release --locked -p ruthenium --features ruthenium/sdl-static,ruthenium/self-install
       - name: Check the build
         env:
@@ -182,7 +202,7 @@ jobs:
             exit 1
           fi
       - run: cp target/release/ruthenium ruthenium-linux-x86_64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
           name: ruthenium-linux-x86_64
           path: ruthenium-linux-x86_64
@@ -194,14 +214,16 @@ jobs:
     needs: [check, exporters]
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4.3.0
         with:
-          name: ruthenium-exporters
-          path: target/java
+          name: bundled-files
+          path: target
       - name: Build for Apple silicon and Intel, as one program
         run: |
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -228,76 +250,74 @@ jobs:
             export RUTHENIUM_CHECK_NO_RUN=1
           fi
           bash .github/check-release-build.sh target/x86_64-apple-darwin/release/ruthenium "$VERSION"
-      - name: Bundle, sign and notarise
-        env:
-          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
-          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
-          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+      - name: Bundle, signed ad hoc
         run: |
-          identity=-
-          if [[ -n "$MACOS_CERTIFICATE" && -n "$MACOS_SIGNING_IDENTITY" ]]; then
-            keychain="$RUNNER_TEMP/signing.keychain-db"
-            password=$(openssl rand -hex 24)
-            security create-keychain -p "$password" "$keychain"
-            security set-keychain-settings -lut 21600 "$keychain"
-            security unlock-keychain -p "$password" "$keychain"
-            printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
-            security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
-              -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-            rm "$RUNNER_TEMP/certificate.p12"
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
-            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-            identity=$MACOS_SIGNING_IDENTITY
-          else
-            echo "::warning::no MACOS_CERTIFICATE: the macOS build is signed ad hoc and not notarised"
-          fi
-          cargo xtask bundle --binary target/universal/ruthenium --sign "$identity"
+          cargo xtask bundle --binary target/universal/ruthenium
           codesign --verify --deep --strict --verbose=2 target/bundle/Ruthenium.app
           ditto -c -k --keepParent target/bundle/Ruthenium.app ruthenium-macos-universal.zip
-          if [[ "$identity" != - && -n "$MACOS_NOTARY_APPLE_ID" ]]; then
-            xcrun notarytool submit ruthenium-macos-universal.zip --wait \
-              --apple-id "$MACOS_NOTARY_APPLE_ID" --team-id "$MACOS_NOTARY_TEAM_ID" \
-              --password "$MACOS_NOTARY_PASSWORD"
-            xcrun stapler staple target/bundle/Ruthenium.app
-            rm ruthenium-macos-universal.zip
-            ditto -c -k --keepParent target/bundle/Ruthenium.app ruthenium-macos-universal.zip
-          fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
           name: ruthenium-macos-universal
           path: ruthenium-macos-universal.zip
           if-no-files-found: error
           retention-days: 14
 
+  tool:
+    # On a machine of its own, that has neither the key nor a token that can write: this runs
+    # the build scripts of everything the tool is made from.
+    name: Signing tool
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked -p xtask
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: signing-tool
+          path: target/debug/xtask
+          if-no-files-found: error
+          retention-days: 1
+
   release:
     # The only job that is given the signing key, and the only one that may write to the
-    # repository. It runs GitHub's own actions and the tools in this repository, nothing
-    # else, and the key is in the environment of one step.
+    # repository. It runs GitHub's own actions and the tool built above, builds nothing, and
+    # the key is in the environment of one step.
     name: Sign and release
-    needs: [check, windows, linux, macos]
+    needs: [check, windows, linux, macos, tool]
+    # Not for a build of another branch: the environment would refuse it.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.check.outputs.version }}
-      RELEASE: ${{ needs.check.outputs.release }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4.3.0
         with:
           pattern: ruthenium-*-x86_64
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: bundled-files
+          path: bundled
+      - uses: actions/download-artifact@v4.3.0
         with:
           name: ruthenium-macos-universal
           path: dist
       - name: The files of the release
         run: |
+          cp bundled/licences/ruthenium-licences.txt dist/
           cd dist
           ls -l
           # Linux, for people: a browser's download has no right to run, a tarball keeps it.
@@ -305,20 +325,21 @@ jobs:
           mkdir pack
           cp ruthenium-linux-x86_64 pack/ruthenium
           chmod 755 pack/ruthenium
-          tar -C pack --owner=0 --group=0 -czf ruthenium-linux-x86_64.tar.gz ruthenium
+          cp ruthenium-licences.txt pack/LICENCES.txt
+          tar -C pack --owner=0 --group=0 -czf ruthenium-linux-x86_64.tar.gz ruthenium LICENCES.txt
           rm -r pack
-      # Built before the key is anywhere: no build script runs with it.
-      - name: Build the signing tool
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          cargo build --locked -p xtask
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: signing-tool
+          path: tool
       - name: Sign the update list
         env:
           RUTHENIUM_UPDATE_KEY: ${{ secrets.RUTHENIUM_UPDATE_KEY }}
         run: |
           at="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
-          target/debug/xtask update-list --version "$VERSION" --out dist/update-list.txt \
+          # (An artifact loses the right to run.)
+          chmod +x tool/xtask
+          tool/xtask update-list --version "$VERSION" --out dist/update-list.txt \
             --build "windows-x86_64=dist/ruthenium-windows-x86_64.exe=$at/ruthenium-windows-x86_64.exe" \
             --build "linux-x86_64=dist/ruthenium-linux-x86_64=$at/ruthenium-linux-x86_64" \
             --build "macos-aarch64=dist/ruthenium-macos-universal.zip=$at/ruthenium-macos-universal.zip" \
@@ -334,22 +355,27 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       # A draft first, so that "latest" never names a release with files still to come:
-      # installed copies read the list from there.
+      # installed copies read the list from there. Publishing it makes the tag.
       - name: Release
-        if: env.RELEASE == 'true'
+        if: inputs.release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="v$VERSION"
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::there is a draft of $tag, perhaps from a run that failed: delete it, then run this job again"
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
             --title "Ruthenium $VERSION" --notes-file .github/release-notes.md --generate-notes \
             dist/ruthenium-windows-x86_64.exe dist/ruthenium-linux-x86_64.tar.gz \
             dist/ruthenium-linux-x86_64 dist/ruthenium-macos-universal.zip \
+            dist/ruthenium-licences.txt \
             dist/update-list.txt dist/SHA256SUMS.txt
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
       # A rehearsal's list is signed to show that signing works, and goes no further.
       - name: Nothing is released
-        if: env.RELEASE != 'true'
+        if: ${{ !inputs.release }}
         run: |
           rm dist/update-list.txt
           echo "A rehearsal: nothing was released. The builds are this run's artifacts." >> "$GITHUB_STEP_SUMMARY"

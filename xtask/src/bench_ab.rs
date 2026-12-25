@@ -386,7 +386,7 @@ fn value(run: &Value, m: &Metric) -> Option<f64> {
     let series = m.series.split('/').try_fold(run, |v, key| v.get(key))?;
     let v = series.get(m.field)?.as_f64()?;
     if m.rate {
-        (v > 0.0).then(|| 1000.0 / v)
+        (v > 0.0).then_some(1000.0 / v)
     } else {
         Some(v)
     }

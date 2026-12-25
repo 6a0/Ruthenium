@@ -11,12 +11,14 @@ mod cannot_draw;
 mod client;
 mod connect_cmd;
 mod controls;
+mod crash;
 mod game_files;
 mod ingame;
 mod input_script;
 mod install;
 mod join;
 mod language;
+mod licences;
 mod local_packs;
 mod menu;
 mod prepare_cmd;
@@ -121,10 +123,22 @@ With no command, opens the game window. Options:
                          blocks through pooled buffer ranges; read everything back
                          (development; a wrong byte or a broken rule fails the run)
   --texture-slots <n>    slots of the texture table to ask the GPU for (default 1024,
-                         at least 256)
-  --texture-table <auto|ordinary|update-after-bind>
-                         make the texture table of this kind of descriptor set only
-                         (default auto: ordinary, update-after-bind for a larger table)
+                         at least 256; a fixed table at least 96)
+  --skin-page-cells <n>  use only the first n of the 64 cells of each page of skins and
+                         capes (development: a few skins then take several pages)
+  --texture-table <auto|ordinary|update-after-bind|fixed>
+                         make the texture table of this kind only (default auto:
+                         ordinary, update-after-bind for a larger table, fixed on a GPU
+                         without descriptor indexing; fixed on any GPU tests that path)
+  --image-copies <auto|split|whole>
+                         record each image upload's first column apart from the rest,
+                         or as it is (default auto: split on Mesa's driver for Intel
+                         GPUs before Broadwell, which copies some wider ones wrongly)
+  --hotbar-picture <auto|on|off>
+                         show the hotbar's unchanging items from a picture of them, or
+                         draw them as models in every frame (default auto: off on
+                         Mesa's driver for Intel GPUs before Broadwell, where the
+                         picture came out empty)
   --exercise-textures    fill and reload the texture table and read every slot back
                          through the GUI pipeline (development; a wrong slot fails the
                          run)
@@ -309,6 +323,10 @@ With no command, opens the game window. Options:
                          how fast the glint moves, 0 to 100, as vanilla's Glint Speed
                          (the setting's, unless given); at 0 it stands still, and two
                          clients' pictures of it can be held against each other
+  --debug-screen <entries>
+                         the debug screen (F3) up, with these entries for this run:
+                         default, performance, or each one's status
+                         (fps=alwaysOn,biome=inOverlay)
   --text-background <percent>
                          Text Background Opacity, 0 to 100, behind all text for this run
                          (Text Background: Everywhere), as the setting would have it
@@ -367,6 +385,8 @@ resets them all, and without one they are imported from vanilla's options.txt ag
 commands:
   version
       Print the version and the disclaimer.
+  licences
+      Print the licences of Ruthenium and of everything in it.
   uninstall [--yes [--delete-data]]
       Remove the installed program and its shortcuts, asking first in a dialog
       (--yes doesn't ask), and if you say so your settings, accounts, screenshots
@@ -410,6 +430,8 @@ fn main() -> ExitCode {
     if !std::env::args().any(|a| a == "--malloc-defaults") {
         ruthenium_platform::tune_allocator();
     }
+    crash::install(started);
+    install::guard_libraries();
     // Servers on Mojang's list of blocked servers don't resolve, as in the game.
     ruthenium_net::resolve::check_blocked_servers(true);
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -419,6 +441,7 @@ fn main() -> ExitCode {
             println!("{DISCLAIMER}");
             ExitCode::SUCCESS
         }
+        Some("licences" | "licenses") => licences::run(),
         Some("locate") => prepare_cmd::locate(&args[1..]),
         Some("prepare") => prepare_cmd::prepare(&args[1..]),
         Some("assets") => assets_cmd::run(&args[1..]),

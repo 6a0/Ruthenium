@@ -4,7 +4,7 @@
 //! its section may be seen. The frame then draws triangles outside the picture whose
 //! vertices write those answers into the draw commands of the sections not drawn yet,
 //! which the pass draws next; before and after them the pass lets what was written settle
-//! ([`crate::Pass::settle`]). What a pixel would show is never hidden: a
+//! ([`crate::Pass::run_cull_write`]). What a pixel would show is never hidden: a
 //! section is left out only when what was drawn is nearer than its whole box at every
 //! pixel the box is on.
 //!

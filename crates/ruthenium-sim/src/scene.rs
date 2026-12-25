@@ -25,14 +25,15 @@
 //! every plane that is newer than what it used.
 //!
 //! **Identity.** Each level has an *epoch* (a new one for every dimension the player
-//! enters), each loaded chunk a *generation* (the stamp of its load: a chunk that left
-//! and came back at the same place has another), each plane the stamp of its last
-//! change. A mesh job pins the chunks around its section ([`Scene::pin`]), which gives
-//! it planes that never change under it and a [`Stamp`] of everything it may read,
-//! missing neighbours included; [`Scene::is_current`] says whether a result made from
-//! them still describes the level.
+//! enters, never one that another session's level had), each loaded chunk a
+//! *generation* (the stamp of its load: a chunk that left and came back at the same
+//! place has another), each plane the stamp of its last change. A mesh job pins the
+//! chunks around its section ([`Scene::pin`]), which gives it planes that never change
+//! under it and a [`Stamp`] of everything it may read, missing neighbours included;
+//! [`Scene::is_current`] says whether a result made from them still describes the level.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -871,6 +872,36 @@ pub struct ClockSample {
     pub rate: f32,
 }
 
+/// How much of a tick motion goes on for while the next tick's frame is late (7.5 ms at
+/// 20 ticks a second): longer than a tick takes, and short enough that what stops
+/// suddenly is hardly drawn past where it stopped. Only the player and what carries them
+/// go by it.
+pub const OVERDUE: f32 = 0.15;
+
+/// How far behind the player the other entities are drawn, in milliseconds (at most
+/// [`OVERDUE`] of a tick): as long as a tick's frame may be late. They are always between
+/// two ticks the client has, so what turns or stops is never drawn past it and back.
+pub const OTHERS_BEHIND_MS: f32 = 7.5;
+
+/// Where the entities other than the player are drawn ([`Frame::others_tick`]): which of
+/// the frame's lists ([`Frame::others`]), and how far through its tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OthersTick {
+    /// The tick before's list.
+    pub before: bool,
+    pub partial: f32,
+}
+
+impl OthersTick {
+    /// So far through the frame's own tick.
+    pub fn at(partial: f32) -> OthersTick {
+        OthersTick {
+            before: false,
+            partial,
+        }
+    }
+}
+
 /// One frame of the game thread, as its last tick left things.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -899,6 +930,11 @@ pub struct Frame {
     pub tick_unfrozen: Vec<i32>,
     /// The level's game time.
     pub game_time: i64,
+    /// How many chunks far the server sends the level, as it says; 0 if it has not.
+    pub server_view: i32,
+    /// Where compasses point: the world's spawn, and where the player died last.
+    pub spawn_point: Option<crate::item::GlobalPos>,
+    pub last_death: Option<crate::item::GlobalPos>,
     pub clocks: Vec<ClockSample>,
     /// Rain and thunder, 0 to 1 (the client keeps no earlier value to blend from).
     pub rain: f32,
@@ -939,6 +975,8 @@ pub struct Frame {
     /// The bells that swing and the decorated pots that wobble, by position.
     pub bells: Vec<crate::block_entity::BellRecord>,
     pub pot_wobbles: Vec<crate::block_entity::PotWobble>,
+    /// The blocks pistons move, by position.
+    pub pistons: Vec<crate::block_entity::PistonRecord>,
     /// The conduits, and the beacons that have a beam, by position.
     pub conduits: Vec<crate::block_entity::ConduitRecord>,
     pub beacons: Vec<crate::block_entity::BeaconRecord>,
@@ -946,6 +984,12 @@ pub struct Frame {
     /// 0 to 9.
     pub breaking: Vec<([i32; 3], u8)>,
     pub entities: Arc<Vec<EntityRecord>>,
+    /// The entities as they last were in the tick before this one, for what is drawn a
+    /// little behind ([`Frame::others_tick`]). None after a new level or skipped ticks.
+    pub entities_before: Option<Arc<Vec<EntityRecord>>>,
+    /// What rides the player at any depth, players aside (what a server hangs on them): it
+    /// is drawn where they are, not behind with the others.
+    pub riders: Vec<i32>,
     /// The post effects asked for over the world, in order (`GameRenderer.update`'s
     /// list, without the end of frame's): the player's, then a spectated entity's.
     pub post_effects: Vec<String>,
@@ -970,6 +1014,10 @@ pub struct Frame {
     pub has_outlines: bool,
     /// The level's stamp when the frame was made.
     pub terrain_stamp: u64,
+    /// The player does not count as loaded until the camera's section is seen drawn
+    /// ([`crate::level_load`]): which wait this is, for whoever draws the frame to
+    /// answer with ([`crate::session::Session::camera_section_shown`]). 0: none.
+    pub awaiting_section: u64,
 }
 
 /// The most entities a frame carries.
@@ -990,6 +1038,9 @@ impl Frame {
             frozen: false,
             tick_unfrozen: Vec::new(),
             game_time: 0,
+            server_view: 0,
+            spawn_point: None,
+            last_death: None,
             clocks: Vec::new(),
             rain: 0.0,
             thunder: 0.0,
@@ -1041,10 +1092,13 @@ impl Frame {
             enchant_tables: Vec::new(),
             bells: Vec::new(),
             pot_wobbles: Vec::new(),
+            pistons: Vec::new(),
             conduits: Vec::new(),
             beacons: Vec::new(),
             breaking: Vec::new(),
             entities: Arc::new(Vec::new()),
+            entities_before: None,
+            riders: Vec::new(),
             post_effects: Vec::new(),
             camera_entity: None,
             camera_type: crate::perspective::CameraType::FirstPerson,
@@ -1055,6 +1109,7 @@ impl Frame {
             entities_dropped: 0,
             has_outlines: false,
             terrain_stamp: 0,
+            awaiting_section: 0,
         }
     }
 
@@ -1084,12 +1139,90 @@ impl Frame {
         (ms / self.ms_per_tick).clamp(0.0, 1.0)
     }
 
+    /// How far what moves is drawn at `now`: as [`Self::tick_partial_unfrozen`], but going
+    /// on for a little past the tick's end ([`OVERDUE`]). The next tick runs on the game
+    /// thread, and its frame comes a few milliseconds after it is due; standing still
+    /// until then, everything would halt and catch up 20 times a second. Only places and
+    /// turns go by it: what animates may not take more than 1.
+    pub fn motion_tick_unfrozen(&self, now: Instant) -> f32 {
+        let ms = now.saturating_duration_since(self.tick_start).as_secs_f32() * 1000.0;
+        (ms / self.ms_per_tick).clamp(0.0, 1.0 + OVERDUE)
+    }
+
+    /// Where the other entities are drawn at `now`: [`OTHERS_BEHIND_MS`] ago, so at first
+    /// still in the tick before. A tick's frame that comes within that time is never
+    /// missed: they neither halt until it is there nor go on past what is known. What the
+    /// player rides moves with the camera, and nothing is behind while they ride.
+    pub fn others_tick(&self, now: Instant) -> OthersTick {
+        let ms = now.saturating_duration_since(self.tick_start).as_secs_f32() * 1000.0;
+        let behind = match self.carrier() {
+            Some(_) => 0.0,
+            None => OTHERS_BEHIND_MS.min(OVERDUE * self.ms_per_tick),
+        };
+        let partial = (ms - behind) / self.ms_per_tick;
+        if partial < 0.0 && self.entities_before.is_some() {
+            OthersTick {
+                before: true,
+                partial: 1.0 + partial,
+            }
+        } else {
+            OthersTick::at(partial.clamp(0.0, 1.0))
+        }
+    }
+
+    /// The list `at` is about.
+    pub fn others(&self, at: OthersTick) -> &Arc<Vec<EntityRecord>> {
+        match &self.entities_before {
+            Some(before) if at.before => before,
+            _ => &self.entities,
+        }
+    }
+
+    /// The record `e` of the list `at` is about, as it is to be drawn: the tick's own for
+    /// what rides the player.
+    pub fn as_drawn<'a>(&'a self, e: &'a EntityRecord, at: OthersTick) -> &'a EntityRecord {
+        if at.before && self.riders.contains(&e.id) {
+            (self.entities.iter().find(|n| n.id == e.id)).unwrap_or(e)
+        } else {
+            e
+        }
+    }
+
+    /// Whether `id`, which rides `vehicle`, moves with the player and so with the camera:
+    /// the player, what carries them, who else rides that, and what rides the player.
+    pub fn moves_with_player(&self, id: i32, vehicle: Option<i32>) -> bool {
+        id == self.player.entity_id
+            || self
+                .carrier()
+                .is_some_and(|c| id == c || vehicle == Some(c))
+            || self.riders.contains(&id)
+    }
+
+    /// What the player rides, while the camera is theirs: it is drawn with the camera's
+    /// own motion ([`Frame::motion_tick_unfrozen`]), and so is who else rides it.
+    pub fn carrier(&self) -> Option<i32> {
+        self.player.vehicle.filter(|_| self.camera_entity.is_none())
+    }
+
     /// `TickRateManager.isEntityFrozen` as of the frame: the level doesn't run normally
     /// and `id` is neither a player nor carries one. Such an entity is drawn where its
     /// last tick left it (`LevelExtractor.java:267`).
     pub fn tick_entity_frozen(&self, id: i32) -> bool {
         self.frozen && !self.tick_unfrozen.contains(&id)
     }
+}
+
+/// Where something is that a tick took from `old` to `now`, at `motion`
+/// ([`Frame::motion_tick_unfrozen`]). What a fall has brought to the ground
+/// (`on_ground`) stays on it past the tick's end: going on, it would be drawn in the
+/// ground until the next tick's frame, its shadow with nothing to lie on.
+pub fn place_at(old: [f64; 3], now: [f64; 3], on_ground: bool, motion: f32) -> [f64; 3] {
+    let t = f64::from(motion);
+    let mut at: [f64; 3] = std::array::from_fn(|i| old[i] + t * (now[i] - old[i]));
+    if on_ground {
+        at[1] = at[1].max(old[1].min(now[1]));
+    }
+    at
 }
 
 #[derive(Debug)]
@@ -1298,6 +1431,10 @@ pub struct PublishStats {
     pub frames_reused: u64,
 }
 
+/// Numbers each level, over every scene there has been: what a reader keeps under a
+/// level's epoch is never taken for another session's.
+static EPOCHS: AtomicU64 = AtomicU64::new(0);
+
 /// The game thread's side: the only writer.
 #[derive(Debug)]
 pub struct ScenePublisher {
@@ -1329,7 +1466,7 @@ impl ScenePublisher {
     /// is emptied under a new epoch, the queue with it, and readers are told to compare
     /// everything. Returns the epoch.
     pub fn begin_level(&mut self, dims: Dims) -> u64 {
-        self.epoch += 1;
+        self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed) + 1;
         // Queue before terrain, as readers lock them: see `Scene::drain_dirty`.
         let mut q = lock(&self.scene.shared.queue);
         let mut t = self
@@ -1430,10 +1567,10 @@ impl ScenePublisher {
         // Sole owner either way: just made, or counted above with no other handle
         // able to appear (the spare list is this thread's own).
         if let Some(f) = Arc::get_mut(&mut frame) {
+            f.epoch = self.epoch;
             fill(f);
             self.sequence += 1;
             f.sequence = self.sequence;
-            f.epoch = self.epoch;
         }
         self.stats.frames += 1;
         let old = lock(&self.scene.shared.frame).replace(frame);
@@ -1482,6 +1619,32 @@ mod tests {
         let map: HashMap<_, _> = out.into_iter().collect();
         assert_eq!(map.len(), n, "a key was queued twice");
         (map, d)
+    }
+
+    fn some_entity() -> EntityRecord {
+        EntityRecord {
+            id: 0,
+            uuid: 0,
+            entity_type: 0,
+            position: [0.0; 3],
+            old_position: [0.0; 3],
+            y_rot: 0.0,
+            x_rot: 0.0,
+            old_rot: (0.0, 0.0),
+            on_ground: false,
+            pose: 0,
+            baby: false,
+            age: 0,
+            size: [0.0; 2],
+            eye_height: 0.0,
+            flags: 0,
+            vehicle: None,
+            look: None,
+            mob: None,
+            avatar: None,
+            name: None,
+            outline: None,
+        }
     }
 
     const GRID: [(i32, i32); 9] = [
@@ -1718,9 +1881,10 @@ mod tests {
         let (mut level, mut publisher, scene) = world(&GRID, 4096);
         // The loads: each chunk as a whole, loaded, and next to others that loaded.
         let (keys, d) = drain(&scene);
-        assert_eq!(d.epoch, 1);
+        let epoch = publisher.epoch();
+        assert_eq!(d.epoch, epoch);
         // The level's beginning left a rescan; the keys came after it.
-        assert_eq!(d.rescan, Some(Rescan { epoch: 1, stamp: 0 }));
+        assert_eq!(d.rescan, Some(Rescan { epoch, stamp: 0 }));
         assert_eq!(
             keys[&[0, WHOLE_COLUMN, 0]],
             dirty::LOADED | dirty::NEIGHBOUR
@@ -1866,7 +2030,10 @@ mod tests {
         let (keys, d) = drain(&scene);
         assert!(keys.is_empty());
         let rescan = d.rescan.expect("the queue overflowed");
-        assert_eq!((rescan.epoch, rescan.stamp), (1, level.stamp()));
+        assert_eq!(
+            (rescan.epoch, rescan.stamp),
+            (publisher.epoch(), level.stamp())
+        );
         assert!(scene.queue_stats().overflows >= 1);
 
         // The reader recovers from the terrain's stamps alone.
@@ -1912,12 +2079,14 @@ mod tests {
         let mut nether = Level::new(0, 128);
         nether.set_has_skylight(false);
         nether.track_changes(64);
-        assert_eq!(publisher.begin_level(Dims::of(&nether)), 2);
+        let before = publisher.epoch();
+        let epoch = publisher.begin_level(Dims::of(&nether));
+        assert!(epoch > before);
         let (keys, d) = drain(&scene);
         // The old level's keys went with it.
         assert!(keys.is_empty());
-        assert_eq!(d.epoch, 2);
-        assert_eq!(d.rescan, Some(Rescan { epoch: 2, stamp: 0 }));
+        assert_eq!(d.epoch, epoch);
+        assert_eq!(d.rescan, Some(Rescan { epoch, stamp: 0 }));
         assert!(scene.with_terrain(|t| t.is_empty() && t.dims().sections == 8));
         assert!(scene.pin([0, 0, 0]).is_none());
         assert!(!scene.is_current(pin.stamp()));
@@ -1927,14 +2096,24 @@ mod tests {
         publisher.publish_level(&mut nether);
         assert!(!scene.is_current(pin.stamp()));
         let now = scene.pin([0, 0, 0]).unwrap();
-        assert_eq!(now.stamp().epoch, 2);
+        assert_eq!(now.stamp().epoch, epoch);
         assert_eq!(now.sky_light(3, 3, 3), 0);
         // The old pin still reads the old level's planes.
         assert_eq!(pin.block(3, -1, 3), 1);
         // Leaving the level altogether.
         publisher.end_level();
         assert!(scene.frame().is_none() && scene.pin([0, 0, 0]).is_none());
-        assert_eq!(drain(&scene).1.epoch, 3);
+        assert!(drain(&scene).1.epoch > epoch);
+    }
+
+    /// Each session has a scene of its own: the level another server's session starts in
+    /// is not taken for the level of the session before.
+    #[test]
+    fn no_two_sessions_levels_have_the_same_epoch() {
+        let (_, first, _) = world(&[(0, 0)], 64);
+        let (_, second, _) = world(&[(0, 0)], 64);
+        assert_ne!(first.epoch(), second.epoch());
+        assert!(first.epoch() != 0 && second.epoch() != 0);
     }
 
     #[test]
@@ -1980,26 +2159,7 @@ mod tests {
                     entities_mut.clear();
                     entities_mut.extend((0..entities).map(|i| EntityRecord {
                         id: i as i32,
-                        uuid: 0,
-                        entity_type: 0,
-                        position: [0.0; 3],
-                        old_position: [0.0; 3],
-                        y_rot: 0.0,
-                        x_rot: 0.0,
-                        old_rot: (0.0, 0.0),
-                        on_ground: false,
-                        pose: 0,
-                        baby: false,
-                        age: 0,
-                        size: [0.0; 2],
-                        eye_height: 0.0,
-                        flags: 0,
-                        vehicle: None,
-                        look: None,
-                        mob: None,
-                        avatar: None,
-                        name: None,
-                        outline: None,
+                        ..some_entity()
                     }));
                 },
             );
@@ -2008,7 +2168,11 @@ mod tests {
         publish(&mut publisher, 1, 3);
         // A reader holds the first frame while later ones are published.
         let held = scene.frame().unwrap();
-        assert_eq!((held.sequence, held.epoch, held.input_sequence), (1, 1, 1));
+        let epoch = publisher.epoch();
+        assert_eq!(
+            (held.sequence, held.epoch, held.input_sequence),
+            (1, epoch, 1)
+        );
         for i in 2..=40 {
             publish(&mut publisher, i, 5);
         }
@@ -2038,7 +2202,66 @@ mod tests {
             f.partial_tick(t0 + std::time::Duration::from_millis(80)),
             1.0
         );
+        // What moves goes on for a little, until the next tick's frame is there.
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(f.motion_tick_unfrozen(at(25)), 0.5);
+        assert!((f.motion_tick_unfrozen(at(55)) - 1.1).abs() < 1e-6);
+        assert_eq!(f.motion_tick_unfrozen(at(500)), 1.0 + OVERDUE);
+        // The others are 7.5 ms behind: without a tick before, they start this one late.
+        assert_eq!(f.others_tick(at(5)), OthersTick::at(0.0));
+        assert_eq!(f.others_tick(at(500)), OthersTick::at(1.0));
+        let close = |a: OthersTick, before, partial: f32| {
+            assert_eq!(a.before, before, "{a:?}");
+            assert!((a.partial - partial).abs() < 1e-6, "{a:?}, not {partial}");
+        };
+        close(f.others_tick(at(25)), false, 0.35);
+        f.entities_before = Some(Arc::new(Vec::new()));
+        close(f.others_tick(at(0)), true, 0.85);
+        close(f.others_tick(at(5)), true, 0.95);
+        close(f.others_tick(at(10)), false, 0.05);
+        assert!(Arc::ptr_eq(
+            f.others(f.others_tick(at(5))),
+            f.entities_before.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(f.others(f.others_tick(at(10))), &f.entities));
+        // What rides the player is drawn as its own tick has it, not the one before's.
+        let entity = |id, x| EntityRecord {
+            id,
+            position: [x, 0.0, 0.0],
+            ..some_entity()
+        };
+        f.entities = Arc::new(vec![entity(8, 2.0), entity(9, 2.0)]);
+        f.entities_before = Some(Arc::new(vec![entity(8, 1.0), entity(9, 1.0)]));
+        f.riders = vec![9];
+        let x = |f: &Frame, ms| {
+            let tick = f.others_tick(at(ms));
+            let list = f.others(tick);
+            [0, 1].map(|i| f.as_drawn(&list[i], tick).position[0])
+        };
+        assert_eq!((x(&f, 5), x(&f, 10)), ([1.0, 2.0], [2.0, 2.0]));
+        assert!(f.moves_with_player(9, None) && !f.moves_with_player(8, None));
+        // Short ticks: no more than their share.
+        f.ms_per_tick = 10.0;
+        close(f.others_tick(at(1)), true, 0.95);
+        f.ms_per_tick = 50.0;
+        // Nothing is behind for who rides, unless they look out of another's eyes.
+        f.player.vehicle = Some(3);
+        close(f.others_tick(at(5)), false, 0.1);
+        f.camera_entity = Some(4);
+        close(f.others_tick(at(5)), true, 0.95);
         f.frozen = true;
         assert_eq!(f.partial_tick(t0), 1.0);
+    }
+
+    #[test]
+    fn what_has_landed_stays_on_the_ground_while_the_next_tick_is_late() {
+        let (old, now) = ([0.0, 64.5, 0.0], [1.0, 64.0, -1.0]);
+        // Falling, it goes on in every direction.
+        assert_eq!(place_at(old, now, false, 1.125), [1.125, 63.9375, -1.125]);
+        // Landed, only along the ground; until then as ever.
+        assert_eq!(place_at(old, now, true, 1.125), [1.125, 64.0, -1.125]);
+        assert_eq!(place_at(old, now, true, 0.5), [0.5, 64.25, -0.5]);
+        // A step up goes on.
+        assert_eq!(place_at(now, old, true, 1.125)[1], 64.5625);
     }
 }

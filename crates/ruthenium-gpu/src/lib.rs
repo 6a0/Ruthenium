@@ -1,11 +1,12 @@
 //! Ruthenium's Vulkan layer.
 //!
 //! The baseline is Vulkan 1.2 plus dynamic rendering, synchronization2 (core in 1.3, or
-//! as extensions), timeline semaphores and the descriptor-indexing subset for one indexed
-//! texture table: less than vanilla 26.3's Vulkan backend needs, so any GPU that runs
-//! vanilla on Vulkan runs Ruthenium. Everything else (multi-draw indirect, shader draw
-//! parameters, anisotropic filtering, newer extensions) is probed into [`DeviceCaps`] and
-//! used only with a fallback.
+//! as extensions) and timeline semaphores: less than vanilla 26.3's Vulkan backend needs,
+//! so any GPU that runs vanilla on Vulkan runs Ruthenium. The one indexed texture table
+//! uses the descriptor-indexing subset where the device has it and a table of fixed size
+//! where it does not ([`TextureTablePath`]). Everything else (multi-draw indirect, shader
+//! draw parameters, anisotropic filtering, newer extensions) is probed into
+//! [`DeviceCaps`] and used only with a fallback.
 //!
 //! On macOS the same code runs on Metal through MoltenVK, enumerated as a portability
 //! driver; the portability subset is enabled whenever the device reports it.
@@ -16,6 +17,7 @@ mod depth;
 mod depth_shot;
 mod device;
 mod encoder;
+mod fixed_table;
 mod frame;
 mod frame_data;
 mod instance;
@@ -25,6 +27,7 @@ mod pipeline;
 mod pool;
 mod readback;
 mod reserve;
+mod retired;
 mod screenshot;
 mod staging;
 mod stream;
@@ -43,10 +46,12 @@ pub use depth::{DEPTH_CLEAR, DepthTarget};
 pub use depth_shot::DepthShot;
 pub use device::{
     DEFAULT_TEXTURE_SLOTS, DescriptorLimits, DeviceCaps, Gpu, GpuOptions, MAX_TEXTURE_SLOTS,
-    MIN_TEXTURE_SLOTS, OptionalFeatures, PortabilitySubset, PretendSrgb, Rejected,
-    SwapchainMaintenance, TextureTableLimits, TextureTablePath, VertexAttribute, VertexLayoutCheck,
+    MIN_FIXED_TEXTURE_SLOTS, MIN_TEXTURE_SLOTS, OptionalFeatures, PortabilitySubset, PretendSrgb,
+    Rejected, SwapchainMaintenance, TextureTableLimits, TextureTablePath, VertexAttribute,
+    VertexLayoutCheck,
 };
 pub use encoder::{Encoder, MAX_INDIRECT_DRAWS, Pass};
+pub use fixed_table::{fixed_table_spirv, indexes_non_uniformly};
 pub use frame::{
     ACQUIRE_TIMEOUT, Acquired, FrameCounters, FrameCtx, FrameLoop, FrameTimings, GpuTime, GpuZone,
     Handover, MAX_FRAME_WAITS, MAX_FRAMES_IN_FLIGHT, MAX_GPU_ZONES, Presented, SwapchainInfo,
@@ -115,7 +120,7 @@ impl fmt::Display for Error {
             Error::NoSuitableDevice(rejected) => {
                 writeln!(
                     f,
-                    "no GPU supports what Ruthenium needs (Vulkan 1.2 with dynamic rendering, synchronization2 and descriptor indexing); updating the graphics driver usually fixes this:"
+                    "no GPU supports what Ruthenium needs (Vulkan 1.2 with dynamic rendering and synchronization2); updating the graphics driver usually fixes this:"
                 )?;
                 for r in rejected {
                     writeln!(f, "  {}: {}", r.name, r.reasons.join(", "))?;

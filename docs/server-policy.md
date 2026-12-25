@@ -23,7 +23,7 @@ The list grows as modules are added. Use `"*"` to turn off every module a server
 
 ## The message
 
-Ruthenium registers `ruthenium:policy` with `minecraft:register` during the configuration phase and again when the player joins a level. It also sends the brand `ruthenium`.
+Ruthenium registers `ruthenium:policy` with `minecraft:register` at the end of the configuration phase and again when the player joins a level. It also sends the brand `ruthenium`.
 
 The message's payload is a JSON object in UTF-8: the whole payload, with no length prefix.
 

@@ -2,10 +2,12 @@
 //! `config/client.toml` in Ruthenium's data folder.
 //!
 //! Reading is forgiving: a missing file, key or section, or a value of the wrong type or
-//! out of range, takes the default (a broken file is reported once). Saving writes the
-//! whole file, with comments, to a new file beside it, then moves the previous one to
-//! `client.toml_old` and the new one into place, as `servers.dat` is saved.
+//! out of range, takes the default. A file that is broken as a whole is kept as
+//! `client.toml_broken`, and `client.toml_old` is used. Saving writes the whole file, with
+//! comments, to a new file beside it, keeps the previous one as `client.toml_old` and moves
+//! the new one into place.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ruthenium_audio::music::MusicFrequency;
@@ -14,6 +16,7 @@ use ruthenium_protocol::packets::{ChatVisibility, ParticleStatus};
 use ruthenium_protocol::text::Lang;
 use ruthenium_render::clouds::CloudMode;
 use ruthenium_render::weather;
+use ruthenium_sim::debug_screen::{DebugEntries, DebugEntryStatus, HITBOXES};
 use ruthenium_sim::input::MouseOptions;
 use ruthenium_sim::keybinds::{self, Action, Category, Key, KeyBinds};
 use ruthenium_ui::hud::{AttackIndicator, ChatOptions};
@@ -207,7 +210,7 @@ pub const FOV_MAX: u32 = 110;
 const FOV_NORMAL: u32 = 70;
 /// The largest GUI Scale offered (0: as large as fits; a scale that does not fit is not
 /// taken).
-const GUI_SCALE_MAX: u32 = 8;
+pub const GUI_SCALE_MAX: u32 = 8;
 /// Steps of the sensitivity slider over 0 to 1: one for each percent vanilla shows.
 const SENSITIVITY_STEPS: usize = 200;
 /// Vanilla's Glint Speed and Glint Strength until they are set, in percent
@@ -484,7 +487,10 @@ pub struct Settings {
     pub pause_on_lost_focus: bool,
     /// Entities' hitboxes are drawn (vanilla's `entity_hitboxes` debug entry, which
     /// F3 + B flips; kept in `debug-profile.json` there).
-    pub debug_hitboxes: bool,
+    pub debug_entries: DebugEntries,
+    /// The scale the debug screen is drawn at (`debugGuiScale`): -1 the GUI's, 0 half the
+    /// largest that fits, else a scale.
+    pub debug_gui_scale: i32,
     /// Attack and Use toggle instead of being held (vanilla's `toggleAttack`,
     /// `toggleUse`).
     pub toggle_attack: bool,
@@ -794,6 +800,20 @@ fn volume_label(s: SoundSource) -> (&'static str, &'static str) {
     }
 }
 
+/// The debug screen's entries as the file has them; a file from before there were any
+/// may say that the hitboxes are drawn.
+fn debug_entries(controls: Option<&toml::Table>) -> DebugEntries {
+    let get = |key: &str| controls.and_then(|t| t.get(key));
+    if let Some(saved) = get("debug_entries").and_then(toml::Value::as_str) {
+        return DebugEntries::load(saved);
+    }
+    let mut entries = DebugEntries::default();
+    if get("debug_hitboxes").and_then(toml::Value::as_bool) == Some(true) {
+        entries.set_status(HITBOXES, DebugEntryStatus::AlwaysOn);
+    }
+    entries
+}
+
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
@@ -823,7 +843,8 @@ impl Default for Settings {
             operator_items_tab: false,
             advanced_tooltips: false,
             pause_on_lost_focus: true,
-            debug_hitboxes: false,
+            debug_entries: DebugEntries::default(),
+            debug_gui_scale: 0,
             toggle_attack: false,
             toggle_use: false,
             sprint_window: SPRINT_WINDOW,
@@ -1713,7 +1734,12 @@ impl Settings {
             operator_items_tab: flag(controls, "operator_items_tab", d.operator_items_tab),
             advanced_tooltips: flag(controls, "advanced_tooltips", d.advanced_tooltips),
             pause_on_lost_focus: flag(controls, "pause_on_lost_focus", d.pause_on_lost_focus),
-            debug_hitboxes: flag(controls, "debug_hitboxes", d.debug_hitboxes),
+            debug_entries: debug_entries(controls),
+            debug_gui_scale: get(controls, "debug_gui_scale")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|v| (-1..=GUI_SCALE_MAX as i32).contains(v))
+                .unwrap_or(d.debug_gui_scale),
             toggle_attack: flag(controls, "toggle_attack", d.toggle_attack),
             toggle_use: flag(controls, "toggle_use", d.toggle_use),
             sprint_window,
@@ -1921,7 +1947,7 @@ impl Settings {
         let (label, detail, control) = match row {
             Row::FrameStats => (
                 "Frame Stats",
-                "Frame rate and frame times in a corner; F3 too",
+                "Frame rate and frame times in a corner",
                 Switch,
             ),
             Row::ReduceMotion => (
@@ -2942,8 +2968,10 @@ impl Settings {
              discrete_scroll = {}\n\
              # Whether the game pauses when the window is out of focus (F3 + P).\n\
              pause_on_lost_focus = {}\n\
-             # Whether entities' hitboxes are drawn (F3 + B).\n\
-             debug_hitboxes = {}\n",
+             # What the debug screen (F3) shows: \"default\", \"performance\", or each entry's\n\
+             # status (never, inOverlay, alwaysOn); and its scale (-1: the GUI's, 0: auto).\n\
+             debug_entries = \"{}\"\n\
+             debug_gui_scale = {}\n",
             self.toggle_attack,
             self.toggle_use,
             self.auto_jump,
@@ -2951,7 +2979,8 @@ impl Settings {
             self.wheel_sensitivity,
             self.discrete_scroll,
             self.pause_on_lost_focus,
-            self.debug_hitboxes,
+            self.debug_entries.saved(),
+            self.debug_gui_scale,
         )
     }
 
@@ -3089,8 +3118,83 @@ pub struct SettingsFile {
     has_auto_suggestions: bool,
     /// True when no saved `client.toml` existed yet at load time (first launch).
     is_new: bool,
+    /// What [`SettingsFile::import_vanilla`] took, by its place in [`IMPORTS`].
+    imported: Option<(VanillaOptions, Vec<usize>)>,
+    /// What was wrong with the file, until the player is told.
+    trouble: Option<Trouble>,
+    /// The file is broken and a copy of it is kept: the next save goes over it, and what
+    /// was saved before it stays.
+    over_broken: bool,
     /// Monotonic counter bumped whenever `settings` is mutated in-memory.
     revision: u64,
+}
+
+/// What was wrong with a file of settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trouble {
+    /// It is damaged (a mistake in an edit by hand, a write that a power cut ended).
+    /// `before`: what was saved before it is used, not the defaults. `kept`: a copy of it
+    /// is beside it.
+    Damaged { before: bool, kept: bool },
+    /// It can't be read at all: the defaults are used, and nothing is written.
+    Unreadable,
+}
+
+impl Trouble {
+    /// What the player is told, of the file `name`: whose `what` it holds.
+    pub(crate) fn told(self, what: &str, name: &str) -> (String, String) {
+        match self {
+            Trouble::Damaged { before, kept } => {
+                let used = if before {
+                    "The version before it is used."
+                } else {
+                    "The defaults are used."
+                };
+                let kept = if kept {
+                    format!(" The damaged one is kept as {name}{BROKEN}.")
+                } else {
+                    String::new()
+                };
+                (format!("{what} file is damaged"), format!("{used}{kept}"))
+            }
+            Trouble::Unreadable => (
+                format!("{what} file can't be read"),
+                "The defaults are used, and changes aren't saved.".into(),
+            ),
+        }
+    }
+}
+
+/// What a broken file's copy has after its name, and what the one saved before has.
+const BROKEN: &str = "_broken";
+const OLD: &str = "_old";
+
+/// `path` with `end` after its name.
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(end);
+    path.with_file_name(name)
+}
+
+/// Keeps a copy of the broken file `path` beside it (whether that worked), and reads what
+/// was saved before it with `parse`, if that is there and whole.
+pub(crate) fn recover<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> (Option<T>, Trouble) {
+    let kept = match std::fs::copy(path, beside(path, BROKEN)) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("[ruthenium] could not copy {}: {e}", path.display());
+            false
+        }
+    };
+    let before = std::fs::read_to_string(beside(path, OLD))
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .and_then(|t| parse(&t));
+    let trouble = Trouble::Damaged {
+        before: before.is_some(),
+        kept,
+    };
+    (before, trouble)
 }
 
 /// How one setting is taken from vanilla's options: `None` where the file doesn't give
@@ -3407,8 +3511,30 @@ impl SettingsFile {
             unset: Vec::new(),
             has_auto_suggestions: true,
             is_new: false,
+            imported: None,
+            trouble: None,
+            over_broken: false,
             revision: 0,
         }
+    }
+
+    /// What was wrong with the file, to tell the player once.
+    pub(crate) fn take_trouble(&mut self) -> Option<Trouble> {
+        self.trouble.take()
+    }
+
+    /// The preset of `tier` on a first launch: what was just taken from vanilla's options
+    /// is the player's own choice, and stays.
+    pub fn apply_first_tier(&mut self, tier: QualityTier) {
+        self.settings.game.apply_tier(tier);
+        if let Some((vanilla, taken)) = self.imported.take() {
+            let mut with_vanillas = self.settings.clone();
+            for i in taken {
+                (IMPORTS[i].2)(&vanilla, &mut with_vanillas);
+            }
+            self.settings.game = with_vanillas.game;
+        }
+        self.bump_revision();
     }
 
     /// True when loaded from a path that did not yet exist on disk.
@@ -3426,46 +3552,75 @@ impl SettingsFile {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Reads `path`; a missing file gives the defaults, a broken one too (with a warning).
+    /// Reads `path`. A missing file gives the defaults. A broken one gives what was saved
+    /// before it, or else the defaults: a copy of it is kept, and it is not written over
+    /// until a setting changes. One that can't be read is left alone.
     pub fn load(path: PathBuf) -> SettingsFile {
-        let settings = match std::fs::read_to_string(&path) {
-            Ok(text) => Settings::parse(&text).unwrap_or_else(|e| {
-                eprintln!(
-                    "[ruthenium] {}: {e}; using the default settings",
-                    path.display()
-                );
-                Settings::default()
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        let whole = |text: &str| match text.trim() {
+            "" => Err("it is empty".to_owned()),
+            _ => Settings::parse(text),
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // (Not text: broken, as one that doesn't parse.)
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return SettingsFile::damaged(path, &e.to_string());
+            }
             Err(e) => {
                 eprintln!(
-                    "[ruthenium] could not read {}: {e}; using the default settings",
+                    "[ruthenium] could not read {}: {e}; using the default settings, and \
+                     changes are not saved",
                     path.display()
                 );
-                Settings::default()
+                return SettingsFile {
+                    trouble: Some(Trouble::Unreadable),
+                    ..SettingsFile::transient()
+                };
             }
         };
-        let text = std::fs::read_to_string(&path);
-        let is_new = matches!(&text, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-        let has_mouse = text.as_ref().is_ok_and(|t| Settings::has_mouse(t));
-        let has_keys = text.as_ref().is_ok_and(|t| Settings::has_keys(t));
-        let has_sound = text.as_ref().is_ok_and(|t| Settings::has_sound(t));
-        let has_chat_drafts = text.as_ref().is_ok_and(|t| Settings::has_chat_drafts(t));
-        let has_auto_suggestions = text
-            .as_ref()
-            .is_ok_and(|t| Settings::has_auto_suggestions(t));
+        let settings = match text.as_deref().map(whole) {
+            None => Settings::default(),
+            Some(Ok(settings)) => settings,
+            Some(Err(e)) => return SettingsFile::damaged(path, &e),
+        };
+        let text = text.as_deref();
         SettingsFile {
             saved: settings.clone(),
             settings,
             path: Some(path),
-            has_mouse,
-            has_keys,
-            has_sound,
-            has_chat_drafts,
-            unset: unset_imports(text.as_deref().ok()),
-            has_auto_suggestions,
-            is_new,
-            revision: 0,
+            has_mouse: text.is_some_and(Settings::has_mouse),
+            has_keys: text.is_some_and(Settings::has_keys),
+            has_sound: text.is_some_and(Settings::has_sound),
+            has_chat_drafts: text.is_some_and(Settings::has_chat_drafts),
+            unset: unset_imports(text),
+            has_auto_suggestions: text.is_some_and(Settings::has_auto_suggestions),
+            is_new: text.is_none(),
+            ..SettingsFile::transient()
+        }
+    }
+
+    /// The settings where the file `path` is broken. Nothing is taken from vanilla's
+    /// options: that would write the file.
+    fn damaged(path: PathBuf, why: &str) -> SettingsFile {
+        let (before, trouble) = recover(&path, |t| Settings::parse(t).ok());
+        eprintln!(
+            "[ruthenium] {}: {why}; using {}",
+            path.display(),
+            if before.is_some() {
+                "the settings saved before"
+            } else {
+                "the default settings"
+            }
+        );
+        let settings = before.unwrap_or_default();
+        SettingsFile {
+            saved: settings.clone(),
+            settings,
+            path: Some(path),
+            over_broken: matches!(trouble, Trouble::Damaged { kept: true, .. }),
+            trouble: Some(trouble),
+            ..SettingsFile::transient()
         }
     }
 
@@ -3477,13 +3632,14 @@ impl SettingsFile {
             return;
         }
         if let Some((vanilla, from)) = read() {
-            let taken = unset
-                .iter()
-                .filter(|&&i| (IMPORTS[i].2)(&vanilla, &mut self.settings).is_some())
-                .count();
+            let of = unset.len();
+            let taken: Vec<usize> = unset
+                .into_iter()
+                .filter(|&i| (IMPORTS[i].2)(&vanilla, &mut self.settings).is_some())
+                .collect();
             eprintln!(
-                "[ruthenium] {taken} of {} options from {}{}",
-                unset.len(),
+                "[ruthenium] {} of {of} options from {}{}",
+                taken.len(),
                 from.display(),
                 vanilla
                     .stopped_at
@@ -3492,6 +3648,7 @@ impl SettingsFile {
                         " (vanilla stops reading it at {s})"
                     ))
             );
+            self.imported = Some((vanilla, taken));
         }
         // Written even when they are the defaults, so the import happens once.
         self.saved.game.brightness = f64::NAN;
@@ -3621,34 +3778,47 @@ impl SettingsFile {
             self.saved = self.settings.clone();
             return;
         };
-        match write_atomically(path, &self.settings.to_toml()) {
-            Ok(()) => self.saved = self.settings.clone(),
+        match write_over(path, &self.settings.to_toml(), !self.over_broken) {
+            Ok(()) => {
+                self.saved = self.settings.clone();
+                self.over_broken = false;
+            }
             Err(e) => eprintln!("[ruthenium] could not save {}: {e}", path.display()),
         }
     }
 }
 
-/// Writes `text` beside `path`, keeps the old file as `<name>_old`, then moves the new
-/// one into place.
+/// Writes `text` to `path` so that a crash or a power cut leaves the old file or the new
+/// one, and keeps the old one as `<name>_old`.
 pub(crate) fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    write_over(path, text, true)
+}
+
+/// As [`write_atomically`]; without `keep`, what `<name>_old` holds stays there.
+pub(crate) fn write_over(path: &Path, text: &str, keep: bool) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let name = path.file_name().map_or_else(
-        || "client.toml".into(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let new = path.with_file_name(format!("{name}_new"));
-    let old = path.with_file_name(format!("{name}_old"));
-    std::fs::write(&new, text)?;
-    if path.exists() {
-        std::fs::rename(path, &old)?;
+    // (Another client may be writing the same file.)
+    let new = beside(path, &format!("_new{}", std::process::id()));
+    let written = std::fs::File::create(&new).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    let moved = written.and_then(|()| {
+        if keep && path.exists() {
+            let old = beside(path, OLD);
+            let _ = std::fs::remove_file(&old);
+            if std::fs::hard_link(path, &old).is_err() {
+                std::fs::copy(path, &old)?;
+            }
+        }
+        std::fs::rename(&new, path)
+    });
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&new);
     }
-    if let Err(e) = std::fs::rename(&new, path) {
-        let _ = std::fs::rename(&old, path);
-        return Err(e);
-    }
-    Ok(())
+    moved
 }
 
 #[cfg(test)]
@@ -3739,7 +3909,8 @@ mod tests {
             operator_items_tab: true,
             advanced_tooltips: true,
             pause_on_lost_focus: false,
-            debug_hitboxes: true,
+            debug_entries: DebugEntries::load("entity_hitboxes=alwaysOn,fps=inOverlay"),
+            debug_gui_scale: 2,
             toggle_attack: true,
             toggle_use: true,
             sprint_window: 0,
@@ -4470,6 +4641,125 @@ vsync = true
         let old = std::fs::read_to_string(path.with_file_name("client.toml_old")).unwrap();
         assert!(old.contains("max_fps = \"unlimited\""));
         assert_eq!(SettingsFile::load(path).settings.max_fps, Some(60));
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_and_what_was_saved_before_it_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("client.toml");
+        let read = |end: &str| std::fs::read_to_string(beside(&path, end)).ok();
+        let none = || -> Option<(VanillaOptions, PathBuf)> { panic!("nothing is imported") };
+        let mut f = SettingsFile::load(path.clone());
+        f.settings.max_fps = Some(60);
+        f.save();
+        f.settings.max_fps = Some(70);
+        f.save();
+        assert_eq!((f.take_trouble(), f.is_new()), (None, true));
+        let before = read("_old").unwrap();
+        // A mistake in an edit, an empty file, one that isn't text.
+        for broken in [&b"[display\nvsync = no"[..], b" \n", b"\0\0\xFF\xFE"] {
+            std::fs::write(&path, broken).unwrap();
+            let mut f = SettingsFile::load(path.clone());
+            assert_eq!(f.settings.max_fps, Some(60), "the one saved before");
+            assert!(!f.is_new(), "no preset goes over it");
+            f.import_vanilla(none);
+            f.save();
+            assert_eq!(std::fs::read(&path).unwrap(), broken, "nothing changed");
+            assert_eq!(std::fs::read(beside(&path, "_broken")).unwrap(), broken);
+            let trouble = f.take_trouble().unwrap();
+            assert_eq!(
+                trouble,
+                Trouble::Damaged {
+                    before: true,
+                    kept: true
+                }
+            );
+            let (_, message) = trouble.told("Settings", "client.toml");
+            assert!(message.contains("client.toml_broken"), "{message}");
+            // A change is saved over it, and the good one before it isn't lost for it.
+            f.settings.vsync = !f.settings.vsync;
+            f.save();
+            assert_eq!(read("_old").as_ref(), Some(&before));
+            assert_eq!(std::fs::read(beside(&path, "_broken")).unwrap(), broken);
+            let again = SettingsFile::load(path.clone());
+            assert_eq!((again.settings, again.trouble), (f.settings.clone(), None));
+            // And the save after that keeps the one before it again.
+            f.settings.vsync = !f.settings.vsync;
+            f.save();
+            assert_ne!(read("_old").as_ref(), Some(&before));
+            std::fs::write(beside(&path, "_old"), &before).unwrap();
+        }
+        // Nothing before it: the defaults.
+        std::fs::remove_file(beside(&path, "_old")).unwrap();
+        std::fs::write(&path, "[display").unwrap();
+        let mut f = SettingsFile::load(path.clone());
+        assert_eq!(f.settings, Settings::default());
+        assert!(matches!(
+            f.take_trouble(),
+            Some(Trouble::Damaged { before: false, .. })
+        ));
+        assert_eq!(f.take_trouble(), None, "told once");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("client.toml");
+        std::fs::write(&path, "[display]\nvsync = false\n").unwrap();
+        let mode = |m| std::fs::set_permissions(&path, PermissionsExt::from_mode(m)).unwrap();
+        mode(0);
+        if std::fs::read(&path).is_ok() {
+            return; // (Root reads anything.)
+        }
+        let mut f = SettingsFile::load(path.clone());
+        assert_eq!(f.take_trouble(), Some(Trouble::Unreadable));
+        f.settings.max_fps = Some(60);
+        f.save();
+        mode(0o600);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "[display]\nvsync = false\n");
+    }
+
+    #[test]
+    fn writing_leaves_nothing_beside_the_file_but_the_old_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.toml");
+        for text in ["1", "2", "3"] {
+            write_atomically(&path, text).unwrap();
+        }
+        let mut names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.toml", "a.toml_old"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "3");
+        assert_eq!(std::fs::read_to_string(beside(&path, OLD)).unwrap(), "2");
+    }
+
+    #[test]
+    fn a_first_launchs_preset_leaves_what_vanilla_had() {
+        let tmp = tempfile::tempdir().unwrap();
+        let load = |name: &str| SettingsFile::load(tmp.path().join(name));
+        let options = "version:4671\nrenderDistance:9\nrenderClouds:\"false\"\nfov:0.5\n";
+        let mut f = load("a.toml");
+        f.import_vanilla(|| Some((VanillaOptions::read(options), PathBuf::from("options.txt"))));
+        // (What a command line sets afterwards is not the game's options: it stays.)
+        f.settings.vsync = !Settings::default().vsync;
+        f.apply_first_tier(QualityTier::High);
+        let g = &f.settings.game;
+        assert_eq!((g.render_distance, g.clouds), (9, CloudMode::Off));
+        assert_eq!(g.entity_distance, 1.5, "the preset's: vanilla said nothing");
+        assert_ne!(f.settings.vsync, Settings::default().vsync);
+        // Without vanilla's options it is the preset as it is.
+        let mut f = load("b.toml");
+        f.import_vanilla(|| None);
+        f.apply_first_tier(QualityTier::High);
+        let mut preset = GameOptions::default();
+        preset.apply_tier(QualityTier::High);
+        assert_eq!(f.settings.game, preset);
     }
 
     #[test]

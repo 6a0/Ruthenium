@@ -21,12 +21,16 @@ dev-offline = ["ruthenium-net/dev-offline", "ruthenium-update/dev-source"]
 # Release builds: carry the exporter bundle (`cargo xtask exporters`, built first) in the
 # executable, so the one file can prepare the game.
 bundled-exporters = ["ruthenium-prepare/bundled-exporters"]
+# Release builds: carry the licences of everything in them (`cargo xtask licences`, run
+# first), for `ruthenium licences`.
+bundled-licences = []
 # Release builds: started with no arguments from anywhere but its place, the program offers
 # to install itself there (`install`). Installed, it has nothing beside it: the exporter
-# bundle goes inside.
-self-install = ["bundled-exporters"]
+# bundle and the licences go inside.
+self-install = ["bundled-exporters", "bundled-licences"]
 
 [dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 profiling = "1.0.18"
 ruthenium-assets = { path = "../ruthenium-assets" }
 ruthenium-audio = { path = "../ruthenium-audio", features = ["device"] }
@@ -46,6 +50,6 @@ serde_json = "1.0.154"
 toml = "1.2.1"
 
 [dev-dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 sha2 = "0.11.1"
 tempfile = "3.27.0"

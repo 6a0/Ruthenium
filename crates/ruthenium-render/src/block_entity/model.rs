@@ -517,6 +517,7 @@ pub struct DirectArmourPart {
 pub struct ModelSet {
     /// Positions in sixteenths of a block, in the part's own space.
     quads: Vec<ModelFace>,
+    pub(super) cape_mesh: Option<super::cape::Mesh>,
     /// First `Model::ALL.len()` entries match [`Model::ALL`]; remaining entries are
     /// every other exported layer from `model_layers.bin` (mobs and overlays).
     models: Vec<Vec<Part>>,
@@ -565,6 +566,7 @@ impl ModelSet {
     ) -> Result<ModelSet, String> {
         let mut set = ModelSet {
             quads: Vec::new(),
+            cape_mesh: None,
             models: Vec::new(),
             by_name: FastMap::default(),
             animations,
@@ -609,6 +611,15 @@ impl ModelSet {
         }
         set.compute_humanoid_cache();
         set.bake_merged_resting();
+        let mut cape = set.models[Model::Cape.index()]
+            .iter()
+            .filter(|p| p.quads > 0);
+        if let Some(part) = cape.next()
+            && cape.next().is_none()
+            && part.quads == 6
+        {
+            set.cape_mesh = super::cape::Mesh::bake(&mut set.quads, part.first_quad as usize);
+        }
         Ok(set)
     }
 

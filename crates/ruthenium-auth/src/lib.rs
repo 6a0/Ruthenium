@@ -301,15 +301,18 @@ impl ServerJoin {
     }
 }
 
-/// Opens `url` in the system browser.
+/// Opens `url` in the system browser. The program that does it is named by its whole path
+/// on Windows, which looks beside the running program before its own folder: at the first
+/// run that is where the browser puts downloads.
 pub fn open_browser(url: &str) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut cmd = if cfg!(target_os = "windows") {
-        let mut c = Command::new("rundll32");
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut c = Command::new(PathBuf::from(windows).join(r"System32\rundll32.exe"));
         c.args(["url.dll,FileProtocolHandler", url]);
         c
     } else if cfg!(target_os = "macos") {
-        let mut c = Command::new("open");
+        let mut c = Command::new("/usr/bin/open");
         c.arg(url);
         c
     } else {

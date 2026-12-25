@@ -299,6 +299,56 @@ fn a_step_moves_the_block_entities_its_ticks() {
     assert_eq!(opened, [0.1, 0.2, 0.2, 0.2]);
 }
 
+/// A piston told to extend hands the frame its head and the block before it on their
+/// way, half a block a tick, until the server says what stands there.
+#[test]
+fn a_pistons_head_and_what_it_pushes_are_in_the_frame() {
+    use crate::block::state;
+    use crate::direction::Direction;
+    let Some(physics) = physics() else {
+        return;
+    };
+    let mut r = start(Some(physics));
+    let pos = [10, 4, 10];
+    let piston = state::set_dir(
+        state::default_of("minecraft:piston"),
+        "facing",
+        Direction::Up,
+    );
+    let stone = state::default_of("minecraft:stone");
+    r.packet(play::Clientbound::BlockUpdate { pos, state: piston });
+    r.packet(play::Clientbound::BlockUpdate {
+        pos: [10, 5, 10],
+        state: stone,
+    });
+    assert!(r.frame(50).pistons.is_empty());
+    r.packet(play::Clientbound::BlockEvent {
+        pos,
+        b0: 0,
+        b1: 1,
+        block: 0,
+    });
+    let first = r.frame(0);
+    let [head, pushed] = first.pistons[..] else {
+        panic!("two blocks move: {:?}", first.pistons);
+    };
+    assert!(state::is(head.moved, "minecraft:piston_head") && head.source && head.extending);
+    assert_eq!((head.pos, head.from()), ([10, 5, 10], pos));
+    assert_eq!((pushed.pos, pushed.moved), ([10, 6, 10], stone));
+    assert_eq!(pushed.offset(pushed.progress(1.0)), [0.0, -1.0, 0.0]);
+    let progress: Vec<_> = (0..3)
+        .map(|_| {
+            let f = r.frame(50);
+            (f.pistons[0].old, f.pistons[0].now)
+        })
+        .collect();
+    assert_eq!(progress, [(0.0, 0.5), (0.5, 1.0), (1.0, 1.0)]);
+    for (pos, state) in [(head.pos, head.moved), (pushed.pos, stone)] {
+        r.packet(play::Clientbound::BlockUpdate { pos, state });
+    }
+    assert!(r.frame(0).pistons.is_empty());
+}
+
 /// A time packet with `game_time` handled in a frame `ms` after the last; the frame.
 fn time_after(r: &mut Rig, game_time: i64, ms: i64) -> Arc<Frame> {
     r.packet(play::Clientbound::SetTime {
@@ -587,4 +637,44 @@ fn a_frozen_level_animates_nothing() {
     let f = r.frame(50);
     assert!(f.particles.sequence > before);
     assert!(!f.particles.records.is_empty());
+}
+
+/// The fps charts' subscription to the server's tick times goes out as the connection
+/// ticks, right behind the ping request and before the tick's end; once when the charts
+/// come up and once when they go.
+#[test]
+fn the_tick_times_are_asked_for_before_the_ticks_end() {
+    use crate::debug_screen::DebugWants;
+    use ruthenium_data::v26_3::packets::play as pl;
+    let mut r = start(None);
+    r.frame(50);
+    let mut tick = |charts| {
+        r.game.debug_screen.shared.set_wants(DebugWants {
+            ticks: charts,
+            ping: charts,
+            ..DebugWants::default()
+        });
+        r.remote.sent();
+        r.frame(50);
+        let sent: Vec<Vec<u8>> = (r.remote.sent().into_iter())
+            .filter_map(|s| match s {
+                Sent::Packet(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let at = |id: pl::Serverbound| sent.iter().position(|p| p[0] == id.id() as u8);
+        let asked = at(pl::Serverbound::DebugSubscriptionRequest);
+        if let Some(i) = asked {
+            assert!(Some(i) < at(pl::Serverbound::ClientTickEnd));
+            if charts {
+                assert_eq!(at(pl::Serverbound::PingRequest), Some(i - 1));
+            }
+        }
+        asked.map(|i| sent[i].clone())
+    };
+    assert_eq!(tick(false), None);
+    assert_eq!(tick(true), Some(play::debug_subscription_request(&[0])));
+    assert_eq!(tick(true), None);
+    assert_eq!(tick(false), Some(play::debug_subscription_request(&[])));
+    assert_eq!(tick(false), None);
 }

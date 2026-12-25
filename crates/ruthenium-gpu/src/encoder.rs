@@ -9,7 +9,7 @@
 //! data and the texture table; indexed draws from a vertex buffer; and many of those in
 //! one call, their commands read from the frame's data (multi-draw indirect, where the
 //! GPU has it); and a pause in a pass that lets what its draws wrote into buffers
-//! settle, for the steps that hide terrain behind terrain ([`Occlusion`]).
+//! settle, for the steps that hide terrain behind terrain ([`Pass::run_cull_write`]).
 
 use std::sync::Arc;
 
@@ -43,6 +43,11 @@ pub struct Encoder<'f> {
     gpu: Arc<Gpu>,
     ctx: &'f FrameCtx,
     layout: vk::PipelineLayout,
+    /// The frame's copy of the texture table, and what is bound at set 0 now: that, or
+    /// on the fixed table its copy that hides the target of the pass begun last
+    /// ([`TextureTable::set_for_pass_into`]).
+    table: vk::DescriptorSet,
+    bound_table: vk::DescriptorSet,
 }
 
 impl std::fmt::Debug for Encoder<'_> {
@@ -75,6 +80,7 @@ impl<'f> Encoder<'f> {
         // SAFETY: ctx is a frame being recorded (only FrameLoop::begin makes one, and
         // submitting consumes it); sets 0, 1 and 2 match the shared pipeline layout.
         unsafe {
+            textures.lay_out_fresh_targets(ctx.cmd);
             gpu.device.cmd_bind_descriptor_sets(
                 ctx.cmd,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -88,6 +94,28 @@ impl<'f> Encoder<'f> {
             gpu: gpu.clone(),
             ctx,
             layout: layout.raw(),
+            table: sets[0],
+            bound_table: sets[0],
+        }
+    }
+
+    /// Binds `set` at set 0 for the pass about to begin, unless it is bound.
+    fn bind_table(&mut self, set: vk::DescriptorSet) {
+        if self.bound_table == set {
+            return;
+        }
+        self.bound_table = set;
+        // SAFETY: the frame is being recorded; `set` is the frame's copy of the texture
+        // table or a copy of that, of the layout's set 0, which has no dynamic offsets.
+        unsafe {
+            self.gpu.device.cmd_bind_descriptor_sets(
+                self.ctx.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
         }
     }
 
@@ -110,6 +138,7 @@ impl<'f> Encoder<'f> {
             target.format,
             "pipelines for the window"
         );
+        self.bind_table(self.table);
         // The acquire semaphore is waited at COLOR_ATTACHMENT_OUTPUT, this barrier's
         // source stage, so the transition comes after the image is acquired.
         self.pass(
@@ -127,9 +156,9 @@ impl<'f> Encoder<'f> {
 
     /// A pass over the whole window image, cleared to `clear` (a display-encoded
     /// colour), with `depth` as its depth attachment, cleared to the far distance and
-    /// not kept when the pass ends unless `keep_depth` says so (for [`Pass::settle`], and
-    /// in development for [`Pass::finish_with_depths`]). Only pipelines built for a
-    /// depth attachment draw in it.
+    /// not kept when the pass ends unless `keep_depth` says so (for
+    /// [`Pass::run_cull_write`], and in development for [`Pass::finish_with_depths`]).
+    /// Only pipelines built for a depth attachment draw in it.
     ///
     /// # Panics
     /// If `pipelines` were built for another format than the window's or the depth
@@ -147,6 +176,7 @@ impl<'f> Encoder<'f> {
             target.format,
             "pipelines for the window"
         );
+        self.bind_table(self.table);
         self.pass(
             pipelines,
             target.image,
@@ -172,6 +202,7 @@ impl<'f> Encoder<'f> {
         id: TextureId,
     ) -> Pass<'e> {
         let (image, view, desc) = textures.target(id);
+        self.bind_table(textures.set_for_pass_into(self.ctx.slot(), id));
         assert_eq!(pipelines.format(), desc.format, "pipelines for {id:?}");
         let extent = vk::Extent2D {
             width: desc.width,
@@ -203,6 +234,7 @@ impl<'f> Encoder<'f> {
         clear: [f32; 4],
     ) -> Pass<'e> {
         let (image, view, desc) = textures.target(id);
+        self.bind_table(textures.set_for_pass_into(self.ctx.slot(), id));
         assert_eq!(pipelines.format(), desc.format, "pipelines for {id:?}");
         let extent = vk::Extent2D {
             width: desc.width,
@@ -234,6 +266,7 @@ impl<'f> Encoder<'f> {
         id: TextureId,
     ) -> Pass<'e> {
         let (image, view, desc) = textures.target(id);
+        self.bind_table(textures.set_for_pass_into(self.ctx.slot(), id));
         assert_eq!(pipelines.format(), desc.format, "pipelines for {id:?}");
         let extent = vk::Extent2D {
             width: desc.width,
@@ -266,6 +299,7 @@ impl<'f> Encoder<'f> {
         keep_depth: bool,
     ) -> Pass<'e> {
         let (image, view, desc) = textures.target(id);
+        self.bind_table(textures.set_for_pass_into(self.ctx.slot(), id));
         assert_eq!(pipelines.format(), desc.format, "pipelines for {id:?}");
         let extent = vk::Extent2D {
             width: desc.width,
@@ -305,6 +339,7 @@ impl<'f> Encoder<'f> {
             "pipelines for the target"
         );
         let (image, view) = target.image();
+        self.bind_table(self.table);
         // After the copy that read the target last.
         self.pass(
             pipelines,
@@ -341,6 +376,7 @@ impl<'f> Encoder<'f> {
             "pipelines for the target"
         );
         let (image, view) = target.image();
+        self.bind_table(self.table);
         self.pass(
             pipelines,
             image,
@@ -366,8 +402,8 @@ impl<'f> Encoder<'f> {
         // and every pixel is drawn.
         clear: Option<[f32; 4]>,
         depth: Option<&DepthTarget>,
-        // Whether the depths are kept when the pass ends (for [`Pass::settle`] and
-        // [`Pass::finish_with_depths`]).
+        // Whether the depths are kept when the pass ends (for
+        // [`Pass::run_cull_write`] and [`Pass::finish_with_depths`]).
         keep_depth: bool,
         end: End<'e>,
     ) -> Pass<'e> {
@@ -772,12 +808,28 @@ impl Pass<'_> {
             .src_access_mask(A::SHADER_STORAGE_WRITE)
             .dst_stage_mask(S::VERTEX_SHADER)
             .dst_access_mask(A::SHADER_STORAGE_READ)];
-        // 2. CullWrite vertex shader SSBO writes -> indirect draw command & vertex reads.
-        let write_to_draw = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::VERTEX_SHADER)
-            .src_access_mask(A::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(S::DRAW_INDIRECT | S::VERTEX_SHADER)
-            .dst_access_mask(A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ)];
+        // 2. CullWrite vertex shader SSBO writes -> indirect draw command & vertex reads;
+        // and the colours and depths of the pass that ended -> the resumed one, which
+        // loads them: nothing orders two rendering passes on the same attachments by itself.
+        let write_to_draw = [
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(S::VERTEX_SHADER)
+                .src_access_mask(A::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(S::DRAW_INDIRECT | S::VERTEX_SHADER)
+                .dst_access_mask(A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ),
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(A::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(DEPTH_STAGES)
+                .src_access_mask(A::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(DEPTH_STAGES)
+                .dst_access_mask(
+                    A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ),
+        ];
         let raw_pipeline = self.pipelines.get(pipeline);
         // SAFETY: inside the pass this value began; ends it, runs the attachment-less
         // rasterizer-discard draw between tight SSBO barriers, and resumes the pass on
@@ -814,76 +866,6 @@ impl Pass<'_> {
         // The `NoAttachments` `CullWrite` pipeline is not valid for subsequent draws in
         // the resumed colour+depth pass, so force the next draw to bind its own pipeline.
         self.bound = None;
-    }
-
-    /// Lets what the draws so far wrote into buffers settle, so that the draws after
-    /// this may read it: what the boxes' fragments wrote of their sections, for the
-    /// vertices that write it into draw commands, and what those wrote, for the draws
-    /// the commands are of ([`Occlusion`]). The pass is ended and begun again for it:
-    /// what was drawn stays, and the pass goes on as before.
-    ///
-    /// # Safety
-    /// The pass is being recorded, as for any draw.
-    ///
-    /// # Panics
-    /// If the pass has no depth attachment or does not keep its depths
-    /// ([`Encoder::window_pass_with_depth`]'s `keep_depth`).
-    pub unsafe fn settle(&mut self) {
-        let (_, depth_view) = self.depth_image.expect("a pass with a depth attachment");
-        assert!(self.keep_depth, "the pass keeps its depths");
-        let gpu = self.gpu;
-        let cmd = self.ctx.cmd;
-        // What was drawn is loaded again, and kept as the pass's start said.
-        let attachments = [vk::RenderingAttachmentInfo::default()
-            .image_view(self.colour)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)];
-        let depth_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(depth_view)
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE);
-        let area = vk::Rect2D {
-            offset: vk::Offset2D::default(),
-            extent: self.extent,
-        };
-        let rendering = vk::RenderingInfo::default()
-            .render_area(area)
-            .layer_count(1)
-            .color_attachments(&attachments)
-            .depth_attachment(&depth_attachment);
-        let viewport = vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: self.extent.width as f32,
-            height: self.extent.height as f32,
-            min_depth: self.depth_range.0,
-            max_depth: self.depth_range.1,
-        };
-        type S = vk::PipelineStageFlags2;
-        type A = vk::AccessFlags2;
-        let written = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::VERTEX_SHADER | S::FRAGMENT_SHADER)
-            .src_access_mask(A::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(S::DRAW_INDIRECT | S::VERTEX_SHADER | S::FRAGMENT_SHADER)
-            .dst_access_mask(
-                A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
-            )];
-        // SAFETY: inside the pass this value began, which is ended here and begun
-        // again on the same attachments, in the layouts it left them in.
-        unsafe {
-            gpu.cmd_end_rendering(cmd);
-            gpu.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().memory_barriers(&written),
-            );
-            gpu.cmd_begin_rendering(cmd, &rendering);
-            gpu.device.cmd_set_viewport(cmd, 0, &[viewport]);
-            gpu.device.cmd_set_scissor(cmd, 0, &[self.scissor]);
-        }
-        self.bound_vertex = None;
-        self.bound_index = None;
     }
 
     /// Restricts drawing to the pixel rectangle `[x0, y0, x1, y1]`, clamped to the
@@ -1028,10 +1010,24 @@ impl Pass<'_> {
         // the caller guarantees what the shaders read.
         unsafe {
             self.bind(pipeline, push);
-            self.gpu
-                .device
-                .cmd_draw(self.ctx.cmd, vertices, instances, 0, 0);
+            let d = &self.gpu.device;
+            if instances > 1 && self.pipelines.one_instance_per_draw(pipeline) {
+                for instance in 0..instances {
+                    d.cmd_draw(self.ctx.cmd, vertices, 1, 0, instance);
+                }
+            } else {
+                d.cmd_draw(self.ctx.cmd, vertices, instances, 0, 0);
+            }
         }
+    }
+
+    /// Whether `pipeline` draws one instance per draw
+    /// ([`Pipelines::one_instance_per_draw`]: mixed textures on the fixed texture
+    /// table). This pass splits what [`Self::draw`], [`Self::draw_instances`] and
+    /// [`Self::draw_indexed_instances`] are given, the instances keeping their numbers;
+    /// [`Self::draw_indexed_indirect`] does not take such a pipeline.
+    pub fn one_instance_per_draw(&self, pipeline: usize) -> bool {
+        self.pipelines.one_instance_per_draw(pipeline)
     }
 
     /// Draws `vertices` vertices from `first` of the bound vertex buffer, in order, with
@@ -1098,9 +1094,14 @@ impl Pass<'_> {
         // SAFETY: as in `draw`; the caller guarantees the instances.
         unsafe {
             self.bind(pipeline, push);
-            self.gpu
-                .device
-                .cmd_draw(self.ctx.cmd, vertices, instances, 0, first);
+            let d = &self.gpu.device;
+            if instances > 1 && self.pipelines.one_instance_per_draw(pipeline) {
+                for instance in first..first + instances {
+                    d.cmd_draw(self.ctx.cmd, vertices, 1, 0, instance);
+                }
+            } else {
+                d.cmd_draw(self.ctx.cmd, vertices, instances, 0, first);
+            }
         }
     }
 
@@ -1264,14 +1265,15 @@ impl Pass<'_> {
         // SAFETY: as in `draw`.
         unsafe {
             self.bind(pipeline, push);
-            self.gpu.device.cmd_draw_indexed(
-                self.ctx.cmd,
-                indices,
-                count,
-                first_index,
-                vertex_offset,
-                instance,
-            );
+            let d = &self.gpu.device;
+            let cmd = self.ctx.cmd;
+            if count > 1 && self.pipelines.one_instance_per_draw(pipeline) {
+                for i in instance..instance + count {
+                    d.cmd_draw_indexed(cmd, indices, 1, first_index, vertex_offset, i);
+                }
+            } else {
+                d.cmd_draw_indexed(cmd, indices, count, first_index, vertex_offset, instance);
+            }
         }
     }
 
@@ -1288,7 +1290,9 @@ impl Pass<'_> {
     /// As [`Self::draw_indexed`]; or if the GPU cannot draw several commands in a call,
     /// or commands that start at another instance than the first
     /// ([`crate::OptionalFeatures`]); or if `count` is more than every GPU that can
-    /// takes ([`MAX_INDIRECT_DRAWS`]).
+    /// takes ([`MAX_INDIRECT_DRAWS`]); or if `pipeline` draws one instance per draw
+    /// ([`Self::one_instance_per_draw`]): what a command draws cannot be seen here, so
+    /// such a pipeline's draws come through [`Self::draw_indexed_instances`].
     pub unsafe fn draw_indexed_indirect(
         &mut self,
         pipeline: usize,
@@ -1312,6 +1316,10 @@ impl Pass<'_> {
             "this GPU has no multi-draw indirect with a first instance"
         );
         assert!(count <= MAX_INDIRECT_DRAWS, "{count} draws in one call");
+        assert!(
+            !self.pipelines.one_instance_per_draw(pipeline),
+            "pipeline {pipeline} draws one instance per draw: draw_indexed_instances"
+        );
         // SAFETY: as in `draw`; the commands are the caller's guarantee.
         unsafe {
             self.bind(pipeline, push);
@@ -1341,9 +1349,11 @@ impl Pass<'_> {
     /// not a window's.
     ///
     /// # Panics
-    /// In debug builds, if the pass did not keep the depths of `depth`.
+    /// In debug builds, if the pass did not keep the depths of `depth`, or they cannot be
+    /// copied out ([`DepthTarget::read_back`]).
     pub fn finish_with_depths(mut self, depth: &DepthTarget) -> Result<Option<DepthShot>, Error> {
-        debug_assert!(self.depth, "the pass has a depth attachment");
+        debug_assert!(self.keep_depth, "the pass keeps its depths");
+        debug_assert!(depth.read_back(), "the depths can be copied out");
         Ok(self.end_with(false, Some(depth))?.1)
     }
 

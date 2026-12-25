@@ -6,6 +6,7 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::depth::{DEPTH_RANGE, DepthTarget};
+use crate::encoder::DEPTH_STAGES;
 use crate::frame::{FrameCtx, FrameLoop};
 use crate::memory::{Buffer, MemoryUse};
 use crate::{Error, Gpu};
@@ -24,7 +25,8 @@ impl DepthShot {
     ///
     /// # Safety
     /// `ctx.cmd` is recording, outside a render pass, after a pass that drew into
-    /// `depth` and kept it, which left it in `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+    /// `depth` and kept it, which left it in `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`; `depth`
+    /// was made to be read back.
     pub(crate) unsafe fn record(
         gpu: &Arc<Gpu>,
         ctx: &FrameCtx,
@@ -41,11 +43,8 @@ impl DepthShot {
             vk::BufferUsageFlags::TRANSFER_DST,
             MemoryUse::Readback,
         )?;
-        let stages = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
-        // The next pass takes the image from UNDEFINED, so it is left as copied from.
         let to_copy = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(stages)
+            .src_stage_mask(DEPTH_STAGES)
             .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::COPY)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
@@ -53,6 +52,19 @@ impl DepthShot {
             .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
             .image(depth.image().0)
             .subresource_range(DEPTH_RANGE)];
+        // The next pass takes the image from UNDEFINED, so it is left as copied from. But
+        // that pass waits for the stages that draw depths only, so those wait for the
+        // copy; and the CPU reads what was copied.
+        let after_copy = [
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_stage_mask(DEPTH_STAGES),
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ),
+        ];
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::DEPTH,
@@ -77,6 +89,10 @@ impl DepthShot {
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 buffer.raw,
                 &[region],
+            );
+            gpu.cmd_pipeline_barrier2(
+                ctx.cmd,
+                &vk::DependencyInfo::default().memory_barriers(&after_copy),
             );
         }
         Ok(Some(DepthShot {

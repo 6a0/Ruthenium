@@ -7,6 +7,8 @@
 //! It shows where the crosshair would (the caller decides that), whatever draws the
 //! crosshair.
 
+use ruthenium_sim::hud::HudRecord;
+
 use super::HudView;
 use crate::draw::DrawList;
 
@@ -69,15 +71,21 @@ impl Default for HitMarkerStyle {
     }
 }
 
+/// Whether a hit is marked `partial` into the HUD's tick: only then does the mark change
+/// from frame to frame.
+pub fn hit_marker_shows(style: &HitMarkerStyle, hud: &HudRecord, partial: f32) -> bool {
+    colour(style, hud, partial).is_some()
+}
+
 /// The colour the mark is drawn in now, if it shows.
-pub(super) fn colour(style: &HitMarkerStyle, v: &HudView<'_>) -> Option<u32> {
-    let hits = &v.hud.hits;
+pub(super) fn colour(style: &HitMarkerStyle, hud: &HudRecord, partial: f32) -> Option<u32> {
+    let hits = &hud.hits;
     let landed = if style.melee_only {
         hits.last_melee
     } else {
         hits.last
     }?;
-    let age = v.hud.ticks.wrapping_sub(landed.tick) as f32 + v.partial;
+    let age = hud.ticks.wrapping_sub(landed.tick) as f32 + partial;
     if !(0.0..style.duration).contains(&age) {
         return None;
     }
@@ -133,7 +141,7 @@ pub fn hit_marker_units(style: &HitMarkerStyle) -> Vec<[i32; 2]> {
 
 /// Draws the mark into `over` if a hit is to be marked now.
 pub(super) fn draw(style: &HitMarkerStyle, v: &HudView<'_>, over: &mut DrawList) {
-    let Some(colour) = colour(style, v) else {
+    let Some(colour) = colour(style, v.hud, v.partial) else {
         return;
     };
     // The middle unit: the crosshair sprite's eighth column and row (Hud.java:447).

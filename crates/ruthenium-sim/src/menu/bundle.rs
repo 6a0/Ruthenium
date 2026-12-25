@@ -210,9 +210,14 @@ impl Contents {
             (false, None) => patch.added.push((kind, Component::BundleContents(list))),
         }
         let selected = (self.selected >= 0).then_some(self.selected);
-        if stack.c.bundle_selected != selected {
-            Arc::make_mut(&mut stack.c).bundle_selected = selected;
+        if selected.is_some() || stack.c.bundle_selected.is_some() {
+            let c = Arc::make_mut(&mut stack.c);
+            c.bundle_selected = selected;
+            c.bundle_item = selected
+                .and_then(|i| self.items.get(i as usize))
+                .map(|s| Arc::new(s.clone()));
         }
+        weights::weigh(stack, items);
     }
 }
 

@@ -49,6 +49,8 @@ mod editor_menu;
 mod profiles;
 pub use profiles::profile_stem_ok;
 
+use crate::settings::{Trouble, recover, write_over};
+
 use super::{
     Menu, SAVE_AFTER, SCANCODE_A, SCANCODE_BACKSPACE, SCANCODE_DELETE, SCANCODE_DOWN, SCANCODE_END,
     SCANCODE_ESCAPE, SCANCODE_HOME, SCANCODE_KP_ENTER, SCANCODE_LEFT, SCANCODE_PAGE_DOWN,
@@ -220,6 +222,10 @@ pub(super) struct Mods {
     path: Option<PathBuf>,
     /// What the file holds (or would hold): saving is skipped when nothing changed.
     saved: Profile,
+    /// What was wrong with the file, until the player is told.
+    trouble: Option<Trouble>,
+    /// The file is broken and a copy of it is kept: the next save goes over it.
+    over_broken: bool,
     /// When the profile last changed, while that change may not be saved.
     changed: Option<Instant>,
     editor: Editor,
@@ -296,10 +302,10 @@ pub(super) struct Mods {
     server_icon: super::server_icon::ServerIcon,
     /// The favicons shown for profiles without an item, while Ruthenium Options is open.
     favicons: profiles::Favicons,
-    /// Effects' names in words by their id and level, in the language they were
-    /// named in.
+    /// Effects' names in words by their id and level.
     effects_names: Vec<(i32, i32, String)>,
-    effects_lang: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
+    /// The language `effects_names` and `biome` are in.
+    names_lang: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
     /// What the readouts show that is read now and then (the memory).
     readouts: super::readouts::Readouts,
     /// The name the server knows the player by (its profile's, from the login), which
@@ -344,6 +350,8 @@ impl Mods {
             profile: Profile::default(),
             path: None,
             saved: Profile::default(),
+            trouble: None,
+            over_broken: false,
             changed: None,
             editor: Editor::new(),
             preview_at: None,
@@ -388,7 +396,7 @@ impl Mods {
             sync_cache: ModsSyncCache::default(),
             fov_causes_sent: None,
             playtime_poll_at: None,
-            effects_lang: None,
+            names_lang: None,
             readouts: super::readouts::Readouts::default(),
             nick_own: String::new(),
             nick_renamed: String::new(),
@@ -416,6 +424,29 @@ impl Mods {
         self.nick_renamed = name;
     }
 
+    /// Biomes and effects are named in `lang` from now on: another one (chosen, or a
+    /// server's packs') has them named again.
+    fn name_in(&mut self, lang: Option<std::sync::Arc<std::collections::HashMap<String, String>>>) {
+        let same = match (&lang, &self.names_lang) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.effects_names.clear();
+            self.biome = None;
+            self.names_lang = lang;
+        }
+    }
+
+    /// Names the biome `id`, unless it is the one named last.
+    fn name_biome(&mut self, id: &str) {
+        if self.biome.as_ref().is_none_or(|(known, _)| known != id) {
+            let lang = self.names_lang.as_deref().map(|l| l as &dyn Lang);
+            self.biome = Some((id.to_owned(), biome_name(id, lang)));
+        }
+    }
+
     /// `text` with the player's own name in it shown as Nick Hider has it (for what the
     /// menus write themselves, such as the death screen's cause).
     pub(super) fn nick_text(&self, text: String) -> String {
@@ -434,27 +465,41 @@ impl Mods {
     }
 
     /// Reads the profile in `path` and keeps it there. A missing file gives the default
-    /// profile, and so does a broken one (it is kept as `<name>_old` when the profile is
-    /// next written). A newer version's file, or one that cannot be read, is left alone:
-    /// the default profile is used and not written.
+    /// profile. A broken one is kept as `<name>_broken`, and gives what was saved before it,
+    /// or else the default. A newer version's file, or one that cannot be read, is left
+    /// alone: the default profile is used and not written.
     fn load(&mut self, path: Option<PathBuf>) {
+        self.trouble = None;
+        let mut broken = |p: &Path, why: &str| {
+            let (before, trouble) = recover(p, |t| Profile::parse(t).ok());
+            let then = if before.is_some() {
+                "using the HUD saved before"
+            } else {
+                "using the default HUD"
+            };
+            eprintln!("[ruthenium] {}: {why}; {then}", p.display());
+            self.trouble = Some(trouble);
+            (before.unwrap_or_default(), true)
+        };
         let (profile, keep) = match &path {
             None => (Profile::default(), false),
             Some(p) => match std::fs::read_to_string(p) {
+                Ok(text) if text.trim().is_empty() => broken(p, "it is empty"),
                 Ok(text) => match Profile::parse(&text) {
                     Ok(profile) => (profile, true),
-                    Err(e) => {
-                        let newer = matches!(e, ParseError::Newer(_));
-                        let then = if newer {
-                            "it is left as it is, and changes to the HUD are not saved"
-                        } else {
-                            "using the default HUD"
-                        };
-                        eprintln!("[ruthenium] {}: {e}; {then}", p.display());
-                        (Profile::default(), !newer)
+                    Err(e @ ParseError::Newer(_)) => {
+                        eprintln!(
+                            "[ruthenium] {}: {e}; it is left as it is, and changes to the HUD \
+                             are not saved",
+                            p.display()
+                        );
+                        (Profile::default(), false)
                     }
+                    Err(e) => broken(p, &e.to_string()),
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Profile::default(), true),
+                // (Not text.)
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => broken(p, &e.to_string()),
                 Err(e) => {
                     eprintln!(
                         "[ruthenium] could not read {}: {e}; changes to the HUD are not saved",
@@ -464,10 +509,17 @@ impl Mods {
                 }
             },
         };
+        self.over_broken = matches!(self.trouble, Some(Trouble::Damaged { kept: true, .. }));
         self.path = path.filter(|_| keep);
         self.saved = profile.clone();
         self.profile = profile;
         self.changed = None;
+    }
+
+    /// What to tell the player of a damaged file, once.
+    pub(super) fn take_trouble(&mut self) -> Option<(String, String)> {
+        let name = self.path.as_ref()?.file_name()?.to_string_lossy();
+        Some(self.trouble.take()?.told("HUD profile", &name))
     }
 
     /// Draws the editor's card and panel, lit where the pointer (UI units) is, with the
@@ -542,8 +594,11 @@ impl Mods {
             self.saved = self.profile.clone();
             return;
         };
-        match crate::settings::write_atomically(path, &self.profile.to_toml()) {
-            Ok(()) => self.saved = self.profile.clone(),
+        match write_over(path, &self.profile.to_toml(), !self.over_broken) {
+            Ok(()) => {
+                self.saved = self.profile.clone();
+                self.over_broken = false;
+            }
             Err(e) => eprintln!("[ruthenium] could not save {}: {e}", path.display()),
         }
     }
@@ -1548,15 +1603,15 @@ impl Menu {
                 }
                 return;
             }
-            SCANCODE_V if shortcut && (hub.searching() || hub.editing_value()) => {
+            SCANCODE_V if shortcut && hub.typing() => {
                 if down && let Some(text) = clipboard.get() {
                     let line = text.lines().next().unwrap_or_default().to_owned();
                     hub.text_input(&line, &self.fonts);
                 }
                 return;
             }
-            // (Space types a space into the search or a value: its text comes on its own.)
-            SCANCODE_SPACE if hub.searching() || hub.editing_value() => return,
+            // (Space types a space into a search or a value: its text comes on its own.)
+            SCANCODE_SPACE if hub.typing() => return,
             _ => {}
         }
         let key = match scancode {
@@ -2420,7 +2475,7 @@ impl Menu {
             .map_or((None, false), |f| (f.hud.ping, f.hud.reduced_debug_info));
         let hud_hidden = !self.hud;
         let text_background = self.settings.settings.chat.background_opacity(0.25);
-        let debug_hitboxes = self.settings.settings.debug_hitboxes;
+        let debug_hitboxes = self.debug_hitboxes_shown(reduced_debug_info);
         let session_ptr = std::ptr::from_ref(session) as usize;
         let profile_rev = self.mods.profile.revision();
         let server_ptr = std::sync::Arc::as_ptr(&self.mods.server) as usize;
@@ -2451,6 +2506,12 @@ impl Menu {
                     server: &self.mods.server,
                 },
             );
+            renderer.set_cape_physics(view_mods::cape_config(profile, &world_gate).map(|c| {
+                ruthenium_render::CapePhysics {
+                    stiffness: c.stiffness,
+                    flutter: c.flutter,
+                }
+            }));
             renderer.item_physics_set(item_physics);
             renderer.item_physics_tumble_set(view_mods::item_physics_tumble(profile));
             let overlay = ruthenium_mods::block_overlay_style(profile, &world_gate).map(|o| {
@@ -2489,7 +2550,8 @@ impl Menu {
                     crystal_colour: h.crystal_colour,
                     item_colour: h.item_colour,
                 })
-                .or_else(|| super::debug_keys::debug_hitboxes(debug_hitboxes, reduced_debug_info));
+                // (F3 + B's, as vanilla draws them.)
+                .or_else(|| debug_hitboxes.then(ruthenium_render::HitboxStyle::default));
             renderer.set_hitbox_style(hitbox_style);
             renderer.view_set_fluid_fov_share(
                 view_mods::fov_change(profile, &world_gate).map_or(1.0, |c| c.shares.fluid),
@@ -2574,6 +2636,7 @@ impl Menu {
         // skip `HudCtx` construction, `lay_out`, `space_layer`, `LineCache`, and per-frame
         // `PlaytimeBook` map lookups (ticking periodic playtime saves at 1 Hz instead).
         if !view.editing && !self.mods.sync_cache.any_custom_hud {
+            self.mods.server_icon.rest(renderer);
             if !self.leaving
                 && self.mods.playtime_poll_at.is_none_or(|t| {
                     now.saturating_duration_since(t) >= std::time::Duration::from_secs(1)
@@ -2611,44 +2674,26 @@ impl Menu {
                 .playtime_book
                 .frame(number, &self.server_address, playtime)
         };
-        // The biome is named again only when the player comes into another.
+        // The biome and each level of an effect are named once, in the language in use.
         let biome = frame.as_ref().and_then(|f| {
             let id = f.hud.biome?;
             Some(f.environment.biomes.get(usize::from(id))?.id.as_str())
         });
-        if let Some(id) = biome
-            && self
-                .mods
-                .biome
-                .as_ref()
-                .is_none_or(|(known, _)| known != id)
-        {
-            let lang = self.joiner.as_mut().map(|j| j.server_lang());
-            let name = biome_name(id, lang.as_deref().map(|l| l as &dyn Lang));
-            self.mods.biome = Some((id.to_owned(), name));
-        }
-        // Effects are named once for each level, in the server's language.
-        if let Some(f) = frame.as_ref()
-            && !f.hud.effects.is_empty()
-        {
+        let effects = frame.as_ref().map_or(&[][..], |f| &f.hud.effects[..]);
+        if biome.is_some() || !effects.is_empty() {
             let lang = self.joiner.as_mut().map(|j| j.server_lang());
             let m = &mut self.mods;
-            let same = match (&lang, &m.effects_lang) {
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
-                m.effects_names.clear();
-                m.effects_lang = lang.clone();
+            m.name_in(lang);
+            if let Some(id) = biome {
+                m.name_biome(id);
             }
-            for e in &f.hud.effects {
+            for e in effects {
                 if !m
                     .effects_names
                     .iter()
                     .any(|(id, amp, _)| (*id, *amp) == (e.id, e.amplifier))
                 {
-                    let lang = lang.as_deref().map(|l| l as &dyn Lang);
+                    let lang = m.names_lang.as_deref().map(|l| l as &dyn Lang);
                     let name = effects_name(e.id, e.amplifier, lang);
                     m.effects_names.push((e.id, e.amplifier, name));
                 }
@@ -2673,11 +2718,7 @@ impl Menu {
             &self.connected_to,
             self.transferred,
         );
-        let pixels = if want_icon {
-            ruthenium_mods::server_icon_pixels(&self.mods.profile, view.px)
-        } else {
-            0
-        };
+        let pixels = ruthenium_mods::server_icon_pixels(&self.mods.profile, view.px);
         let server_icon = self
             .mods
             .server_icon
@@ -3199,6 +3240,28 @@ mod tests {
         assert_eq!(named("minecraft:the_void"), "The Void");
         assert_eq!(named("eden:ash/glowing__fields"), "Glowing Fields");
         assert_eq!(biome_name("plains", None), "Plains");
+    }
+
+    /// Another language, with the player standing where they were: named again in it.
+    #[test]
+    fn the_biome_is_named_again_in_another_language() {
+        let lang = |name: &str| {
+            let words = [("biome.minecraft.plains".to_owned(), name.to_owned())];
+            Some(std::sync::Arc::new(std::collections::HashMap::from(words)))
+        };
+        let shown = |m: &Mods| m.biome.as_ref().map(|(_, name)| name.clone());
+        let mut m = Mods::new();
+        m.name_in(lang("Plains"));
+        m.name_biome("minecraft:plains");
+        m.effects_names.push((0, 0, "Speed".into()));
+        assert_eq!(shown(&m).as_deref(), Some("Plains"));
+        // The same one: nothing is named again.
+        m.name_in(m.names_lang.clone());
+        assert_eq!(m.effects_names.len(), 1);
+        m.name_in(lang("Ebene"));
+        assert!(m.effects_names.is_empty());
+        m.name_biome("minecraft:plains");
+        assert_eq!(shown(&m).as_deref(), Some("Ebene"));
     }
 
     /// A frame of the editor without a renderer: the pointer is followed, then the
@@ -3866,8 +3929,26 @@ mod tests {
         mods.profile.state_mut(1).enabled = true;
         mods.save();
         assert!(Profile::parse(&std::fs::read_to_string(&path).unwrap()).is_ok());
-        let old = path.with_file_name("default.toml_old");
-        assert_eq!(std::fs::read_to_string(old).unwrap(), "[hud\n");
+        let read = |name: &str| std::fs::read_to_string(path.with_file_name(name)).unwrap();
+        assert_eq!(read("default.toml_broken"), "[hud\n");
+        let told = mods.take_trouble().unwrap().1;
+        assert!(told.contains("default.toml_broken"), "{told}");
+        assert_eq!(mods.take_trouble(), None);
+        // Later saves leave that copy, and a broken file gives the profile before it.
+        mods.profile.state_mut(2).enabled = true;
+        mods.save();
+        mods.profile.state_mut(3).enabled = true;
+        mods.save();
+        assert_eq!(read("default.toml_broken"), "[hud\n");
+        std::fs::write(&path, "").unwrap();
+        let mut mods = Mods::new();
+        mods.load(Some(path.clone()));
+        let on = |i| mods.profile.state(i).enabled;
+        assert!(on(1) && on(2) && !on(3), "the one saved before");
+        let before = read("default.toml_old");
+        mods.profile.state_mut(4).enabled = true;
+        mods.save();
+        assert_eq!(read("default.toml_old"), before);
     }
 
     #[test]
@@ -4608,6 +4689,49 @@ mod tests {
         assert!(hub.searching() && m.wants_text_input());
     }
 
+    /// Space in the item picker's search is a letter of it, and picks nothing.
+    #[test]
+    fn space_types_into_the_item_pickers_search() {
+        let mut m = menu();
+        let scale = m.scale.unwrap();
+        m.open_hub(scale, HubView::Profiles);
+        let mut spec = m.hub_spec();
+        let item = |id, name: &str| ruthenium_ui::modern::PickerItem {
+            id,
+            key: name.to_lowercase().replace(' ', "_"),
+            name: name.into(),
+        };
+        spec.items = std::sync::Arc::new(vec![item(1, "Stone"), item(2, "Diamond Sword")]);
+        let mut hub = HubScreen::new(scale, &m.fonts, spec);
+        hub.show_tab(HubTab::Profiles);
+        hub.open_profile(Some(0), &m.fonts);
+        // (The name's row, then the icon's.)
+        for k in [HubKey::Down, HubKey::Down] {
+            hub.key(k, true, &m.fonts);
+        }
+        hub.key(HubKey::Activate, true, &m.fonts);
+        hub.key(HubKey::Activate, false, &m.fonts);
+        assert!(hub.item_picker().is_some() && hub.typing());
+        m.mods.hub = Some(hub);
+        fn picker(m: &Menu) -> Option<&ruthenium_ui::modern::ItemPicker> {
+            m.mods.hub.as_ref().unwrap().item_picker()
+        }
+        // Enter before anything is typed picks nothing either.
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert!(picker(&m).is_some());
+        m.text_input("diamond");
+        key(&mut m, SCANCODE_SPACE, false, false);
+        m.text_input(" ");
+        m.text_input("sword");
+        assert_eq!(picker(&m).unwrap().query(), "diamond sword");
+        assert_eq!(picker(&m).unwrap().found(), [2]);
+        // On the grid, Space picks as Enter does.
+        key(&mut m, SCANCODE_DOWN, false, false);
+        assert!(!m.mods.hub.as_ref().unwrap().typing());
+        key(&mut m, SCANCODE_SPACE, false, false);
+        assert!(picker(&m).is_none());
+    }
+
     #[test]
     fn settings_tab_has_grid_rows_that_update_persist_and_sync_with_the_editor() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5021,8 +5145,16 @@ mod tests {
             (0, true)
         );
 
-        // Left Shift down: preview slots shown, game's item list suppressed.
+        // Left Shift down: preview slots shown, game's item list suppressed; and the options
+        // the last frame kept are not used again for it, nor for a hidden HUD.
+        let kept = (m.hud_options_key(), m.compute_hud_options());
+        m.hud_options_cache = Some(kept);
+        assert_eq!(m.hud_options().container_preview, None);
         key_ev(&mut m, SHIFT[0], true);
+        let shown = m.hud_options_key();
+        m.hud = !m.hud;
+        assert_ne!(m.hud_options_key(), shown);
+        m.hud = !m.hud;
         assert!(m.shift_held());
         assert_eq!(
             m.hud_options().container_preview,
@@ -5393,6 +5525,7 @@ mod tests {
                         m.mouse_moved(x, y, dx, dy);
                     }
                     Step::Text(text) => m.text_input(&text),
+                    Step::Wheel(notches) => m.wheel(notches, (0.0, notches)),
                     Step::Shot | Step::Size(..) => {}
                 }
             }

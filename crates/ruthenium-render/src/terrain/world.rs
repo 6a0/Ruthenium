@@ -115,6 +115,20 @@ fn most_pool_bytes(gpu: &Gpu) -> u64 {
 /// How much more room than when it was refused there has to be before a mesh is tried again.
 const STARVED_ROOM: u64 = 1 << 20;
 
+/// What a mesh finds room in: the pool's free bytes, and what the pool may grow to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Room {
+    free: u64,
+    budget: u64,
+}
+
+/// Whether a mesh refused with `then` is worth another try. A larger budget is a reason
+/// of its own: the pool adds a page for a mesh that asks for one, and one too large for
+/// what is free may be the only one to ask.
+fn room_again(then: Room, now: Room) -> bool {
+    now.free >= then.free + STARVED_ROOM || now.budget > then.budget
+}
+
 /// Bytes of meshes out of the visibility graph's reach to let go of. They are kept for when
 /// the camera reaches them again, until the pool can have no further page and has less than
 /// one free (what is being let go of already counts as free).
@@ -917,6 +931,13 @@ struct Sorted {
 enum Done {
     Meshed(Box<Meshed>),
     Sorted(Sorted),
+    /// Meshing the section broke (a bug, or blocks nobody thought of).
+    MeshBroke {
+        session: u64,
+        stamp: Box<Stamp>,
+    },
+    /// Sorting a mesh's quads broke: they keep the order they have.
+    SortBroke,
 }
 
 #[derive(Default)]
@@ -1038,8 +1059,12 @@ impl Workers {
     fn try_recv(&mut self) -> Option<Done> {
         let done = self.results.try_recv().ok()?;
         match &done {
-            Done::Meshed(_) => self.jobs_out = self.jobs_out.saturating_sub(1),
-            Done::Sorted(_) => self.sorts_out = self.sorts_out.saturating_sub(1),
+            Done::Meshed(_) | Done::MeshBroke { .. } => {
+                self.jobs_out = self.jobs_out.saturating_sub(1);
+            }
+            Done::Sorted(_) | Done::SortBroke => {
+                self.sorts_out = self.sorts_out.saturating_sub(1);
+            }
         }
         Some(done)
     }
@@ -1070,9 +1095,7 @@ fn work(
     results: &mpsc::Sender<Done>,
     table: Arc<BlockTable>,
 ) {
-    let mut mesher = Mesher::new(table);
-    let mut sorter = Sorter::default();
-    let mut sort_buf = Vec::new();
+    let mut tools = MeshTools::new(table.clone());
     loop {
         let next = {
             let mut q = lock(&shared.0);
@@ -1092,58 +1115,22 @@ fn work(
                 q = shared.1.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        match next {
+        // A job that breaks costs its own section, not the thread: with every thread gone
+        // no section would be meshed again.
+        let done = match next {
             Work::Mesh {
                 job,
                 options,
                 biomes,
                 camera,
                 session,
-            } => {
-                profiling::scope!("mesh_section");
-                let started = Instant::now();
-                let mut mesh = mesher.mesh(&job.neighbourhood, &options, &biomes);
-                let section = job.neighbourhood.section();
-                let mut bytes = std::mem::take(&mut mesh.vertices);
-                let vertex_bytes = bytes.len() as u64;
-                let index_count = if !mesh.centres.is_empty() {
-                    sort_buf.clear();
-                    let n = sorter.indices(
-                        &mesh.centres,
-                        &mesh.sides,
-                        sort::eye(camera, section),
-                        &mut sort_buf,
-                    );
-                    bytes.extend_from_slice(&sort_buf);
-                    n
-                } else {
-                    0
-                };
-                let centres: Arc<[[f32; 3]]> = std::mem::take(&mut mesh.centres).into();
-                let sides: Arc<[u8]> = std::mem::take(&mut mesh.sides).into();
-                let block_entities: Box<SectionEntities> =
-                    std::mem::take(&mut mesh.block_entities).into_boxed_slice();
-                let done = Meshed {
+            } => contained(|| tools.mesh(&job, &options, &biomes, camera, session)).map_or_else(
+                || Done::MeshBroke {
                     session,
-                    stamp: job.neighbourhood.stamp().clone(),
-                    mesh,
-                    bytes,
-                    vertex_bytes,
-                    centres,
-                    sides,
-                    block_entities,
-                    index_count,
-                    sorted_at: camera.map(ruthenium_javamath::mth::floor),
-                    sorted_from: sort::point_of_view(camera, section),
-                    urgent: job.urgent,
-                    first: job.first,
-                    since: job.since,
-                    micros: started.elapsed().as_micros() as u64,
-                };
-                if results.send(Done::Meshed(Box::new(done))).is_err() {
-                    return;
-                }
-            }
+                    stamp: Box::new(job.neighbourhood.stamp().clone()),
+                },
+                |m| Done::Meshed(Box::new(m)),
+            ),
             Work::Sort {
                 session,
                 key,
@@ -1151,12 +1138,14 @@ fn work(
                 centres,
                 sides,
                 camera,
-            } => {
+            } => contained(|| {
                 profiling::scope!("sort_section");
                 let mut indices = Vec::new();
                 let index_count =
-                    sorter.indices(&centres, &sides, sort::eye(camera, key), &mut indices);
-                let done = Sorted {
+                    tools
+                        .sorter
+                        .indices(&centres, &sides, sort::eye(camera, key), &mut indices);
+                Sorted {
                     session,
                     key,
                     mesh,
@@ -1164,18 +1153,102 @@ fn work(
                     index_count,
                     sorted_at: camera.map(ruthenium_javamath::mth::floor),
                     sorted_from: sort::point_of_view(camera, key),
-                };
-                if results.send(Done::Sorted(done)).is_err() {
-                    return;
                 }
-            }
+            })
+            .map_or(Done::SortBroke, Done::Sorted),
             Work::Fill { mut writer, bytes } => {
                 profiling::scope!("fill_staging");
                 // A writer dropped without finishing gives its slice up.
                 if writer.push(&bytes) {
                     writer.finish();
                 }
+                continue;
             }
+        };
+        if matches!(done, Done::MeshBroke { .. } | Done::SortBroke) {
+            // Whatever state they were left in.
+            tools = MeshTools::new(table.clone());
+        }
+        if results.send(done).is_err() {
+            return;
+        }
+    }
+}
+
+/// What `job` makes, or nothing if it panics (the panic is reported as any is).
+fn contained<T>(job: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok()
+}
+
+/// What a meshing thread keeps from one job to the next.
+struct MeshTools {
+    mesher: Mesher,
+    sorter: Sorter,
+    sort_buf: Vec<u8>,
+}
+
+/// The session whose jobs break, for the test of what is left after one.
+#[cfg(test)]
+const BROKEN_SESSION: u64 = u64::MAX;
+
+impl MeshTools {
+    fn new(table: Arc<BlockTable>) -> MeshTools {
+        MeshTools {
+            mesher: Mesher::new(table),
+            sorter: Sorter::default(),
+            sort_buf: Vec::new(),
+        }
+    }
+
+    fn mesh(
+        &mut self,
+        job: &Job,
+        options: &MeshOptions,
+        biomes: &BiomeTints,
+        camera: [f64; 3],
+        session: u64,
+    ) -> Meshed {
+        profiling::scope!("mesh_section");
+        #[cfg(test)]
+        assert_ne!(session, BROKEN_SESSION, "broken on purpose");
+        let started = Instant::now();
+        let mut mesh = self.mesher.mesh(&job.neighbourhood, options, biomes);
+        let section = job.neighbourhood.section();
+        let mut bytes = std::mem::take(&mut mesh.vertices);
+        let vertex_bytes = bytes.len() as u64;
+        let index_count = if !mesh.centres.is_empty() {
+            self.sort_buf.clear();
+            let n = self.sorter.indices(
+                &mesh.centres,
+                &mesh.sides,
+                sort::eye(camera, section),
+                &mut self.sort_buf,
+            );
+            bytes.extend_from_slice(&self.sort_buf);
+            n
+        } else {
+            0
+        };
+        let centres: Arc<[[f32; 3]]> = std::mem::take(&mut mesh.centres).into();
+        let sides: Arc<[u8]> = std::mem::take(&mut mesh.sides).into();
+        let block_entities: Box<SectionEntities> =
+            std::mem::take(&mut mesh.block_entities).into_boxed_slice();
+        Meshed {
+            session,
+            stamp: job.neighbourhood.stamp().clone(),
+            mesh,
+            bytes,
+            vertex_bytes,
+            centres,
+            sides,
+            block_entities,
+            index_count,
+            sorted_at: camera.map(ruthenium_javamath::mth::floor),
+            sorted_from: sort::point_of_view(camera, section),
+            urgent: job.urgent,
+            first: job.first,
+            since: job.since,
+            micros: started.elapsed().as_micros() as u64,
         }
     }
 }
@@ -1595,6 +1668,8 @@ pub(crate) struct WorldRenderer {
     /// Reusable scratch of visible within-range block-entity sections gathered outside the
     /// terrain read lock.
     visible_block_entities: Vec<SectionKey>,
+    /// The blocks pistons have put down that the meshes don't show yet.
+    landed: crate::block_entity::renderer::Landed,
     visible: Vec<Visible>,
     /// Compact L1-resident occlusion metadata parallel to `visible`.
     visible_occlude: Vec<OccludeMeta>,
@@ -1697,9 +1772,11 @@ pub(crate) struct WorldRenderer {
     /// Entity hurt overlay tint written into the frame's WORLD record (packed ABGR).
     hurt_colour: u32,
     warned_dropped: bool,
-    /// The sections whose last mesh found no room, and the pool's free bytes then.
+    /// Sections whose meshing broke.
+    broken_sections: u32,
+    /// The sections whose last mesh found no room, and the [`Room`] there was then.
     starved: Vec<SectionKey>,
-    starved_free: u64,
+    starved_with: Room,
     warned_envelope: bool,
     /// The most the terrain's buffers may take whatever the view distance
     /// ([`most_pool_bytes`]), and what they are planned to take and may take at the
@@ -2217,6 +2294,7 @@ impl WorldRenderer {
             far_block_entities: HashSet::new(),
             block_entities_revision: u64::MAX,
             visible_block_entities: Vec::new(),
+            landed: Default::default(),
             visible: Vec::new(),
             visible_occlude: Vec::new(),
             visible_cache: None,
@@ -2299,8 +2377,9 @@ impl WorldRenderer {
             visibility_invalidations: 0,
             hurt_colour: VANILLA_HURT_COLOUR,
             warned_dropped: false,
+            broken_sections: 0,
             starved: Vec::new(),
-            starved_free: 0,
+            starved_with: Room::default(),
             warned_envelope: false,
             pool_most,
             pool_envelope: POOL_ENVELOPE,
@@ -2362,6 +2441,11 @@ impl WorldRenderer {
         if let Some(v) = &mut self.visibility {
             v.stop();
         }
+    }
+
+    /// Whether one call issues several sections' draws.
+    pub fn multi_draws(&self) -> bool {
+        self.draws == TerrainDraws::Indirect
     }
 
     /// Asks for the sections to be drawn this way; a GPU without multi-draw indirect
@@ -2513,6 +2597,7 @@ impl WorldRenderer {
         self.far_block_entities.clear();
         self.starved.clear();
         self.block_entities_revision = u64::MAX;
+        self.landed.clear();
         for p in self.pending.drain(..) {
             match p.stage {
                 Stage::Waiting(_) => {}
@@ -2718,6 +2803,13 @@ impl WorldRenderer {
             at: Instant::now(),
             frame,
         });
+        if self.visibility.as_ref().is_some_and(Visibility::is_gone) {
+            // Nothing says any more what the camera reaches: without the graph every
+            // section is meshed, and drawn if it is in view.
+            eprintln!("[render] the visibility graph's thread is gone; cave culling is off");
+            self.visibility = None;
+            self.remesh_all(uploads, frame);
+        }
         // What the graph reaches now, before work is handed out by it.
         if let Some(v) = &self.visibility {
             while let Some(delta) = v.poll() {
@@ -2757,9 +2849,7 @@ impl WorldRenderer {
                 );
             }
         }
-        if !self.starved.is_empty()
-            && self.pool.stats().free_bytes >= self.starved_free + STARVED_ROOM
-        {
+        if !self.starved.is_empty() && room_again(self.starved_with, self.room()) {
             for key in self.starved.drain(..) {
                 self.tracker.retry(key);
             }
@@ -2782,6 +2872,14 @@ impl WorldRenderer {
                 .ok();
         }
         let epoch_changed = self.tracker.sync(scene, &mut self.removed);
+        // (`Options.getEffectiveRenderDistance`.)
+        let server_view = frame_state.map_or(0, |f| f.server_view);
+        let within = if server_view > 0 {
+            view_distance.min(server_view)
+        } else {
+            view_distance
+        };
+        self.tracker.forget_left(section, within);
         for m in self.removed.drain(..) {
             retire(
                 &mut self.pool,
@@ -2807,6 +2905,14 @@ impl WorldRenderer {
                     }
                     continue;
                 }
+                Done::MeshBroke { session, stamp } => {
+                    if session == self.session && self.tracker.accept(scene, &stamp) {
+                        self.mesh_broke(*stamp);
+                    }
+                    continue;
+                }
+                // (The mesh stays marked as being sorted: trying again would break again.)
+                Done::SortBroke => continue,
             };
             if done.session != self.session {
                 continue;
@@ -3140,6 +3246,13 @@ impl WorldRenderer {
         }
     }
 
+    fn room(&self) -> Room {
+        Room {
+            free: self.pool.stats().free_bytes,
+            budget: self.pool_budget,
+        }
+    }
+
     fn note_installed(&mut self, mesh: &SectionMesh, bytes: u64, since: Instant) {
         self.stats.installed += 1;
         self.stats.installed_quads += u64::from(mesh.quads());
@@ -3154,7 +3267,7 @@ impl WorldRenderer {
     /// more room than now.
     fn starve(&mut self, p: usize) {
         self.starved.push(self.pending[p].stamp.section);
-        self.starved_free = self.pool.stats().free_bytes;
+        self.starved_with = self.room();
         self.drop_for_memory(p, "the terrain's memory budget is used up");
     }
 
@@ -3170,6 +3283,22 @@ impl WorldRenderer {
         // of the level: trying again would only fail again.
         let stamp = self.pending[p].stamp.clone();
         self.tracker.keep(stamp);
+    }
+
+    /// A section's job broke: it keeps what it draws now and is not meshed again for this
+    /// state of the level, where it would only break again. What lies behind it is not
+    /// left out for the want of its mesh.
+    fn mesh_broke(&mut self, stamp: Stamp) {
+        /// Sections named in the log at most.
+        const NAMED: u32 = 20;
+        self.broken_sections = self.broken_sections.saturating_add(1);
+        let key = stamp.section;
+        if self.broken_sections <= NAMED {
+            let [x, y, z] = key.map(|s| s * 16);
+            eprintln!("[render] the section at {x} {y} {z} could not be meshed");
+        }
+        self.tracker.keep(stamp);
+        self.tracker.connect(key, Connectivity::default(), true);
     }
 
     /// Allocates a mesh range from the lowest terrain buffer page with room, preserving
@@ -3757,6 +3886,70 @@ impl WorldRenderer {
         });
     }
 
+    /// Gathers the blocks pistons move, and those they have put down until their
+    /// sections' meshes show them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_pistons(
+        &mut self,
+        renderer: &mut BlockEntityRenderer,
+        scene: &Scene,
+        frame: &Frame,
+        partial: f32,
+        camera: [f64; 3],
+        view: &View,
+        textures: &TextureTable,
+    ) {
+        if self.landed.is_idle(&frame.pistons) {
+            return;
+        }
+        profiling::scope!("pistons_gather");
+        let now = Instant::now();
+        self.landed.update(&frame.pistons, now);
+        // The level first and the meshes after it: a mesh made from the level as it was
+        // read, or as it is later, shows the block.
+        let moving = ruthenium_data::v26_3::registries::Block::MovingPiston
+            .default_state()
+            .block();
+        let mut placed = std::collections::HashSet::new();
+        scene.with_terrain(|terrain| {
+            self.landed.retain(|r| {
+                let state = terrain.probe(r.pos).map_or(0, |p| u32::from(p.block));
+                if ruthenium_data::v26_3::blocks::BlockState::from_id(state)
+                    .is_some_and(|s| s.block() != moving)
+                {
+                    placed.insert(r.pos);
+                }
+                state != 0
+            });
+        });
+        let tracker = &self.tracker;
+        self.landed.retain(|r| {
+            !(placed.contains(&r.pos) && tracker.is_current(scene, r.pos.map(|c| c >> 4)))
+        });
+        if !textures.is_ready(self.atlas) {
+            return;
+        }
+        scene.with_terrain(|terrain| {
+            let look = crate::block_entity::renderer::BlockLook {
+                terrain,
+                table: &self.table,
+                biomes: &self.biomes,
+                smooth_lighting: self.options.smooth_lighting,
+                cardinal: frame.environment.cardinal_light,
+                atlas: (self.atlas, self.atlas_size),
+            };
+            for r in frame.pistons.iter().chain(self.landed.iter()) {
+                let shown = self
+                    .tracker
+                    .meshed_since(r.pos.map(|c| c >> 4))
+                    .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY);
+                if shown {
+                    renderer.add_piston(r, partial, &look, camera, view);
+                }
+            }
+        });
+    }
+
     /// Gathers the players in view, for this frame.
     pub fn gather_players(
         &self,
@@ -3769,7 +3962,7 @@ impl WorldRenderer {
         profiling::scope!("players_gather");
         // The own player from a detached camera (F5) is in `frame.own`.
         if frame
-            .entities
+            .others(seen.others)
             .iter()
             .chain(&frame.own)
             .all(|e| e.avatar.is_none())
@@ -3819,9 +4012,9 @@ impl WorldRenderer {
         textures: &TextureTable,
     ) {
         profiling::scope!("entities_gather");
-        let has_entities = match renderer.non_avatar_partition(frame) {
+        let has_entities = match renderer.non_avatar_partition(frame.others(seen.others)) {
             Some(has) => has,
-            None => frame.entities.iter().any(|e| {
+            None => frame.others(seen.others).iter().any(|e| {
                 e.avatar.is_none() && (e.look.is_some() || e.mob.is_some() || e.name.is_some())
             }),
         };
@@ -3953,6 +4146,23 @@ impl WorldRenderer {
         self.indices_ready
             && textures.is_ready(self.atlas)
             && self.lightmap.is_some_and(|l| textures.is_ready(l))
+    }
+
+    /// Whether the section a block of level `epoch` is in has a result to draw (a mesh,
+    /// or the finding that it is air) and has faded in far enough to count as seen
+    /// (`LevelRenderer.isSectionCompiledAndVisible`). Not of a level the sections are
+    /// not of (yet, or any more).
+    pub fn section_shows(&self, epoch: u64, block: [i32; 3], now: Instant) -> bool {
+        self.tracker.epoch() == epoch && {
+            let key = block.map(|b| b >> 4);
+            // (One whose chunk has left, as chunks do around a player that respawns
+            // where it is, keeps its mesh in the game, long faded in.)
+            self.tracker.was_meshed(key)
+                || self
+                    .tracker
+                    .meshed_since(key)
+                    .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY)
+        }
     }
 
     /// Whether the initial world mesh queue has drained at least once since join/reload.
@@ -6719,6 +6929,63 @@ mod tests {
         workers.stop();
     }
 
+    /// A job that breaks is counted as come back, says which section it was for, and
+    /// leaves the thread to mesh the next.
+    #[test]
+    fn a_job_that_breaks_costs_its_section_and_not_the_thread() {
+        let table = super::super::testing::table();
+        let chunks: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|cz| (-1..=1).map(move |cx| (cx, cz)))
+            .collect();
+        let mut world = super::super::testing::World::new(&chunks);
+        world.set(0, 0, 0, super::super::testing::stone());
+        world.publish();
+        let neighbourhood = world
+            .scene
+            .pin_if_surrounded([0, 0, 0])
+            .expect("surrounded section");
+        let mut workers = Workers::start(&table, 1);
+        let mesh = |workers: &mut Workers, session| {
+            workers.push(Work::Mesh {
+                job: Box::new(Job {
+                    neighbourhood: neighbourhood.clone(),
+                    urgent: false,
+                    first: true,
+                    since: Since {
+                        at: Instant::now(),
+                        frame: 0,
+                    },
+                }),
+                options: MeshOptions {
+                    shades: [1.0; 6],
+                    smooth_lighting: true,
+                    biome_blend: 2,
+                    cutout_leaves: true,
+                    greedy_merge: false,
+                },
+                biomes: Arc::new(BiomeTints::default()),
+                camera: [0.0; 3],
+                session,
+            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(done) = workers.try_recv() {
+                    break done;
+                }
+                assert!(Instant::now() < deadline, "no answer to session {session}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let broke = mesh(&mut workers, BROKEN_SESSION);
+        assert!(matches!(
+            broke,
+            Done::MeshBroke { session: BROKEN_SESSION, stamp } if stamp.section == [0, 0, 0]
+        ));
+        assert_eq!(workers.jobs_out(), 0);
+        assert!(matches!(mesh(&mut workers, 2), Done::Meshed(m) if m.session == 2));
+        workers.stop();
+    }
+
     #[test]
     fn terrain_bands_for_device_selects_integrated_and_discrete_defaults() {
         assert_eq!(
@@ -7028,6 +7295,52 @@ mod tests {
         let far = pool_budget(24, u64::MAX);
         assert_eq!(evict_bytes(&pool(most, 0, 0), far), 0);
         assert_eq!(evict_bytes(&pool(far / PAGE_BYTES, 0, 0), far), PAGE_BYTES);
+    }
+
+    /// A mesh too large for what is free is tried again when the pool may grow, which it
+    /// does not of itself while there is room for smaller ones.
+    #[test]
+    fn a_mesh_that_found_no_room_is_tried_again_when_there_may_be_some() {
+        const KIB: u64 = 1 << 10;
+        let page = 4096 * KIB;
+        let mut pool = ruthenium_gpu::RangePool::new(PoolConfig {
+            page_bytes: page,
+            granule: VERTEX_BYTES as u64,
+            budget_bytes: page,
+            low_watermark: page / 4,
+            high_watermark: page + page / 2,
+            release_after: 0,
+        });
+        pool.set_min_largest_free(512 * KIB);
+        pool.add_page();
+        let align = VERTEX_BYTES as u64;
+        pool.alloc(2048 * KIB, align).expect("half of the page");
+        let mesh = 2560 * KIB;
+        assert_eq!(pool.alloc(mesh, align), Err(PoolError::Full));
+        let room = |pool: &ruthenium_gpu::RangePool, budget| Room {
+            free: pool.stats().free_bytes,
+            budget,
+        };
+        let then = room(&pool, page);
+        assert!(!room_again(then, room(&pool, page)));
+        // A smaller budget is no reason.
+        assert!(!room_again(then, room(&pool, page / 2)));
+        // A farther view: nothing changes in the pool until a mesh asks.
+        pool.set_budget_bytes(2 * page);
+        assert!(!pool.wants_page());
+        assert!(room_again(then, room(&pool, 2 * page)));
+        assert_eq!(pool.alloc(mesh, align), Err(PoolError::Growing));
+        assert!(pool.wants_page());
+        pool.add_page();
+        assert!(pool.alloc(mesh, align).is_ok());
+        // Meshes that went are another.
+        let then = Room {
+            free: 0,
+            budget: page,
+        };
+        let freed = |free| Room { free, budget: page };
+        assert!(!room_again(then, freed(STARVED_ROOM - 1)));
+        assert!(room_again(then, freed(STARVED_ROOM)));
     }
 
     /// The terrain's memory is planned by the columns in view, and held under half

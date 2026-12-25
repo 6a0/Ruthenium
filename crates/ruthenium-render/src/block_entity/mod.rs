@@ -6,6 +6,7 @@ pub mod affine;
 pub(crate) mod animation;
 pub(crate) mod avatar;
 pub mod book;
+pub(crate) mod cape;
 pub mod equipment;
 pub(crate) mod hand;
 pub mod model;

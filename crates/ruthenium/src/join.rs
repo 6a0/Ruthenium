@@ -878,6 +878,9 @@ pub struct Joiner {
     sound: ruthenium_audio::SoundHandle,
     /// The options the server is told of at login (`Options.buildPlayerInformation`).
     pub information: ClientInformation,
+    /// The sessions' levels are drawn ([`SessionOptions::drawn`]): whoever draws them
+    /// answers their frames' waits for the camera's section.
+    pub drawn: bool,
     /// The signed-in profile's chat key pair, with the access token it is fetched with
     /// (kept across sessions, as vanilla keeps it for the game's run).
     #[cfg(not(feature = "dev-offline"))]
@@ -916,6 +919,7 @@ impl Joiner {
             cache_dir,
             sound: ruthenium_audio::SoundHandle::off(),
             information: ClientInformation::default(),
+            drawn: false,
             #[cfg(not(feature = "dev-offline"))]
             profile_keys: None,
             services_keys: None,
@@ -1199,7 +1203,6 @@ impl Joiner {
                 identity,
                 auth,
                 brand: BRAND.into(),
-                channels: vec![ruthenium_sim::policy::CHANNEL.into()],
                 information: self.information.clone(),
                 local_only,
                 transfer,
@@ -1218,6 +1221,7 @@ impl Joiner {
                 check: Arc::new(crate::resource_reload::is_loadable),
                 kept,
             },
+            drawn: self.drawn,
         })
         .map_err(|e| format!("couldn't start the connection: {e}"))
     }
@@ -1413,6 +1417,10 @@ pub fn closed_text(
             Err(_) => j.clone(),
         },
         Reason::Text(t) => StyledText::from_nbt_in(t, lang).plain(),
+        Reason::Local(Local::Internal) if crate::crash::report().is_some() => format!(
+            "{}. What happened is written down in Ruthenium's crash-reports folder.",
+            Local::Internal
+        ),
         Reason::Local(l) => l.to_string(),
     };
     (title.into(), reason)
@@ -1592,6 +1600,32 @@ mod tests {
             during_login: false,
             reason: Reason::Local(Local::Closed)
         }));
+    }
+
+    /// The game's banners have flags of one part turned about one axis, which is what the
+    /// plan of the standing blocks draws them by.
+    #[test]
+    fn the_flags_of_the_games_banners_are_drawn_by_the_plan() {
+        let Some(game) = crate::language::test_game_dir() else {
+            eprintln!("RUTHENIUM_GAME_DIR is not set; skipped");
+            return;
+        };
+        let version = ruthenium_prepare::supported_version();
+        let Some(imported) = ruthenium_prepare::import::open(version, &game) else {
+            eprintln!("no imported game in {}; skipped", game.display());
+            return;
+        };
+        let file = ruthenium_prepare::exporters::exports_dir(&imported)
+            .join(ruthenium_prepare::exporters::MODEL_LAYERS);
+        let Ok(bytes) = std::fs::read(&file) else {
+            eprintln!("the game's exports are missing; skipped");
+            return;
+        };
+        let layers = ruthenium_prepare::exporters::read_model_layers(&bytes).unwrap();
+        let models = ModelSet::with_animations(&layers, Default::default()).unwrap();
+        for wall in [false, true] {
+            assert!(models.direct_banner_flag(wall).is_some(), "wall: {wall}");
+        }
     }
 
     /// The language is read on a thread when chosen, and is then what server messages,

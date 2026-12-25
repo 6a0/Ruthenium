@@ -15,7 +15,7 @@ use std::time::Instant;
 use ash::vk;
 use ash::vk::TaggedStructure;
 
-use crate::device::{Gpu, VertexAttribute};
+use crate::device::{Gpu, TextureTablePath, VertexAttribute};
 use crate::memory::{Buffer, Image, MemoryUse};
 use crate::textures::TextureTable;
 use crate::{Error, VkContext};
@@ -545,6 +545,8 @@ pub struct Pipelines {
     warm_up: Option<WarmUp>,
     /// Whether each pipeline has had its warm-up draw recorded.
     warmed: Vec<bool>,
+    /// Whether each pipeline draws one instance per draw ([`Self::one_instance_per_draw`]).
+    one_instance: Vec<bool>,
 }
 
 impl std::fmt::Debug for Pipelines {
@@ -645,6 +647,18 @@ impl Pipelines {
         let started = Instant::now();
         let layout_raw = layout.raw;
         let depth_format = gpu.depth_format();
+        // On the fixed table nothing marks an index as non-uniform any more, so what
+        // was marked must not differ within a draw: those pipelines draw their instances
+        // one by one.
+        let fixed = gpu.caps().texture_table == TextureTablePath::Fixed;
+        let one_instance = descs
+            .iter()
+            .map(|d| {
+                fixed
+                    && (crate::fixed_table::indexes_non_uniformly(d.vertex)
+                        || crate::fixed_table::indexes_non_uniformly(d.fragment))
+            })
+            .collect();
         let mut set = Pipelines {
             gpu,
             pipelines: vec![vk::Pipeline::null(); descs.len()],
@@ -653,6 +667,7 @@ impl Pipelines {
             depth_format,
             warm_up: None,
             warmed: vec![false; descs.len()],
+            one_instance,
         };
         let results = build_indices(
             &set.gpu,
@@ -775,6 +790,15 @@ impl Pipelines {
     /// Whether the pipeline at `index` reads a vertex buffer.
     pub fn has_vertex_input(&self, index: usize) -> bool {
         self.descs[index].vertex_input.is_some()
+    }
+
+    /// Whether the pipeline at `index` draws one instance per draw: on the fixed texture
+    /// table ([`TextureTablePath::Fixed`]), a pipeline whose shaders take a texture's
+    /// index from the instance. Every draw then reads one texture, which is all that
+    /// table's device can do. A [`crate::Pass`] splits the draws it is given, and takes
+    /// no draw commands from a buffer for such a pipeline.
+    pub fn one_instance_per_draw(&self, index: usize) -> bool {
+        self.one_instance[index]
     }
 
     /// Whether [`Self::record_warm_up`] has run for every built pipeline.
@@ -1042,6 +1066,16 @@ impl Drop for Pipelines {
 }
 
 fn shader_module(gpu: &Gpu, name: &str, code: &[u32]) -> Result<vk::ShaderModule, Error> {
+    // For the fixed table, the module as its device takes it.
+    let fixed;
+    let code = if gpu.caps().texture_table == TextureTablePath::Fixed {
+        fixed = crate::fixed_table::fixed_table_spirv(code, gpu.caps().texture_slots).map_err(
+            |why| Error::Unsupported(format!("{name}: no shader for the fixed table: {why}")),
+        )?;
+        &fixed[..]
+    } else {
+        code
+    };
     let info = vk::ShaderModuleCreateInfo::default().code(code);
     // SAFETY: the code is SPIR-V compiled for Vulkan 1.2 by `cargo xtask shaders`.
     unsafe { gpu.device.create_shader_module(&info, None) }.map_err(|result| {
