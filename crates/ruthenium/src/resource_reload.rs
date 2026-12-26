@@ -393,6 +393,16 @@ impl Request {
     }
 }
 
+impl Request {
+    /// This reload of the client's own stands in for a session's not yet over: it is
+    /// made with that one's server packs, and answers it.
+    pub fn take_over(&mut self, theirs: Request) {
+        self.packs = theirs.packs;
+        self.session = theirs.session;
+        self.force |= theirs.force;
+    }
+}
+
 /// The least time between two reloads a server asks for (vanilla: none): pushes and
 /// pops can ask for one again and again, and each builds every atlas and model anew.
 /// Those asked for meanwhile wait, and only the newest is made.
@@ -488,7 +498,33 @@ impl Reloader {
     }
 
     /// Asks for the resources with `request`'s packs; `max_texture` as [`build`]'s.
-    pub fn request(&mut self, request: Request, max_texture: u32) {
+    ///
+    /// The client's own (F3+T, a change of packs or language) while a session's is under
+    /// way or waits takes that one's place ([`Request::take_over`]): one build with both
+    /// changes, whose end is the answer the session waits for. Told that its own was
+    /// overtaken, the session would tell the server its packs had failed.
+    pub fn request(&mut self, mut request: Request, max_texture: u32) {
+        if request.session == 0 {
+            if self.next.as_ref().is_some_and(|r| r.session != 0) {
+                if let Some(theirs) = self.next.take() {
+                    request.take_over(theirs);
+                }
+            } else if self.next.is_none()
+                && self
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| r.request.session != 0)
+                && let Some(r) = self.running.take()
+            {
+                r.cancel.store(true, Ordering::Relaxed);
+                self.abandoned = Some(r.handle);
+                request.take_over(r.request);
+            }
+            if request.session != 0 {
+                // (The player asked: not one more of the server's, to be kept waiting.)
+                self.last_server_start = None;
+            }
+        }
         if let Some(old) = self.next.replace(request) {
             self.answers.push_back((old, Err(OVERTAKEN.into())));
         }
@@ -924,6 +960,70 @@ mod tests {
             r.running.is_none() && r.next.is_some(),
             "a server's reload did not wait"
         );
+    }
+
+    /// The client's own reload (F3+T, other packs) while a session's is under way or waits
+    /// is made with the session's packs and answers it; the session never hears that its
+    /// own was overtaken, and the packs in use before don't come back over it.
+    #[test]
+    fn the_clients_own_reload_takes_a_sessions_place() {
+        let theirs = || {
+            let mut r = request(6);
+            r.packs = vec![(9, PathBuf::from("/server.zip"))];
+            r
+        };
+        let ours = || {
+            let mut r = request(0);
+            r.packs = vec![(1, PathBuf::from("/before.zip"))];
+            r.language = "ja_jp".into();
+            r.force = true;
+            r
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        // Session 6's own runs until told to stop; what takes its place ends at once.
+        let build: Build = Arc::new(
+            move |_: &Path, r: &Request, _, _, cancel: &Arc<AtomicBool>| {
+                log.lock().unwrap().push(r.clone());
+                while r.language != "ja_jp" && !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err("built".into())
+            },
+        );
+        let taken = Request {
+            session: 6,
+            packs: theirs().packs,
+            ..ours()
+        };
+        let mut r = Reloader::with_build(
+            build.clone(),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        r.request(theirs(), 1024);
+        assert!(r.running.is_some());
+        r.request(ours(), 1024);
+        let (request, result) = answer(&mut r);
+        assert_eq!(request, taken);
+        assert_eq!(result.err().as_deref(), Some("built"));
+        assert!(!r.busy() && r.poll(1024).is_none(), "one answer");
+        assert_eq!(seen.lock().unwrap().last(), Some(&taken));
+        // One that waits for the interval, too: and it doesn't wait on.
+        let mut r = Reloader::with_build(build, Duration::from_secs(60), Duration::from_secs(60));
+        r.last_server_start = Some(Instant::now());
+        r.request(theirs(), 1024);
+        assert!(r.running.is_none() && r.next.is_some());
+        r.request(ours(), 1024);
+        assert_eq!(answer(&mut r).0, taken);
+        assert!(r.poll(1024).is_none(), "one answer");
+        // Asked for twice, it still answers once.
+        r.last_server_start = Some(Instant::now());
+        r.request(theirs(), 1024);
+        r.request(ours(), 1024);
+        r.request(ours(), 1024);
+        assert_eq!(answer(&mut r).0, taken);
+        assert!(r.poll(1024).is_none(), "one answer");
     }
 
     /// Cancelled between stages, a real build stops (here before opening the packs).
