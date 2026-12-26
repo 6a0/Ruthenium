@@ -1419,8 +1419,13 @@ impl WinDxgi {
 impl Drop for WinDxgi {
     fn drop(&mut self) {
         self.wait_copy_idle();
-        // SAFETY: wait for Vulkan idle before fields (`buffers`, fences, swapchain) drop.
+        // Release the cached backbuffer and flush deferred D3D11 destruction before
+        // `swapchain` drops so the HWND detaches cleanly before a Vulkan swapchain attaches.
+        self.backbuffer = None;
+        // SAFETY: live D3D11 immediate context and Vulkan device; wait for Vulkan idle
+        // before fields (`buffers`, fences, swapchain, `d3d`) drop in declaration order.
         unsafe {
+            self.d3d.context.Flush();
             let _ = self.gpu.device.device_wait_idle();
         }
     }

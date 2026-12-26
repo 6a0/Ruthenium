@@ -2474,10 +2474,17 @@ fn run_inner(
                 _ => {
                     fullscreen_pending = None;
                     applied.fullscreen = on;
-                    renderer.frames_mut().set_fullscreen(on);
                     menu.set_fullscreen(on);
                 }
             }
+            // Switch the Windows auto presenter only after SDL confirms the fullscreen
+            // transition and updates the HWND size, so we never build an intermediate
+            // fullscreen Vulkan swapchain at the old windowed dimensions.
+            let cur_size = window.pixel_size();
+            if cur_size.0 > 0 && cur_size.1 > 0 {
+                renderer.frames_mut().resize(cur_size);
+            }
+            renderer.frames_mut().set_fullscreen(on);
         }
         let settings_rev = menu.settings_revision();
         if settings_rev != applied_settings_rev {
@@ -2521,7 +2528,6 @@ fn run_inner(
                 }
                 if wanted.fullscreen != applied.fullscreen {
                     window.set_fullscreen(wanted.fullscreen);
-                    renderer.frames_mut().set_fullscreen(wanted.fullscreen);
                     fullscreen_pending = Some((wanted.fullscreen, Instant::now()));
                 }
                 if wanted.frame_stats != applied.frame_stats {
