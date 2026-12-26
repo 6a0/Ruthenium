@@ -591,6 +591,8 @@ pub struct Components {
     pub potion_color: Option<u32>,
     /// `base_color`: a shield's ground, a `DyeColor` id.
     pub base_color: Option<u8>,
+    /// `dye`: the `DyeColor` id a dye colours sheep and collars.
+    pub dye: Option<u8>,
     /// `banner_patterns`: each pattern's asset (`minecraft:creeper`) and `DyeColor` id.
     /// Those of the registry are named as their keys.
     pub banner_patterns: Option<BannerPatterns>,
@@ -910,6 +912,7 @@ impl Components {
                 Some(Kind::WrittenBookContent) => self.book_title = None,
                 Some(Kind::WritableBookContent) => self.writable_book = false,
                 Some(Kind::BaseColor) => self.base_color = None,
+                Some(Kind::Dye) => self.dye = None,
                 Some(Kind::BannerPatterns) => self.banner_patterns = None,
                 Some(Kind::Profile) => self.profile = None,
                 Some(Kind::CookingFuel) => self.cooking_fuel = false,
@@ -1158,6 +1161,7 @@ impl Components {
                 }
                 Some(Kind::CustomName) => self.custom_name = text(c),
                 Some(Kind::ItemName) => self.item_name = text(c),
+                Some(Kind::Dye) => self.dye = raw(c).and_then(|d| d.first().copied()),
                 Some(Kind::Rarity) => {
                     if let Component::Other { data, .. } = c {
                         // (Unknown ones read as the first.)
@@ -2040,11 +2044,12 @@ fn read_defaults(c: &mut Components, v: &serde_json::Value) {
         Some("epic") => 3,
         _ => 0,
     };
-    c.base_color = v
-        .get("minecraft:base_color")
-        .and_then(|d| d.as_str())
-        .and_then(|name| DYE_NAMES.iter().position(|n| *n == name))
-        .map(|i| i as u8);
+    let colour = |key: &str| {
+        let name = v.get(key)?.as_str()?;
+        DYE_NAMES.iter().position(|n| *n == name).map(|i| i as u8)
+    };
+    c.base_color = colour("minecraft:base_color");
+    c.dye = colour("minecraft:dye");
     c.work = Arc::new(crate::menu::work::ItemFacts::from_defaults(v));
     c.blocks_attacks = has("minecraft:blocks_attacks");
     c.writable_book = has("minecraft:writable_book_content");

@@ -20,10 +20,10 @@
 //! world border, riding.
 
 use ruthenium_audio::SoundSource;
-use ruthenium_data::v26_3::registries::EntityType;
 use ruthenium_protocol::packets::play;
 
 use crate::blocks::{BlockTags, Blocks};
+use crate::entity::click::{Click, ClickState, Lookup};
 use crate::entity::{Entities, PlayerInfos, Touched};
 use crate::inventory::{Hand, Inventory};
 use crate::item::{Class, Items, Stack};
@@ -174,29 +174,40 @@ pub struct World<'a> {
     pub level_events: Vec<(i32, [i32; 3])>,
     /// The dimension's environment (water doesn't evaporate without it).
     pub environment: Option<&'a crate::environment::Environment>,
-    /// What clicks changed of the mounts clicked, for the caller to put back
-    /// ([`World::take_mount_changes`]).
-    mount_changes: MountChanges,
+    /// The player's UUID, as its animals name their owner.
+    pub uuid: u128,
+    /// What clicks changed of the entities clicked, for the caller to put back
+    /// ([`World::take_click_changes`]).
+    click_changes: ClickChanges,
     /// `LocalPlayer.openItemGui`: a writable book was used this tick in this hand, so
     /// the client opens `BookEditScreen` (`WritableBookItem.java:17`,
     /// `LocalPlayer.java:673-678`).
     pub open_book_edit: Option<Hand>,
 }
 
-/// What clicks on mounts changed of them on the client (their health, chest, age lock,
-/// saddle and body slots), to be put back once the click's world is done with.
+/// What clicks changed of the entities clicked on the client (their health, equipment,
+/// leash...), to be put back once the click's world is done with.
 #[derive(Debug, Default)]
 #[must_use]
-pub struct MountChanges(Vec<(i32, crate::vehicle::MountState)>);
+pub struct ClickChanges(Vec<(i32, ClickState)>);
 
-impl MountChanges {
-    /// Puts the changes back on the mounts.
-    pub fn apply(self, entities: &mut Entities) {
+impl ClickChanges {
+    /// Puts the changes back on the entities. Those that left the level with the click
+    /// (scooped up in a bucket) are taken out, and returned.
+    pub fn apply(self, entities: &mut Entities) -> Vec<i32> {
+        let mut gone = Vec::new();
         for (id, s) in self.0 {
-            if let Some(e) = entities.get_mut(id) {
-                e.set_mount_state(s);
+            if s.freed {
+                entities.free_leashed_to(id);
+            }
+            if s.discarded {
+                entities.remove(id);
+                gone.push(id);
+            } else if let Some(e) = entities.get_mut(id) {
+                e.set_click_state(s);
             }
         }
+        gone
     }
 }
 
@@ -230,14 +241,15 @@ impl<'a> World<'a> {
             use_sounds: Vec::new(),
             level_events: Vec::new(),
             environment: None,
-            mount_changes: MountChanges::default(),
+            uuid: 0,
+            click_changes: ClickChanges::default(),
             open_book_edit: None,
         }
     }
 
-    /// What clicks changed of the mounts, to put back on the entities.
-    pub fn take_mount_changes(&mut self) -> MountChanges {
-        std::mem::take(&mut self.mount_changes)
+    /// What clicks changed of the entities, to put back on them.
+    pub fn take_click_changes(&mut self) -> ClickChanges {
+        std::mem::take(&mut self.click_changes)
     }
 
     /// The dimension's environment.
@@ -267,6 +279,12 @@ impl<'a> World<'a> {
     /// The block transformers.
     pub fn with_transformers(mut self, t: &'a crate::use_on::Transformers) -> World<'a> {
         self.transformers = Some(t);
+        self
+    }
+
+    /// The player's UUID.
+    pub fn with_uuid(mut self, uuid: u128) -> World<'a> {
+        self.uuid = uuid;
         self
     }
 
@@ -889,45 +907,34 @@ impl GameMode {
         let Touched::Entity(e) = target else {
             return Outcome::Pass;
         };
-        // A mount's click: vanilla's, with what it changed of the mount kept for the
-        // next click and put back on it after (a click before this one in the same tick
-        // may have changed it already).
-        if let Some(mount) = e.info.mount {
-            let changes = &mut w.mount_changes.0;
-            let mut state = match changes.iter().position(|(i, _)| *i == id) {
-                Some(at) => changes.remove(at).1,
-                None => crate::vehicle::MountState::of(e),
-            };
-            let outcome = crate::vehicle::Click {
-                e,
-                mount,
-                s: &mut state,
-                p,
-                hand,
-                look: crate::vehicle::Lookup {
-                    items: w.items,
-                    item_tags: w.item_tags,
-                },
-            }
-            .run();
-            if state != crate::vehicle::MountState::of(e) {
-                w.mount_changes.0.push((id, state));
-            }
-            return outcome;
+        // What it changed of the entity is kept for the next click and put back on it
+        // after (a click before this one in the same tick may have changed it already).
+        let changes = &mut w.click_changes.0;
+        let mut state = match changes.iter().position(|(i, _)| *i == id) {
+            Some(at) => changes.remove(at).1,
+            None => ClickState::of(e),
+        };
+        let outcome = Click {
+            e,
+            kind: e.info.click,
+            s: &mut state,
+            p,
+            hand,
+            look: Lookup {
+                items: w.items,
+                item_tags: w.item_tags,
+                blocks: Some(w.blocks),
+                entities,
+                uuid: w.uuid,
+                thundering: w.level.weather.is_thundering(),
+            },
+            sounds: &mut w.use_sounds,
         }
-        // `Entity.interact`: an armor stand answers on the server's side; the other
-        // entities' own interactions (trading, breeding, leashes...) and items'
-        // `interactLivingEntity` aren't ported and count as passing.
-        let entity_type = e.entity_type;
-        let name = u32::try_from(entity_type)
-            .ok()
-            .and_then(EntityType::from_id)
-            .map_or("", EntityType::name);
-        let held = p.hand(hand);
-        if name == "minecraft:armor_stand" && held.c.name != "minecraft:name_tag" {
-            return Outcome::Consume;
+        .run();
+        if state != ClickState::of(e) {
+            w.click_changes.0.push((id, state));
         }
-        Outcome::Pass
+        outcome
     }
 
     /// `MultiPlayerGameMode.useItemOn` with `performUseItemOn`.
@@ -1289,7 +1296,7 @@ fn fill_bottle(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> Outcome {
         UseSound::player(p.position, "minecraft:item.bottle.fill").source(SoundSource::Neutral),
     );
     if let Some(items) = w.items {
-        crate::use_on::filled_result(p, hand, items.water_bottle());
+        crate::use_on::filled_result(p, hand, items.water_bottle(), true);
     }
     Outcome::Success
 }

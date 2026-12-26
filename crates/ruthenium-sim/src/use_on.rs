@@ -787,21 +787,27 @@ fn potion(w: &mut World<'_>, p: &mut LocalPlayer, hand: Hand, hit: &BlockHit) ->
         return Outcome::Pass;
     }
     let bottle = w.new_stack("minecraft:glass_bottle", 1);
-    filled_result(p, hand, bottle);
+    filled_result(p, hand, bottle, true);
     w.set_block_and_update(hit.pos, state::default_of("minecraft:mud"));
     Outcome::Success
 }
 
-/// `ItemUtils.createFilledResult` (with creative's stack limit): a player who builds
-/// without materials keeps the stack and gets the new item unless they have one
-/// already; else one of the stack is used and the new item replaces it if it was the
-/// last, or goes into the inventory.
-pub(crate) fn filled_result(p: &mut LocalPlayer, hand: Hand, mut made: Stack) {
+/// `ItemUtils.createFilledResult`: a player who builds without materials keeps the stack
+/// and gets the new item (with `limit_creative`, unless they have one already); else one
+/// of the stack is used and the new item replaces it if it was the last, or goes into the
+/// inventory.
+pub(crate) fn filled_result(
+    p: &mut LocalPlayer,
+    hand: Hand,
+    mut made: Stack,
+    limit_creative: bool,
+) {
     if p.infinite_materials() {
-        let has = (0..crate::inventory::SIZE).any(|i| {
-            let s = p.inventory.get(i);
-            !s.is_empty() && s.same_item_same_components(&made)
-        });
+        let has = limit_creative
+            && (0..crate::inventory::SIZE).any(|i| {
+                let s = p.inventory.get(i);
+                !s.is_empty() && s.same_item_same_components(&made)
+            });
         if !has {
             p.inventory.add_stack(&mut made, p.infinite_materials());
         }

@@ -85,7 +85,7 @@ pub fn use_bucket(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand, stack: &St
             w.use_sounds
                 .push(empty_sound(stack, hit.direction.step(hit.pos)));
             let left = emptied(p, w, stack);
-            crate::use_on::filled_result(p, hand, left);
+            crate::use_on::filled_result(p, hand, left, true);
             return Outcome::Success;
         }
     };
@@ -99,7 +99,7 @@ pub fn use_bucket(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand, stack: &St
         return Outcome::Fail;
     }
     let left = emptied(p, w, stack);
-    crate::use_on::filled_result(p, hand, left);
+    crate::use_on::filled_result(p, hand, left, true);
     Outcome::Success
 }
 
@@ -270,7 +270,7 @@ fn pick_up(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand, pos: Pos) -> Outc
     };
     w.use_sounds.push(UseSound::player(p.position, event));
     let filled = w.new_stack(taken, 1);
-    crate::use_on::filled_result(p, hand, filled);
+    crate::use_on::filled_result(p, hand, filled, true);
     Outcome::Success
 }
 

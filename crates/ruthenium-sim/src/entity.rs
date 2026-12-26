@@ -47,6 +47,7 @@ use crate::scoreboard::{NameRecord, NameText, Scoreboard, team_name};
 use crate::shape::Aabb;
 use crate::vehicle::{Body, Controller, RideKind};
 
+pub(crate) mod click;
 mod fishing_hook;
 pub mod lightning;
 pub mod look;
@@ -344,8 +345,9 @@ pub struct TypeInfo {
     /// `AbstractChestedHorse.DATA_ID_CHEST` and `AgeableMob.AGE_LOCKED`.
     chest_field: Option<u8>,
     age_locked_field: Option<u8>,
-    /// What clicking it does, for the mounts whose clicks the client works out.
-    pub(crate) mount: Option<crate::vehicle::Mount>,
+    /// What it is to a click, and the synched data only clicks read.
+    pub(crate) click: click::Kind,
+    click_fields: click::Fields,
     /// An avatar's own fields.
     avatar_fields: AvatarFields,
     /// A living mob's own fields.
@@ -648,8 +650,11 @@ impl EntityTypes {
                 mob_fields: mob::MobFields::of(d),
                 tame_flags_field: d.field("TamableAnimal.DATA_FLAGS_ID"),
                 chest_field: d.field("AbstractChestedHorse.DATA_ID_CHEST"),
-                age_locked_field: d.field("AgeableMob.AGE_LOCKED"),
-                mount: crate::vehicle::Mount::of(|class| d.is(class)),
+                age_locked_field: d
+                    .field("AgeableMob.AGE_LOCKED")
+                    .or_else(|| d.field("Tadpole.AGE_LOCKED")),
+                click: click::Kind::of(d),
+                click_fields: click::Fields::of(d),
                 custom_name_field: d.field("Entity.DATA_CUSTOM_NAME"),
                 custom_name_visible_field: d.field("Entity.DATA_CUSTOM_NAME_VISIBLE"),
                 description_field: d.field("Mannequin.DATA_DESCRIPTION"),
@@ -906,7 +911,7 @@ pub struct Entity {
     pub shared_flags: u8,
     /// What one that is neither an avatar nor a mob looks like.
     pub look: Option<look::Look>,
-    /// A living entity's health (1 until the server says otherwise).
+    /// A living entity's health (its type's most until the server says otherwise).
     pub health: f32,
     /// A slime's or magma cube's size.
     pub cube_size: i32,
@@ -989,6 +994,8 @@ pub struct Entity {
     pub(crate) age_lock_timer: i32,
     /// The sitting bit in the tameable animal flags.
     pub(crate) sitting: bool,
+    /// What only a click asks of it.
+    pub(crate) facts: click::Facts,
     /// How a player or mannequin holds itself.
     pub(crate) avatar: Option<Box<Avatar>>,
     /// How a living mob holds itself, wears equipment and animates.
@@ -1161,6 +1168,7 @@ impl Entity {
             age_locked: false,
             age_lock_timer: 0,
             sitting: false,
+            facts: click::Facts::of(info.click),
             avatar: None,
             mob: None,
             naming: info.avatar.then(|| {
@@ -1215,14 +1223,19 @@ impl Entity {
             let rot = (e.y_rot, e.x_rot);
             Box::new(Avatar::new(info.player, skin, rot, head, p.movement))
         });
+        let max_health = info
+            .default_attributes
+            .iter()
+            .find_map(|(k, v)| (k == "minecraft:max_health").then_some(*v as f32))
+            .unwrap_or(20.0);
+        // `LivingEntity`'s constructor. (A server that says nothing of it, as with many
+        // NPCs, means a healthy one.)
+        if info.living {
+            e.health = max_health;
+        }
         e.mob = (info.living && !info.avatar && info.key != "minecraft:armor_stand").then(|| {
             let head = mth::unpack_degrees(p.y_head_rot);
             let rot = (e.y_rot, e.x_rot);
-            let max_health = info
-                .default_attributes
-                .iter()
-                .find_map(|(k, v)| (k == "minecraft:max_health").then_some(*v as f32))
-                .unwrap_or(20.0);
             let mut m = mob::MobSim::new(
                 &info.key,
                 rot,
@@ -1851,6 +1864,7 @@ impl Entity {
         if let Some(m) = &mut self.mob {
             m.set_data(&t.mob_fields, field, value, game_time, self.tick_count);
         }
+        self.facts.set_data(&t.click_fields, field, value);
         if t.living
             && Some(field) == types.health_field
             && let DataValue::Float(h) = value
@@ -3007,6 +3021,24 @@ impl Entities {
                         || name.is_some() && !matches!(e.info.ride, RideKind::HappyGhast)
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// `handleEntityLinkPacket`: `holder` has the entity's leash (0: no one).
+    pub fn set_leash(&mut self, id: i32, holder: i32) {
+        if let Some(e) = self.entities.get_mut(&id)
+            && e.info.click.leashable(e)
+        {
+            e.facts.set_leash(holder);
+        }
+    }
+
+    /// `dropAllLeashConnections`: those tied to it are loose.
+    pub(crate) fn free_leashed_to(&mut self, id: i32) {
+        for e in self.entities.values_mut() {
+            if e.facts.leash() == id {
+                e.facts.set_leash(0);
             }
         }
     }

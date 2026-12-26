@@ -31,10 +31,8 @@ use crate::player::{
 };
 use crate::shape::Aabb;
 
-mod click;
 mod loose;
 mod pushed;
-pub(crate) use click::{Click, Lookup, Mount, MountState};
 pub(crate) use loose::{Loose, OrbTarget};
 
 /// What kind of vehicle an entity type is, for the client's simulation.
@@ -112,7 +110,7 @@ pub(crate) struct Body {
     // AbstractBoat.
     status: Option<Status>,
     old_status: Option<Status>,
-    out_of_control_ticks: f32,
+    pub(crate) out_of_control_ticks: f32,
     pub(crate) delta_rotation: f32,
     /// The rider's keys, as its last tick set them: left, right, forward, backward.
     pub(crate) input: [bool; 4],
@@ -224,7 +222,7 @@ fn normalize(v: [f64; 3]) -> [f64; 3] {
 const SUFFOCATING: &str = "minecraft:suffocating";
 
 /// `AbstractHorse`'s flag bits.
-const HORSE_TAMED: u8 = 2;
+pub(crate) const HORSE_TAMED: u8 = 2;
 const HORSE_EATING: u8 = 16;
 const HORSE_STANDING: u8 = 32;
 

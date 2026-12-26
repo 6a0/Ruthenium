@@ -4190,6 +4190,8 @@ impl Game {
         // The level events of the player's own actions, which the server sends to the
         // others only.
         let mut level_events = Vec::new();
+        // The entities its clicks took out of the level.
+        let mut scooped = Vec::new();
         if let (true, Some(hit)) = (keybinds, hit) {
             let mut world = interact::World::new(
                 &mut w.level,
@@ -4201,6 +4203,7 @@ impl Game {
             )
             .with_players(&self.players)
             .with_items(&physics.items)
+            .with_uuid(self.uuid)
             .with_item_tags(&self.item_tags)
             .with_transformers(&self.transformers)
             .with_recipe_sets(&self.recipe_sets)
@@ -4236,7 +4239,7 @@ impl Game {
             }
             level_events.append(&mut world.level_events);
             let open_book_edit = world.open_book_edit.take();
-            world.take_mount_changes().apply(&mut w.entities);
+            scooped = world.take_click_changes().apply(&mut w.entities);
             // The attacks sent wait for their sounds (the Combo Counter's stronger hits).
             for target in w.game_mode.attacked.drain(..) {
                 self.hud.hits.attack_sent(target, self.hud.ticks());
@@ -4339,6 +4342,8 @@ impl Game {
         for (event, pos) in level_events {
             self.event_level_event(event, pos, 0);
         }
+        self.particle_entities_removed(&scooped);
+        self.event_entities_removed(&scooped);
         // `handlePortalTransitionEffect` (LocalPlayer.java:961): in a nether portal, a
         // screen not allowed there closes, before the tick's position is sent.
         if portal.close_screen {
@@ -5823,6 +5828,11 @@ impl Game {
                     }
                 }
             }
+            play::Clientbound::SetEntityLink { entity_id, holder } => {
+                if let Some(w) = &mut self.world {
+                    w.entities.set_leash(entity_id, holder);
+                }
+            }
             play::Clientbound::SetSimulationDistance { distance } => {
                 self.simulation_distance = distance;
                 if let Some(w) = &mut self.world {
@@ -6324,6 +6334,7 @@ mod tests {
     mod bundle_use;
     mod clicks;
     mod debug_keys;
+    mod entity_use;
     mod music;
     mod options;
     mod outline;
