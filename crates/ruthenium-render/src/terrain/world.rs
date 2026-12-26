@@ -4012,6 +4012,13 @@ impl WorldRenderer {
         textures: &TextureTable,
     ) {
         profiling::scope!("entities_gather");
+        // (Also for the burning player's picture in its inventory, with nothing else near.)
+        renderer.set_flames(
+            seen.camera.axes(),
+            frame.environment.cardinal_light,
+            &self.table,
+            self.atlas,
+        );
         let has_entities = match renderer.non_avatar_partition(frame.others(seen.others)) {
             Some(has) => has,
             None => frame.others(seen.others).iter().any(|e| {

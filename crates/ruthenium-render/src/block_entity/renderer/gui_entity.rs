@@ -144,7 +144,7 @@ impl BlockEntityRenderer {
             blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
         };
         let light = record_light(GUI_LIGHT.0, GUI_LIGHT.1);
-        self.gui_entity_picture(gui, preview.rect, gui_scale, |r| {
+        let mut picture = self.gui_entity_picture(gui, preview.rect, gui_scale, |r| {
             let _ = r.add_mob(
                 &e,
                 &mob,
@@ -157,7 +157,12 @@ impl BlockEntityRenderer {
                 textures,
                 None,
             );
-        })
+        });
+        // (Only an avatar is drawn lower as it crouches.)
+        let burns = e.flags & ruthenium_sim::entity::look::shared::ON_FIRE != 0;
+        let size = e.size.map(|c| c / scale);
+        picture.flames = self.gui_flames(burns, gui, false, size, atlases.blocks);
+        picture
     }
 
     /// Gathers the smithing table's armour stand in its box `rect` (GUI units), with
@@ -224,6 +229,7 @@ fn gui_entity_framed(
     }
     GuiPlayer {
         instances,
+        flames: Vec::new(),
         sorted,
         scissor: rect.map(|c| (c as f32 * gui_scale).round() as i32),
     }

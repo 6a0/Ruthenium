@@ -1817,6 +1817,8 @@ impl std::fmt::Debug for GuiItems {
 #[derive(Default)]
 pub(crate) struct GuiPlayer {
     instances: Vec<Instance>,
+    /// The flames on it.
+    flames: Vec<LitQuad>,
     /// Its see-through parts' ranges, back to front by their depth in the GUI.
     sorted: Vec<(f32, std::ops::Range<usize>)>,
     /// Scissor rectangle `[x0, y0, x1, y1]` in physical pixels.
@@ -1825,7 +1827,7 @@ pub(crate) struct GuiPlayer {
 
 impl GuiPlayer {
     pub(crate) fn is_empty(&self) -> bool {
-        self.instances.is_empty()
+        self.instances.is_empty() && self.flames.is_empty()
     }
 }
 
@@ -4446,6 +4448,8 @@ pub(crate) struct BlockEntityRenderer {
     owner: Option<Owner>,
     /// Bitmask of animated block-atlas sprite indices referenced by gathered models/items.
     pub(super) active_block_animated: u128,
+    /// The world's flames as last gathered, for those a GUI shows.
+    flames: Option<flames::Flames>,
     /// CPU copy of the active 16×16 lightmap (`0x00BB_GGRR`, indexed by `(sky << 4) | block`)
     /// so `model.vert`, `model_fast_vert.glsl`, and `sign_vert.glsl` skip per-vertex
     /// `textureLod(lightmap)` fetches.
@@ -4987,6 +4991,7 @@ impl BlockEntityRenderer {
             item_world: Some(Box::default()),
             owner: None,
             active_block_animated: 0,
+            flames: None,
             lightmap_rgb: [0x00FF_FFFF; 256],
             lightmap_rev: 1,
             held_assets_rev: 1,
@@ -10228,11 +10233,47 @@ impl BlockEntityRenderer {
         }
         std::mem::swap(&mut self.instances, &mut world);
         let scissor = preview.rect.map(|c| (c as f32 * gui_scale).round() as i32);
+        let burns = r.on_fire && !r.spectator;
+        let crouches = p.pose == ruthenium_sim::player::Pose::Crouching;
+        let size = r.size.map(|c| c / r.scale);
         GuiPlayer {
             instances: world,
+            flames: self.gui_flames(burns, gui_transform, crouches, size, atlases.blocks),
             sorted,
             scissor,
         }
+    }
+
+    /// The world's flames, for those a GUI shows: whatever else is in view.
+    pub(crate) fn set_flames(
+        &mut self,
+        axes: [[f32; 3]; 3],
+        cardinal: CardinalLight,
+        table: &BlockTable,
+        atlas: TextureId,
+    ) {
+        self.flames = Some(flames::Flames::new(axes, cardinal, table, atlas));
+    }
+
+    /// The flames on an entity of this size at scale 1 in a GUI, if it `burns`, whose own
+    /// space `at` places there.
+    fn gui_flames(
+        &mut self,
+        burns: bool,
+        at: Affine,
+        crouches: bool,
+        size: [f32; 2],
+        atlas: Option<TextureId>,
+    ) -> Vec<LitQuad> {
+        let mut out = Vec::new();
+        if burns
+            && atlas.is_some()
+            && let Some(flames) = &self.flames
+        {
+            flames.add_gui(at, crouches, size, &mut out);
+            self.active_block_animated |= flames.anims;
+        }
+        out
     }
 
     /// Draws the inventory player preview gathered by [`Self::gather_gui_player`] into
@@ -10249,7 +10290,7 @@ impl BlockEntityRenderer {
         indices: (vk::Buffer, u64),
         player: &mut GuiPlayer,
     ) {
-        if player.instances.is_empty() {
+        if player.is_empty() {
             return;
         }
         let Some(range) = self.pool.resolve(self.range).filter(|_| self.ready) else {
@@ -10282,6 +10323,14 @@ impl BlockEntityRenderer {
         std::mem::swap(&mut self.instances, &mut player.instances);
         self.shadows = shadows;
         self.sorted = sorted;
+        if !player.flames.is_empty() {
+            let world = std::mem::take(&mut self.lit_quads);
+            std::mem::swap(&mut self.lit_quads[LIT_CUTOUT], &mut player.flames);
+            // SAFETY: the caller's.
+            unsafe { self.draw_lit_quads(pass, frame_data, &view, &Fog::NONE, lightmap) };
+            std::mem::swap(&mut self.lit_quads[LIT_CUTOUT], &mut player.flames);
+            self.lit_quads = world;
+        }
         pass.reset_scissor();
     }
 
@@ -10323,6 +10372,7 @@ impl BlockEntityRenderer {
             .collect();
         GuiPlayer {
             instances,
+            flames: Vec::new(),
             sorted: Vec::new(),
             scissor: rect.map(|c| (c as f32 * gui_scale).round() as i32),
         }

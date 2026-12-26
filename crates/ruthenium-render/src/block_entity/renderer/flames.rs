@@ -46,7 +46,36 @@ impl Flames {
 
     /// Adds the flames of an entity whose feet are at `from` (from the camera), in full
     /// block light and the `sky` light where it is.
-    pub fn add(&self, from: [f32; 3], [width, height]: [f32; 2], sky: u8, out: &mut Vec<LitQuad>) {
+    pub fn add(&self, from: [f32; 3], size: [f32; 2], sky: u8, out: &mut Vec<LitQuad>) {
+        self.stack(from, size, sky, false, out);
+    }
+
+    /// Adds those of an entity of this size at scale 1 in a GUI, whose own space `at`
+    /// places there. (Its eye is before the entity, never above it; and what faces up is
+    /// in the GUI's full light.)
+    pub fn add_gui(&self, at: Affine, crouches: bool, size: [f32; 2], out: &mut Vec<LitQuad>) {
+        let gui = Flames {
+            right: [-1.0, 0.0, 0.0],
+            colour: u32::MAX,
+            ..*self
+        };
+        let start = out.len();
+        let down = if crouches { -2.0 / 16.0 } else { 0.0 };
+        gui.stack([0.0, down, 0.0], size, 15, true, out);
+        for q in &mut out[start..] {
+            q.corners = q.corners.map(|c| at.point(c));
+        }
+    }
+
+    /// `faces`: the eye is known to be before them.
+    fn stack(
+        &self,
+        from: [f32; 3],
+        [width, height]: [f32; 2],
+        sky: u8,
+        faces: bool,
+        out: &mut Vec<LitQuad>,
+    ) {
         let s = width * 1.4;
         // (Not a number either.)
         if !(s > 0.0 && height > 0.0) {
@@ -82,7 +111,7 @@ impl Flames {
                 at(-half, y + 1.4),
             ];
             // Its back isn't drawn (`entityCutoutCull`): seen when looking steeply down.
-            if corners[0][0] * back[0] + corners[0][2] * back[2] < 0.0 {
+            if faces || corners[0][0] * back[0] + corners[0][2] * back[2] < 0.0 {
                 out.push(LitQuad {
                     corners,
                     uvs: [[u1, v1], [u0, v1], [u0, v0], [u1, v0]],
@@ -151,6 +180,26 @@ mod tests {
         out.clear();
         flames([-1.0, 0.0, 0.0]).add([0.0, -1.62, 5.0], [0.6, 2.0], 7, &mut out);
         assert_eq!(out.len(), 6);
+    }
+
+    /// In a GUI: before the entity, in its own space, all bright and not turned with the
+    /// game's camera, a little lower on one that crouches.
+    #[test]
+    fn in_a_gui_they_stand_before_the_entity() {
+        let mut f = flames([0.0, 0.0, 1.0]);
+        f.colour = 0xFF80_8080;
+        let at = Affine::IDENTITY.translate([100.0, 50.0, 0.0]);
+        let mut out = Vec::new();
+        f.add_gui(at, false, [0.6, 1.8], &mut out);
+        assert_eq!(out.len(), 5);
+        let q = &out[0];
+        let z = -0.84 * 0.26;
+        assert!(close(q.corners[0], [100.42, 50.0, z]), "{:?}", q.corners);
+        assert!(close(q.corners[2], [99.58, 51.176, z]), "{:?}", q.corners);
+        assert_eq!(q.colours, [u32::MAX; 4]);
+        assert_eq!(q.lights, [record_light(15, 15) as u16; 4]);
+        f.add_gui(at, true, [0.6, 1.8], &mut out);
+        assert!(close(out[5].corners[0], [100.42, 49.875, z]));
     }
 
     #[test]
