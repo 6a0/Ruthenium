@@ -9,8 +9,8 @@
 //! server that hangs up between its status and the pong keeps the status it gave
 //! (`success` in `ServerStatusPinger.java`).
 //!
-//! Only [`AT_ONCE`] servers are asked at a time, as vanilla's pool of five threads does:
-//! a home router drops or refuses lookups when hundreds arrive together, and a network
+//! Only [`AT_ONCE`] servers are asked at a time (vanilla's pool has five threads): a home
+//! router drops or refuses lookups when hundreds arrive together, and a network
 //! with many of the list's servers drops connections, so live servers looked dead. A
 //! server slow to answer gives its slot up after [`SLOT_TIME`], so dead ones do not hold
 //! up the rest.
@@ -40,8 +40,10 @@ use crate::resolve::Resolver;
 /// Netty's default connect timeout and vanilla's read timeout (`Connection.java`).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// How many servers are asked at the same time (`ServerSelectionList.THREAD_POOL`).
-pub const AT_ONCE: usize = 5;
+/// How many servers are asked at the same time: all that show in most windows. Vanilla
+/// asks five (`ServerSelectionList.THREAD_POOL`). Each has two lookups under way at once;
+/// with 32 servers, a router that takes 50 lookups at a time refused most of them.
+pub const AT_ONCE: usize = 16;
 /// How long a server that hasn't answered counts as one of them.
 const SLOT_TIME: Duration = Duration::from_secs(3);
 /// The handshake's intent for a status query (`ClientIntent.STATUS`).
