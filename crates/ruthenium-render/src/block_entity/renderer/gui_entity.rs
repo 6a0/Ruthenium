@@ -307,6 +307,8 @@ mod tests {
             body_item: Default::default(),
             elytra: Default::default(),
             vehicle_body: Some((10.0, 20.0)),
+            in_water: false,
+            ridden: false,
             extra: MobExtra::None,
         }
     }

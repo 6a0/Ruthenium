@@ -1780,7 +1780,7 @@ mod tests {
     use ruthenium_sim::entity::mob::{AnimationState, BinaryAnimator, DragonFlightHistory};
 
     use super::super::mob_anim_golden as golden;
-    use super::super::mobs::{AnimFamily, AnimState, pose_part};
+    use super::super::mobs::{AnimFamily, AnimState, MOB_SPECS, exported, pose_part};
     use super::*;
     use crate::block_entity::affine::Affine;
     use crate::block_entity::model::ModelSet;
@@ -1824,9 +1824,14 @@ mod tests {
             holding_bow: false,
             holding_crossbow: false,
             holding_item: false,
+            holding_off: false,
             holding_either: false,
             baby,
             age_scale,
+            id: 0,
+            riding: false,
+            ridden: false,
+            in_water: false,
             health_ratio: 1.0,
             partial: 0.0,
             extra,
@@ -1848,20 +1853,13 @@ mod tests {
     /// transform against vanilla 26.3.
     #[test]
     fn all_20_special_and_keyframe_mobs_match_vanilla_26_3_golden() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let exports = root.join("cache/prepare-test/game/versions/26.3/exports");
-        let layers_path = exports.join("model_layers.bin");
-        let anims_path = exports.join("animations.bin");
-        if !layers_path.exists() || !anims_path.exists() {
-            eprintln!("skipping mob_anim_golden: prepared 26.3 exports not found");
+        let (Some(layers), Some(anims)) =
+            (exported("model_layers.bin"), exported("animations.bin"))
+        else {
             return;
-        }
-        let layers =
-            ruthenium_prepare::exporters::read_model_layers(&std::fs::read(&layers_path).unwrap())
-                .unwrap();
-        let anims =
-            ruthenium_prepare::exporters::read_animations(&std::fs::read(&anims_path).unwrap())
-                .unwrap();
+        };
+        let layers = ruthenium_prepare::exporters::read_model_layers(&layers).unwrap();
+        let anims = ruthenium_prepare::exporters::read_animations(&anims).unwrap();
         let set = ModelSet::with_animations(&layers, anims).unwrap();
 
         let mut worst = 0.0f32;
@@ -2805,6 +2803,155 @@ mod tests {
         assert_eq!(checked_cases, golden::CASES.len());
         eprintln!(
             "mob_anim_golden: {checked_cases} cases verified, worst error = {worst:.2e} ({worst_info})"
+        );
+    }
+
+    /// Every mob the other goldens leave out, posed as vanilla's own models pose it
+    /// (`PlainMobGolden`): grown and young, standing and walking, and in the states we
+    /// know of. All that differ are named at once.
+    #[test]
+    fn every_plain_mob_is_posed_as_vanilla_poses_it() {
+        let Some(bytes) = exported("model_layers.bin") else {
+            return;
+        };
+        let set = ModelSet::new(&ruthenium_prepare::exporters::read_model_layers(&bytes).unwrap())
+            .unwrap();
+        let mut wrong = Vec::new();
+        let mut cases = 0;
+        for case in include_str!("plain_mob_golden.txt")
+            .split("\ncase ")
+            .skip(1)
+        {
+            let mut lines = case.lines();
+            let head: Vec<&str> = lines.next().unwrap().split(' ').collect();
+            let [key, layer, baby, age, pos, speed, yaw, pitch, what] = head[..] else {
+                panic!("{head:?}");
+            };
+            let n = |t: &str| t.parse::<f32>().unwrap();
+            let key = format!("minecraft:{key}");
+            let spec = MOB_SPECS.iter().find(|s| s.key == key).unwrap();
+            let baby = baby == "true";
+            // (These two change their models as they are drawn.)
+            if !matches!(spec.key, "minecraft:pufferfish" | "minecraft:tropical_fish") {
+                let ours = if baby {
+                    spec.baby_layer
+                } else {
+                    Some(spec.adult_layer)
+                };
+                assert_eq!(ours, Some(layer), "{key}");
+            }
+            let mut extra = MobExtra::for_key(&key);
+            match (&mut extra, what) {
+                (MobExtra::Wolf { sitting, tame, .. }, "sitting") => {
+                    (*sitting, *tame) = (true, true)
+                }
+                (MobExtra::Wolf { angry, .. } | MobExtra::Bee { angry, .. }, "angry") => {
+                    *angry = true
+                }
+                (MobExtra::Bee { landed, .. }, "landed") => *landed = true,
+                (MobExtra::Bee { has_stinger, .. }, "stung") => *has_stinger = false,
+                (MobExtra::Cat { sitting, .. }, "sitting") => *sitting = true,
+                (
+                    MobExtra::Cat { crouching, .. } | MobExtra::Ocelot { crouching, .. },
+                    "crouching",
+                ) => *crouching = true,
+                (
+                    MobExtra::Cat { sprinting, .. } | MobExtra::Ocelot { sprinting, .. },
+                    "sprinting",
+                ) => *sprinting = true,
+                (MobExtra::Enderman { creepy, .. }, "creepy") => *creepy = true,
+                (MobExtra::Illager { spellcasting }, "casting") => *spellcasting = true,
+                (MobExtra::Vex { charging }, "charging" | "charging_armed") => *charging = true,
+                (MobExtra::Chested { has_chest, .. }, "chest") => *has_chest = true,
+                (MobExtra::IronGolem { attack_ticks }, "attack") => *attack_ticks = 6,
+                (MobExtra::Shulker { peek, peek_old, .. }, "open") => {
+                    (*peek, *peek_old) = (1.0, 1.0)
+                }
+                (
+                    MobExtra::Chicken {
+                        flap, flap_speed, ..
+                    },
+                    "flapping",
+                ) => {
+                    (*flap, *flap_speed) = ((1.3, 1.3), (0.7, 0.7));
+                }
+                (MobExtra::Squid { tentacles, .. }, "swimming") => *tentacles = (0.6, 0.6),
+                (
+                    _,
+                    "plain" | "aggressive" | "armed" | "armed_left" | "crossbow" | "holding"
+                    | "riding" | "ridden" | "wet",
+                ) => {}
+                other => panic!("{key}: {other:?}"),
+            }
+            let armed = what.starts_with("armed");
+            let scale = if baby { spec.baby_age_scale } else { 1.0 };
+            let mut anim = base_state(
+                n(age),
+                n(pos),
+                n(speed),
+                n(yaw),
+                n(pitch),
+                baby,
+                scale,
+                &extra,
+            );
+            anim.id = 7;
+            anim.riding = what == "riding";
+            anim.ridden = what == "ridden";
+            anim.in_water = what == "wet";
+            anim.aggressive = what == "aggressive" || armed;
+            anim.left_handed = what == "armed_left";
+            anim.holding_crossbow = what == "crossbow";
+            anim.holding_item = armed || what == "charging_armed" || what == "holding";
+            anim.holding_either = anim.holding_item;
+            // (Of those that hold something, these swing it.)
+            if armed || what == "holding" && spec.key == "minecraft:zombie" {
+                anim.swing = 0.3;
+            }
+            let got: BTreeMap<String, [f32; 12]> = set
+                .layer_drawn_parts(layer, |anims, part, m| {
+                    pose_part(anims, spec.family, &anim, part, m)
+                })
+                .into_iter()
+                .map(|(p, a)| (p, rows_of(a)))
+                .collect();
+            let want: BTreeMap<String, [f32; 12]> = lines
+                .map(|l| {
+                    let mut f = l.split(' ');
+                    let path = f.next().unwrap().to_owned();
+                    (path, std::array::from_fn(|_| n(f.next().unwrap())))
+                })
+                .collect();
+            let off: Vec<String> = got
+                .keys()
+                .chain(want.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|p| match (got.get(p), want.get(p)) {
+                    (Some(g), Some(w)) => {
+                        let by = (0..12).map(|i| (g[i] - w[i]).abs()).fold(0.0, f32::max);
+                        (by.is_nan() || by > 2.0e-4).then(|| format!("{p} by {by:.4}"))
+                    }
+                    (Some(_), None) => Some(format!("{p} should be hidden")),
+                    _ => Some(format!("{p} is missing")),
+                })
+                .collect();
+            if !off.is_empty() {
+                let still = if n(speed) == 0.0 {
+                    "standing"
+                } else {
+                    "walking"
+                };
+                wrong.push(format!("{layer} {what} {still}: {}", off.join(", ")));
+            }
+            cases += 1;
+        }
+        assert!(cases > 200, "{cases}");
+        assert!(
+            wrong.is_empty(),
+            "{} of {cases}:\n{}",
+            wrong.len(),
+            wrong.join("\n")
         );
     }
 }

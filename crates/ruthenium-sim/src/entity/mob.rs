@@ -19,6 +19,8 @@ use crate::item::Stack;
 
 /// Ticks in powder snow after which a living entity shakes (`Entity.TICKS_REQUIRED_TO_FREEZE`).
 const FULLY_FROZEN: i32 = 140;
+/// `Entity.FLAG_SPRINTING`, as a bit of the shared flags.
+const SPRINTING: u8 = 1 << 3;
 /// `Creeper.MAX_SWELL`.
 const CREEPER_MAX_SWELL: i32 = 30;
 
@@ -396,6 +398,28 @@ pub enum MobExtra {
         collar: u8,
         sitting: bool,
         tame: bool,
+        crouching: bool,
+        sprinting: bool,
+    },
+    Ocelot {
+        crouching: bool,
+        sprinting: bool,
+    },
+    /// How its wings beat: only off the ground (`Chicken.aiStep`).
+    Chicken {
+        flap: (f32, f32),
+        flap_speed: (f32, f32),
+        flapping: f32,
+    },
+    /// A squid's stroke (`Squid.aiStep`), and how its body is tilted and rolled (degrees);
+    /// each as of the tick before and this one.
+    Squid {
+        stroke: f32,
+        stroke_speed: f32,
+        tentacles: (f32, f32),
+        roll_speed: f32,
+        tilt: (f32, f32),
+        roll: (f32, f32),
     },
     Enderman {
         /// Carried block state id, or 0 when empty.
@@ -422,6 +446,8 @@ pub enum MobExtra {
         angry: bool,
         has_nectar: bool,
         has_stinger: bool,
+        /// Standing still on the ground (`BeeRenderState.isOnGround`).
+        landed: bool,
     },
     Phantom {
         size: i32,
@@ -636,7 +662,7 @@ pub enum MobExtra {
 
 impl MobExtra {
     /// Default mob-specific state for an entity type key (`minecraft:<name>`).
-    pub(crate) fn for_key(key: &str) -> MobExtra {
+    pub fn for_key(key: &str) -> MobExtra {
         match key {
             "minecraft:creeper" => MobExtra::Creeper {
                 swell: 0,
@@ -666,6 +692,8 @@ impl MobExtra {
                 collar: 14, // red
                 sitting: false,
                 tame: false,
+                crouching: false,
+                sprinting: false,
             },
             "minecraft:enderman" => MobExtra::Enderman {
                 carry: 0,
@@ -684,6 +712,24 @@ impl MobExtra {
                 angry: false,
                 has_nectar: false,
                 has_stinger: true,
+                landed: false,
+            },
+            "minecraft:ocelot" => MobExtra::Ocelot {
+                crouching: false,
+                sprinting: false,
+            },
+            "minecraft:chicken" => MobExtra::Chicken {
+                flap: (0.0, 0.0),
+                flap_speed: (0.0, 0.0),
+                flapping: 1.0,
+            },
+            "minecraft:squid" | "minecraft:glow_squid" => MobExtra::Squid {
+                stroke: 0.0,
+                stroke_speed: 0.2,
+                tentacles: (0.0, 0.0),
+                roll_speed: 0.0,
+                tilt: (0.0, 0.0),
+                roll: (0.0, 0.0),
             },
             "minecraft:phantom" => MobExtra::Phantom { size: 0 },
             "minecraft:wither" => MobExtra::Wither {
@@ -974,6 +1020,8 @@ pub(crate) struct MobSim {
     pub max_health: f32,
     pub extra: MobExtra,
     was_on_ground: bool,
+    in_water: bool,
+    ridden: bool,
     omnidirectional_walk: bool,
     rng: u64,
 }
@@ -1036,6 +1084,9 @@ pub struct MobRecord {
     pub body_item: Stack,
     pub elytra: ElytraAnim,
     pub vehicle_body: Option<(f32, f32)>,
+    pub in_water: bool,
+    /// Something rides it (`isVehicle`).
+    pub ridden: bool,
     pub extra: MobExtra,
 }
 
@@ -1085,6 +1136,9 @@ impl MobSim {
             MobExtra::Rabbit { idle_timeout, .. } => {
                 *idle_timeout = lcg_range(&mut rng, 40) + 180;
             }
+            MobExtra::Squid { stroke_speed, .. } => {
+                *stroke_speed = 1.0 / (lcg_f32(&mut rng) + 1.0) * 0.2;
+            }
             _ => {}
         }
         let turning = Turning::of(key);
@@ -1127,6 +1181,8 @@ impl MobSim {
             max_health: max_health.max(1.0),
             extra,
             was_on_ground: on_ground,
+            in_water: false,
+            ridden: false,
             omnidirectional_walk,
             rng,
         }
@@ -1237,6 +1293,8 @@ impl MobSim {
                 *jump_duration = 15;
                 *jump_ticks = 0;
             }
+            // `Squid.handleEntityEvent(19)`: a new stroke.
+            (MobExtra::Squid { stroke, .. }, 19) => *stroke = 0.0,
             _ => {}
         }
     }
@@ -1756,6 +1814,8 @@ impl MobSim {
             self.walk_position += self.walk_speed;
         }
         self.turn_body(e);
+        self.in_water = e.in_water;
+        self.ridden = e.carries;
         let dx = e.position[0] - e.old_position[0];
         let dz = e.position[2] - e.old_position[2];
         unwrap(e.y_rot, &mut self.old_rot.0);
@@ -1822,9 +1882,82 @@ impl MobSim {
             MobExtra::Strider { cold } => {
                 *cold = e.suffocating;
             }
-            MobExtra::Wolf { sitting, tame, .. } | MobExtra::Cat { sitting, tame, .. } => {
+            MobExtra::Wolf { sitting, tame, .. } => {
                 *sitting = e.sitting;
                 *tame = e.tame;
+            }
+            MobExtra::Cat {
+                sitting,
+                tame,
+                crouching,
+                sprinting,
+                ..
+            } => {
+                *sitting = e.sitting;
+                *tame = e.tame;
+                *crouching = e.pose == pose::CROUCHING;
+                *sprinting = e.shared_flags & SPRINTING != 0;
+            }
+            MobExtra::Ocelot {
+                crouching,
+                sprinting,
+            } => {
+                *crouching = e.pose == pose::CROUCHING;
+                *sprinting = e.shared_flags & SPRINTING != 0;
+            }
+            MobExtra::Bee { landed, .. } => {
+                let [x, y, z] = e.delta;
+                *landed = e.on_ground && x * x + y * y + z * z < 1.0e-7;
+            }
+            MobExtra::Chicken {
+                flap,
+                flap_speed,
+                flapping,
+            } => {
+                flap.0 = flap.1;
+                flap_speed.0 = flap_speed.1;
+                let faster = if e.on_ground { -1.0 } else { 4.0 } * 0.3;
+                flap_speed.1 = (flap_speed.1 + faster).clamp(0.0, 1.0);
+                if !e.on_ground && *flapping < 1.0 {
+                    *flapping = 1.0;
+                }
+                *flapping *= 0.9;
+                flap.1 += *flapping * 2.0;
+            }
+            MobExtra::Squid {
+                stroke,
+                stroke_speed,
+                tentacles,
+                roll_speed,
+                tilt,
+                roll,
+            } => {
+                tilt.0 = tilt.1;
+                roll.0 = roll.1;
+                tentacles.0 = tentacles.1;
+                // (On the client a stroke waits at its end for the server's next.)
+                *stroke = (*stroke + *stroke_speed).min(2.0 * PI);
+                if e.in_water {
+                    if *stroke < PI {
+                        let part = *stroke / PI;
+                        tentacles.1 = mth::sin(f64::from(part * part * PI)) * PI * 0.25;
+                        if part > 0.75 {
+                            *roll_speed = 1.0;
+                        } else {
+                            *roll_speed *= 0.8;
+                        }
+                    } else {
+                        tentacles.1 = 0.0;
+                        *roll_speed *= 0.99;
+                    }
+                    let [x, y, z] = e.delta;
+                    roll.1 += PI * *roll_speed * 1.5;
+                    let to = -(mth::atan2((x * x + z * z).sqrt(), y) as f32) * (180.0 / PI);
+                    tilt.1 += (to - tilt.1) * 0.1;
+                } else {
+                    tentacles.1 = mth::sin(f64::from(*stroke)).abs() * PI * 0.25;
+                    tilt.1 += (-90.0 - tilt.1) * 0.02;
+                }
             }
             MobExtra::Frog {
                 swim_idle,
@@ -2417,6 +2550,8 @@ impl MobSim {
             body_item: self.body_item.clone(),
             elytra: self.elytra,
             vehicle_body,
+            in_water: self.in_water,
+            ridden: self.ridden,
             extra,
         }
     }
@@ -2874,6 +3009,104 @@ mod tests {
                 .extra,
             MobExtra::CubeMob { size: 4, .. }
         ));
+    }
+
+    /// `Chicken.aiStep`, `Squid.aiStep`, `Bee`'s and the cats' own states.
+    #[test]
+    fn small_animals_keep_the_state_they_are_posed_by() {
+        let mob = |key: &str| MobSim::new(key, (0.0, 0.0), 0.0, 10.0, true, 3);
+        let mut inp = base_input();
+
+        // Its wings are still on the ground, and beat as it falls.
+        let mut hen = mob("minecraft:chicken");
+        let wings = |m: &MobSim| match m.extra {
+            MobExtra::Chicken {
+                flap, flap_speed, ..
+            } => (flap, flap_speed),
+            _ => unreachable!(),
+        };
+        hen.tick(&inp);
+        assert_eq!(wings(&hen), ((0.0, 1.8), (0.0, 0.0)));
+        inp.on_ground = false;
+        hen.tick(&inp);
+        assert_eq!(wings(&hen), ((1.8, 3.6), (0.0, 1.0)));
+        inp.on_ground = true;
+        hen.tick(&inp);
+        let (_, speed) = wings(&hen);
+        assert!(speed.0 == 1.0 && (speed.1 - 0.7).abs() < 1e-6);
+
+        // A squid's stroke opens its tentacles, closes them and waits for the server's next.
+        let mut squid = mob("minecraft:squid");
+        let arms = |m: &MobSim| match m.extra {
+            MobExtra::Squid {
+                tentacles,
+                tilt,
+                roll,
+                ..
+            } => (tentacles.1, tilt.1, roll.1),
+            _ => unreachable!(),
+        };
+        inp.in_water = true;
+        inp.delta = [0.1, 0.0, 0.0];
+        let opened: Vec<f32> = (0..70)
+            .map(|_| {
+                squid.tick(&inp);
+                arms(&squid).0
+            })
+            .collect();
+        let most = opened.iter().copied().fold(0.0, f32::max);
+        assert!(most > 0.7 && most < 0.79, "{most}");
+        assert_eq!(opened[69], 0.0);
+        let (_, tilt, roll) = arms(&squid);
+        assert!((tilt + 90.0).abs() < 0.2 && roll > 0.0, "{tilt} {roll}");
+        squid.entity_event(19, 0);
+        squid.tick(&inp);
+        assert!(arms(&squid).0 > 0.0);
+
+        // A bee has landed when it does not move either.
+        let mut bee = mob("minecraft:bee");
+        let landed = |m: &MobSim| matches!(m.extra, MobExtra::Bee { landed: true, .. });
+        bee.tick(&inp);
+        assert!(!landed(&bee));
+        inp.delta = [0.0; 3];
+        bee.tick(&inp);
+        assert!(landed(&bee));
+
+        // Cats sneak by their pose and run by the flag.
+        for key in ["minecraft:cat", "minecraft:ocelot"] {
+            let mut cat = mob(key);
+            for (pose, flags) in [
+                (pose::CROUCHING, 0),
+                (pose::STANDING, 8),
+                (pose::STANDING, 0),
+            ] {
+                (inp.pose, inp.shared_flags) = (pose, flags);
+                cat.tick(&inp);
+                let (MobExtra::Cat {
+                    crouching,
+                    sprinting,
+                    ..
+                }
+                | MobExtra::Ocelot {
+                    crouching,
+                    sprinting,
+                }) = cat.extra
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    (crouching, sprinting),
+                    (pose == pose::CROUCHING, flags == 8)
+                );
+            }
+        }
+
+        // What rides it and whether it is wet are told on.
+        inp.carries = true;
+        let mut horse = mob("minecraft:horse");
+        horse.tick(&inp);
+        let r = horse.record(1.0, 10.0, 0, false, false, None, None, 0);
+        assert!(r.ridden && r.in_water);
     }
 
     #[test]
