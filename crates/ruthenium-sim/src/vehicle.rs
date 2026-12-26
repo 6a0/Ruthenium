@@ -888,6 +888,10 @@ impl Entity {
             }
             _ => {}
         }
+        let y_rot = self.y_rot;
+        if let Some(m) = &mut self.mob {
+            m.steered(y_rot);
+        }
     }
 
     /// `AbstractHorse.executeRidersJump`.

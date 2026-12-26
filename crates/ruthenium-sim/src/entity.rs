@@ -4278,6 +4278,10 @@ impl Entities {
                 ),
                 None => return,
             };
+        let first = (self.entities.get(&id)).and_then(|e| e.passengers.first().copied());
+        let carries_mob = first
+            .and_then(|p| self.entities.get(&p))
+            .is_some_and(|p| p.mob.is_some());
         let Some(e) = self.entities.get_mut(&id) else {
             return;
         };
@@ -4310,6 +4314,8 @@ impl Entities {
             shared_flags: e.shared_flags,
             health: e.health,
             passenger: riding,
+            carries: first.is_some(),
+            carries_mob,
             simulated: away.is_some_and(|d| d <= simulation_distance),
             suffocating: e.suffocating,
             tame: e.tame,
@@ -5526,6 +5532,12 @@ mod tests {
         e.set_equipment(9, &[(play::EQUIPMENT_SADDLE, saddle())]);
         e.sync_riding(&mut player);
         assert!(e.controlled_by_local(9));
+        // Standing, all of it turns with the player at once (`tickRidden`).
+        e.chunk_loaded(0, 0);
+        player.y_rot = 40.0;
+        tick(&mut e, &Teams::default(), &mut player);
+        let mob = e.get(9).unwrap().mob.as_ref().unwrap();
+        assert_eq!((mob.body_rot, mob.head_rot), (40.0, 40.0));
     }
 
     #[test]
