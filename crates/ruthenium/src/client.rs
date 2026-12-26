@@ -2745,13 +2745,16 @@ fn run_inner(
                 text_shown = Some(t_gui);
             }
             menu.debug_set_refresh(refresh_hz);
-            let gui = menu.frame_at(
-                &mut renderer,
-                window.pixel_size(),
-                window.size(),
-                t_gui,
-                |rgba| window.set_icon(rgba, crate::menu::ICON_SIZE),
-            );
+            let frame_px = window.pixel_size();
+            // Keep the swapchain's pending resize in lockstep with the pixel size handed to
+            // `menu.frame_at` so a size change can never lay out the UI at the new GUI scale
+            // one frame before the swapchain resizes (which visibly pops the UI larger).
+            if fullscreen_pending.is_none() && frame_px.0 > 0 && frame_px.1 > 0 {
+                renderer.frames_mut().resize(frame_px);
+            }
+            let gui = menu.frame_at(&mut renderer, frame_px, window.size(), t_gui, |rgba| {
+                window.set_icon(rgba, crate::menu::ICON_SIZE)
+            });
             if opts.screenshot.is_some()
                 && opts.route.is_none()
                 && input.is_none()

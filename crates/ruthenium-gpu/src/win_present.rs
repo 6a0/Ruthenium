@@ -56,11 +56,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_DEVICE_REMOVED,
     DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER,
-    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SHARED_RESOURCE_READ,
-    DXGI_SHARED_RESOURCE_WRITE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice,
-    IDXGIFactory4, IDXGIFactory5, IDXGIOutput, IDXGIResource1, IDXGISwapChain1, IDXGISwapChain3,
+    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_RGBA, DXGI_SCALING_NONE,
+    DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4, IDXGIFactory5,
+    IDXGIOutput, IDXGIResource1, IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -1144,7 +1145,10 @@ impl WinDxgi {
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: buffer_count,
-            Scaling: DXGI_SCALING_STRETCH,
+            // `DXGI_SCALING_NONE` keeps pixels 1:1 during resize/maximise/restore animations
+            // instead of stretching an older backbuffer (which visibly pops the UI larger),
+            // matching SDL3's own D3D11/D3D12 flip-model swapchains.
+            Scaling: DXGI_SCALING_NONE,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             Flags: flags as u32,
@@ -1160,6 +1164,16 @@ impl WinDxgi {
             )
         }
         .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?;
+        // Fill any transient uncovered margin during live resize with solid black instead
+        // of the default white GDI brush.
+        let bg = DXGI_RGBA {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        // SAFETY: live flip-model `IDXGISwapChain1` and valid `DXGI_RGBA` pointer.
+        let _ = unsafe { sc1.SetBackgroundColor(&bg) };
         // Prevent DXGI from hijacking Alt+Enter away from SDL3.
         // SAFETY: live factory and HWND.
         let _ = unsafe {
