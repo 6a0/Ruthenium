@@ -203,9 +203,17 @@ impl AdaptiveHandover {
     const WARMUP: u32 = 32;
     const COOLDOWN: u32 = 64;
     const HIGH_STREAK_TO_SWITCH: u8 = 2;
-    /// Median `gpu_gap_ns` at or above which Intel Windows Vulkan WSI is assumed to be in
-    /// `Composed: Copy with GPU GDI` (~870-1010 µs measured vs ~43 µs under flip).
-    const GDI_GAP_MIN_NS: u64 = 450_000;
+    /// Median and lower-quartile (`p25`) `gpu_gap_ns` thresholds for heavy
+    /// `Composed: Copy with GPU GDI` on Intel Windows Vulkan WSI (e.g. 1366x768 maximised,
+    /// where every frame pays ~870-1010 µs of hidden Blt copy). Requiring both `p25` and
+    /// `median` to stay elevated prevents bimodal wakeup jitter on fullscreen flip
+    /// (`p25 ~ 40-55 µs`) or small windowed GDI (`p25 ~ 320-450 µs`, where `BeforeEnd` is
+    /// still slightly faster) from triggering `AfterEnd`.
+    const GDI_MEDIAN_MIN_NS: u64 = 650_000;
+    const GDI_P25_MIN_NS: u64 = 500_000;
+    /// Hysteresis thresholds for returning to `BeforeEnd` once in `AfterEnd`.
+    const FLIP_MEDIAN_MAX_NS: u64 = 550_000;
+    const FLIP_P25_MAX_NS: u64 = 400_000;
     /// Ignore isolated OS/fullscreen-transition stalls above 3 ms so they do not masquerade
     /// as steady GDI Blt copy overhead.
     const MAX_SAMPLE_NS: u64 = 3_000_000;
@@ -243,17 +251,29 @@ impl AdaptiveHandover {
         }
         let mut sorted = self.window;
         sorted.sort_unstable();
+        let p25 = sorted[Self::WINDOW / 4];
         let median = sorted[Self::WINDOW / 2];
-        let wanted = if median >= Self::GDI_GAP_MIN_NS {
-            self.high_streak = self.high_streak.saturating_add(1);
-            if self.mode == Handover::AfterEnd || self.high_streak >= Self::HIGH_STREAK_TO_SWITCH {
-                Handover::AfterEnd
-            } else {
-                self.mode
+        let wanted = match self.mode {
+            Handover::BeforeEnd(_) => {
+                if p25 >= Self::GDI_P25_MIN_NS && median >= Self::GDI_MEDIAN_MIN_NS {
+                    self.high_streak = self.high_streak.saturating_add(1);
+                    if self.high_streak >= Self::HIGH_STREAK_TO_SWITCH {
+                        Handover::AfterEnd
+                    } else {
+                        self.mode
+                    }
+                } else {
+                    self.high_streak = 0;
+                    self.mode
+                }
             }
-        } else {
-            self.high_streak = 0;
-            Handover::BeforeEnd(self.ahead)
+            Handover::AfterEnd => {
+                if p25 <= Self::FLIP_P25_MAX_NS || median <= Self::FLIP_MEDIAN_MAX_NS {
+                    Handover::BeforeEnd(self.ahead)
+                } else {
+                    Handover::AfterEnd
+                }
+            }
         };
         if wanted != self.mode {
             self.mode = wanted;
@@ -865,8 +885,8 @@ impl FrameLoop {
     }
 
     /// Creates a frame loop targeting a window with an optional native Win32 `HWND` and
-    /// requested presentation backend (`Auto` prefers zero-copy Win11 Composition
-    /// presentation, then DXGI flip-discard, then Vulkan WSI).
+    /// requested presentation backend (`Auto` prefers DXGI flip-discard, then Win11
+    /// Composition, then Vulkan WSI).
     pub fn new_with_window(
         gpu: Arc<Gpu>,
         pixel_size: (u32, u32),
@@ -1726,17 +1746,22 @@ impl FrameLoop {
     }
 
     /// With overlapping frames: holds the frame that is ready to submit until the GPU has
-    /// finished the one before, and [`SUBMIT_SETTLE`] longer. Nothing then waits on the GPU
-    /// behind another frame, where it would start later and its input would age.
-    fn hold_for_previous(&mut self, number: u64) -> Result<(), Error> {
+    /// finished the one before, and [`SUBMIT_SETTLE`] longer (for [`Handover::AfterEnd`]).
+    /// Under [`Handover::BeforeEnd`], returns `Some(released)` so [`Self::submit`] records
+    /// `lead` *after* `vkQueueSubmit2` completes (including driver submission latency, which
+    /// is 150-300 µs on Windows Intel WDDM).
+    fn hold_for_previous(&mut self, number: u64) -> Result<Option<Instant>, Error> {
         let Some(released) = self.released.take() else {
-            return Ok(());
+            return Ok(None);
         };
+        if matches!(self.handover, Handover::BeforeEnd(_)) {
+            return Ok(Some(released));
+        }
         let ready = Instant::now();
         self.lead.record(ready.saturating_duration_since(released));
         let previous = number.saturating_sub(1);
-        if previous == 0 || matches!(self.handover, Handover::BeforeEnd(_)) {
-            return Ok(());
+        if previous == 0 {
+            return Ok(None);
         }
         if self.completed()? >= previous {
             // Done already, but when? If by the estimate it has only just ended, the
@@ -1755,7 +1780,7 @@ impl FrameLoop {
                     self.timings.hold_ns = ready.elapsed().as_nanos() as u64;
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
         if self.gpu_spin.is_zero() {
             self.wait_timeline(previous)?;
@@ -1767,7 +1792,7 @@ impl FrameLoop {
             std::hint::spin_loop();
         }
         self.timings.hold_ns = ready.elapsed().as_nanos() as u64;
-        Ok(())
+        Ok(None)
     }
 
     fn wait_for_gpu_spun(&mut self, target: u64) -> Result<(), Error> {
@@ -2483,7 +2508,7 @@ impl FrameLoop {
             d.end_command_buffer(ctx.cmd).ctx("vkEndCommandBuffer")?;
             self.timings.end_cmd_ns = end_started.elapsed().as_nanos() as u64;
         }
-        self.hold_for_previous(ctx.number)?;
+        let released_for_queued = self.hold_for_previous(ctx.number)?;
         #[cfg(windows)]
         let win_wait = self.pending_win_wait.take();
         #[cfg(windows)]
@@ -2555,8 +2580,16 @@ impl FrameLoop {
         unsafe { gpu.queue_submit2(std::slice::from_ref(&submit))? };
         let after_submit = Instant::now();
         self.timings.submit_ns = after_submit.saturating_duration_since(started).as_nanos() as u64;
+        if let Some(released) = released_for_queued {
+            self.lead
+                .record(after_submit.saturating_duration_since(released));
+        }
         self.submitted_frame = ctx.number;
-        self.slots[ctx.slot].submitted = Some(after_submit);
+        // Record `started` (just before `vkQueueSubmit2`) rather than `after_submit`: the GPU
+        // cannot begin executing a submission before `vkQueueSubmit2` is called, whereas it
+        // can begin before `vkQueueSubmit2` returns (which would otherwise ratchet
+        // `last_gpu_end` upward past true GPU completion).
+        self.slots[ctx.slot].submitted = Some(started);
 
         #[cfg(windows)]
         if let (Some(t), Some((_, render_seq)), SurfacePresenter::Windows(w)) =
@@ -3530,8 +3563,23 @@ mod tests {
         }
         assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
 
-        // Windowed/unfocused Composed: Copy with GPU GDI (~950 us gap) switches to AfterEnd
-        // after two consecutive high-median windows.
+        // Bimodal wakeup jitter on heavy fullscreen frames (alternating 55 us / 650 us)
+        // keeps p25 low and never false-triggers AfterEnd.
+        for i in 0..64 {
+            let sample = if i % 2 == 0 { 55_000 } else { 650_000 };
+            assert_eq!(adapt.observe(sample), None);
+        }
+        assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
+
+        // Small windowed GDI (~340 us p25 / ~420 us median) also stays on BeforeEnd.
+        for i in 0..64 {
+            let sample = if i % 3 == 0 { 1_100_000 } else { 350_000 };
+            assert_eq!(adapt.observe(sample), None);
+        }
+        assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
+
+        // Maximised Composed: Copy with GPU GDI (~950 us gap on every frame) switches to
+        // AfterEnd after two consecutive high-p25 & high-median windows.
         let mut switched = None;
         for _ in 0..32 {
             if let Some(m) = adapt.observe(950_000) {
@@ -3545,7 +3593,7 @@ mod tests {
         for _ in 0..32 {
             assert_eq!(adapt.observe(350_000), None);
         }
-        // Sustained flip-like gap (< 450 us, e.g. focus returning to fullscreen) re-enables BeforeEnd.
+        // Sustained flip-like gap (e.g. focus returning to fullscreen) re-enables BeforeEnd.
         let mut back = None;
         for _ in 0..64 {
             if let Some(m) = adapt.observe(350_000) {
