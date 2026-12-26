@@ -4,8 +4,8 @@
 //!
 //! On the client only the level and the hands change: entities an item would make
 //! (armor stands, paintings, minecarts, end crystals, mobs from eggs, rockets) are
-//! the server's to add, item damage is the server's, and sounds, particles and game
-//! events are left out. What the client still does is answer the click (which ends
+//! the server's to add, item damage is the server's, and game events are left out;
+//! the sounds and particles are those vanilla's client makes for its own player. What the client still does is answer the click (which ends
 //! it, or lets it go on to the other hand), change blocks under the action's
 //! prediction (fire, lit campfires and candles, waxed copper, mud, grown plant tips,
 //! transformed blocks) and shrink the stack where vanilla's client does.
@@ -23,6 +23,7 @@ use crate::pick::{self, BlockHit};
 use crate::place::{PlaceContext, UseOnContext};
 use crate::player::LocalPlayer;
 use crate::shape::{Aabb, Axis, Placed};
+use crate::sound::{Pitch, UseSound};
 
 pub use crate::transform::{Transformer, TransformerRef, Transformers};
 
@@ -139,7 +140,20 @@ pub fn transform_block(
             let used = i32::from(transform.consume_on_use);
             p.inventory.hand_mut(hand).consume(used, infinite);
         }
+        let old = w.get(pos);
         w.set_block(pos, fitted, flags::ALL_IMMEDIATE);
+        if let Some(event) = transform.sound.as_ref().and_then(|s| s.event()) {
+            w.use_sounds.push(UseSound::block(pos, event));
+        }
+        if let Some(event) = transform.particles {
+            w.level_events.push((event, pos));
+            if transform.copper_chest
+                && w.blocks.is_class(old, Class::CopperChestBlock)
+                && let Some(other) = block::other_chest_half(old, pos)
+            {
+                w.level_events.push((event, other));
+            }
+        }
         return Outcome::Success;
     }
     Outcome::Pass
@@ -396,8 +410,12 @@ fn fire_charge(w: &mut World<'_>, p: &mut LocalPlayer, hand: Hand, hit: &BlockHi
 /// sets fire in front of the clicked face where fire may go, both with
 /// `UPDATE_ALL_IMMEDIATE`; nowhere to burn fails. Its wear is the server's.
 fn flint_and_steel(w: &mut World<'_>, p: &LocalPlayer, hit: &BlockHit) -> Outcome {
+    let strike = |pos| {
+        UseSound::block(pos, "minecraft:item.flintandsteel.use").pitch(Pitch::Range(0.8, 0.4))
+    };
     let s = w.get(hit.pos);
     if can_light(w, s) {
+        w.use_sounds.push(strike(hit.pos));
         w.set_block(
             hit.pos,
             state::set_bool(s, "lit", true),
@@ -410,6 +428,7 @@ fn flint_and_steel(w: &mut World<'_>, p: &LocalPlayer, hit: &BlockHit) -> Outcom
     if !fire_can_be_placed_at(w, front, forward) {
         return Outcome::Fail;
     }
+    w.use_sounds.push(strike(front));
     let fire = fire_state(w, front);
     w.set_block(front, fire, flags::ALL_IMMEDIATE);
     Outcome::Success
@@ -704,13 +723,24 @@ fn hanging_facing(e: &Entity) -> Direction {
 /// `HoneycombItem.useOn`: a copper block that may be waxed becomes its waxed
 /// counterpart (keeping its properties) with `UPDATE_ALL_IMMEDIATE`, and the stack
 /// shrinks by one; other blocks pass. Only the clicked half of a double copper
-/// chest is set.
+/// chest is set, though both shine and it is heard twice.
 fn honeycomb(w: &mut World<'_>, p: &mut LocalPlayer, hand: Hand, hit: &BlockHit) -> Outcome {
-    let Some(waxed) = waxed(w.get(hit.pos)) else {
+    let old = w.get(hit.pos);
+    let Some(waxed) = waxed(old) else {
         return Outcome::Pass;
     };
     p.inventory.hand_mut(hand).shrink(1);
     w.set_block(hit.pos, waxed, flags::ALL_IMMEDIATE);
+    let other = if w.blocks.is_class(old, Class::ChestBlock) {
+        block::other_chest_half(old, hit.pos)
+    } else {
+        None
+    };
+    for pos in [Some(hit.pos), other].into_iter().flatten() {
+        w.level_events.push((3003, pos));
+        let sound = UseSound::block(hit.pos, "minecraft:item.honeycomb.wax_on");
+        w.use_sounds.push(sound);
+    }
     Outcome::Success
 }
 
@@ -791,6 +821,10 @@ pub(crate) fn filled_result(p: &mut LocalPlayer, hand: Hand, mut made: Stack) {
 fn shears(w: &mut World<'_>, p: &mut LocalPlayer, hand: Hand, hit: &BlockHit) -> Outcome {
     let s = w.get(hit.pos);
     if w.blocks.is_class(s, Class::GrowingPlantHeadBlock) && state::get_int(s, "age") != 25 {
+        w.use_sounds.push(UseSound::block(
+            hit.pos,
+            "minecraft:block.growing_plant.crop",
+        ));
         w.set_block_and_update(hit.pos, state::set_int(s, "age", 25));
         return Outcome::Success;
     }
@@ -1425,6 +1459,55 @@ mod tests {
         f.set([1, -61, 0], "minecraft:weathered_copper");
         transform(&mut f, &t, [1, -61, 0], Direction::Up);
         assert_eq!(f.get([1, -61, 0]), "minecraft:exposed_copper");
+    }
+
+    /// What the player's own tools sound and look like (the server tells the others
+    /// only); both halves of a copper chest have the particles, one has the sound.
+    #[test]
+    fn transformers_are_heard_and_seen_by_the_one_who_uses_them() {
+        let (Some(mut f), Some(t)) = (Fixture::new(), jar_transformers()) else {
+            return;
+        };
+        let at = [0, -61, 0];
+        for (item, block, sound, seen) in [
+            ("iron_axe", "oak_log", "axe.strip", &[][..]),
+            (
+                "iron_axe",
+                "weathered_copper",
+                "axe.scrape",
+                &[(3005, at)][..],
+            ),
+            (
+                "iron_axe",
+                "waxed_copper_block",
+                "axe.wax_off",
+                &[(3004, at)][..],
+            ),
+            (
+                "iron_axe",
+                "exposed_copper_chest[facing=north,type=left]",
+                "axe.scrape",
+                &[(3005, at), (3005, [1, -61, 0])][..],
+            ),
+            ("wooden_shovel", "grass_block", "shovel.flatten", &[][..]),
+            ("wooden_hoe", "dirt", "hoe.till", &[][..]),
+        ] {
+            f.set(at, &format!("minecraft:{block}"));
+            f.hold(Hand::Main, &format!("minecraft:{item}"), 1);
+            let (mut w, p) = world(&mut f, Some(&t));
+            transform_block(&mut w, p, Hand::Main, &hit(at, Direction::Up));
+            let sound = UseSound::block(at, format!("minecraft:item.{sound}"));
+            assert_eq!(w.use_sounds, [sound], "{block}");
+            assert_eq!(w.level_events, seen, "{block}");
+        }
+        // Wax on a double chest is heard twice where it was clicked.
+        f.set(at, "minecraft:copper_chest[facing=north,type=right]");
+        f.hold(Hand::Main, "minecraft:honeycomb", 1);
+        let (mut w, p) = world(&mut f, None);
+        honeycomb(&mut w, p, Hand::Main, &hit(at, Direction::Up));
+        assert_eq!(w.level_events, [(3003, at), (3003, [-1, -61, 0])]);
+        let sound = UseSound::block(at, "minecraft:item.honeycomb.wax_on");
+        assert_eq!(w.use_sounds, [sound.clone(), sound]);
     }
 
     #[test]

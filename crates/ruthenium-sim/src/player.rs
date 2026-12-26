@@ -1586,18 +1586,20 @@ impl LocalPlayer {
             self.use_item = held;
             self.release_using(env);
             if self.use_item.c.use_on_release() {
-                self.updating_using_item(env.others.as_ref().and_then(|o| o.items));
+                self.updating_using_item(env);
             }
         }
         self.stop_using_item();
     }
 
     /// `Item.releaseUsing` for the item in use, as the client runs it: only a riptide
-    /// trident (`TridentItem.releaseUsing`) does anything here. Held 10 ticks or more,
+    /// trident (`TridentItem.releaseUsing`) does anything here, but for the sound of a
+    /// spyglass put down. Held 10 ticks or more,
     /// in water or rain, not riding and not about to break, it
     /// pushes the player along the look by its spin strength and starts a 20-tick spin,
     /// lifting a player on the ground by 1.2 first.
     fn release_using(&mut self, env: &Env<'_>) {
+        self.spyglass_put_down();
         let item = &self.use_item;
         if item.c.class != crate::item::Class::Trident
             || item.c.use_duration - self.use_remaining < 10
@@ -1635,8 +1637,9 @@ impl LocalPlayer {
 
     /// `LivingEntity.updatingUsingItem`: the use goes on while the hand holds the same
     /// item, else it stops. The client never finishes it itself. `ItemStack.onUseTick`
-    /// runs first: a consumable's sounds, then the item's own (a bundle's throws).
-    fn updating_using_item(&mut self, items: Option<&crate::item::Items>) {
+    /// runs first: a consumable's sounds, then the item's own (a bundle's throws, a
+    /// brush's strokes).
+    fn updating_using_item(&mut self, env: &Env<'_>) {
         if !self.started_using {
             return;
         }
@@ -1644,7 +1647,11 @@ impl LocalPlayer {
         if held.same_item(&self.use_item) {
             self.use_item = held.clone();
             self.use_tick_sounds();
-            self.bundle_use_tick(items);
+            self.bundle_use_tick(env.others.as_ref().and_then(|o| o.items));
+            self.brush_use_tick(env);
+            if !self.started_using {
+                return;
+            }
             self.use_remaining -= 1;
         } else {
             self.stop_using_item();
@@ -1674,6 +1681,7 @@ impl LocalPlayer {
     fn finish_using_item(&mut self, hand: Hand) {
         let infinite = self.infinite_materials();
         let before = self.hand(hand).clone();
+        self.spyglass_put_down();
         if let Some(c) = &before.c.consumable {
             self.consumed(c, &before);
             if let Some(food) = before.c.food {
@@ -2081,7 +2089,7 @@ impl LocalPlayer {
         self.base_tick(env);
         // LivingEntity.tick: a player taken out of the level this tick (dying) doesn't
         // move any more.
-        self.updating_using_item(env.others.as_ref().and_then(|o| o.items));
+        self.updating_using_item(env);
         if !self.removed {
             self.ai_step(env, keys);
         }
@@ -3556,7 +3564,7 @@ impl LocalPlayer {
     }
 
     /// Keeps a sound for the session (bounded: nothing takes them in tests).
-    fn sound(&mut self, s: crate::sound::PlayerSound) {
+    pub(crate) fn sound(&mut self, s: crate::sound::PlayerSound) {
         if self.sounds.len() < MAX_SOUNDS {
             self.sounds.push(s);
         }

@@ -107,6 +107,9 @@ pub(crate) struct Fixture {
     pub game_mode: GameMode,
     /// The dimension's environment the clicks see (none: the overworld's defaults).
     pub environment: Option<crate::environment::Environment>,
+    /// The sounds, and the level events, of the last click made with [`Fixture::click`].
+    pub heard: Vec<crate::sound::UseSound>,
+    pub level_events: Vec<(i32, Pos)>,
     game: &'static Game,
 }
 
@@ -131,6 +134,8 @@ impl Fixture {
             player,
             game_mode: GameMode::default(),
             environment: None,
+            heard: Vec::new(),
+            level_events: Vec::new(),
             game,
         })
     }
@@ -238,6 +243,8 @@ impl Fixture {
         self.game_mode.right_click_delay = 0;
         self.game_mode
             .handle_keybinds(&mut self.player, &mut w, &hit, &mut keys, &mut out);
+        self.heard = std::mem::take(&mut w.use_sounds);
+        self.level_events = std::mem::take(&mut w.level_events);
         out
     }
 

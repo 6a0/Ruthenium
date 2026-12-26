@@ -3826,8 +3826,8 @@ impl Game {
         crate::use_on::Transformers::from_registry(entries, &vanilla)
     }
 
-    /// The items read the enchantment registry the server sent (a riptide trident's
-    /// spin).
+    /// The items read the registries the server sent: enchantments (a riptide trident's
+    /// spin), trims, banner patterns and instruments (goat horns).
     fn configure_enchantments(&mut self) {
         let Some(physics) = &mut self.physics else {
             return;
@@ -3864,6 +3864,10 @@ impl Game {
                     .unwrap_or(&e.id)
                     .into()
             })
+            .collect();
+        items.instruments = registry("minecraft:instrument")
+            .iter()
+            .map(crate::item::Instrument::from_registry)
             .collect();
         physics.items = std::sync::Arc::new(items);
     }
@@ -4183,6 +4187,9 @@ impl Game {
             self.connection.send(play::client_tick_end());
             return;
         };
+        // The level events of the player's own actions, which the server sends to the
+        // others only.
+        let mut level_events = Vec::new();
         if let (true, Some(hit)) = (keybinds, hit) {
             let mut world = interact::World::new(
                 &mut w.level,
@@ -4224,6 +4231,10 @@ impl Game {
             for s in world.sounds.drain(..) {
                 self.sounds.block(s, &physics.blocks);
             }
+            for s in world.use_sounds.drain(..) {
+                self.sounds.use_sound(s);
+            }
+            level_events.append(&mut world.level_events);
             let open_book_edit = world.open_book_edit.take();
             world.take_mount_changes().apply(&mut w.entities);
             // The attacks sent wait for their sounds (the Combo Counter's stronger hits).
@@ -4324,6 +4335,9 @@ impl Game {
                 self.particles.local_splash = true;
             }
             self.local_player_sound(s);
+        }
+        for (event, pos) in level_events {
+            self.event_level_event(event, pos, 0);
         }
         // `handlePortalTransitionEffect` (LocalPlayer.java:961): in a nether portal, a
         // screen not allowed there closes, before the tick's position is sent.
@@ -5692,6 +5706,19 @@ impl Game {
                             let last = &mut w.player.first_person.last_kinetic_hit;
                             if last.is_none_or(|time| w.game_time.saturating_sub(time) > 10) {
                                 *last = Some(w.game_time);
+                                // `KineticWeapon.makeLocalHitSound`.
+                                let p = &w.player;
+                                let hit = &p.active_item().c.spear_hit_sound;
+                                if let Some(event) = hit.as_ref().and_then(|s| s.event()) {
+                                    let at = crate::sound::SoundAt::Entity {
+                                        id: p.entity_id,
+                                        position: p.position,
+                                    };
+                                    self.sounds.use_sound(crate::sound::UseSound {
+                                        at,
+                                        ..crate::sound::UseSound::player(p.position, event)
+                                    });
+                                }
                             }
                         }
                         ENTITY_EVENT_USE_ITEM_COMPLETE => {
@@ -8934,6 +8961,88 @@ mod tests {
             "{}",
             f.player.fov.now
         );
+    }
+
+    /// What the player uses is heard by it at once, for the server sends those sounds to
+    /// the others only: a spyglass, a goat horn (by the instruments the server listed),
+    /// and wax, whose particles come with it.
+    #[test]
+    fn the_players_own_uses_are_heard_and_seen() {
+        use ruthenium_data::v26_3::registries::DataComponentType as Kind;
+        use ruthenium_protocol::item::{Component, ComponentPatch, Holder, ItemStack};
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.game.configured.registries.push((
+            "minecraft:instrument".into(),
+            vec![
+                entry("minecraft:admire_goat_horn", None),
+                entry("minecraft:call_goat_horn", None),
+            ],
+        ));
+        r.game.configure_enchantments();
+        let give = |r: &mut Rig, name: &str, added| {
+            r.packet(play::Clientbound::SetPlayerInventory {
+                slot: 0,
+                item: ItemStack {
+                    item: ruthenium_data::v26_3::registries::Item::from_name(name)
+                        .unwrap()
+                        .id() as i32,
+                    count: 1,
+                    patch: ComponentPatch {
+                        added,
+                        ..Default::default()
+                    },
+                },
+            });
+        };
+        let click = |r: &mut Rig, use_down| {
+            r.game.sounds.local_played.clear();
+            r.frame_with(
+                50,
+                FrameInput {
+                    use_down,
+                    use_clicks: u32::from(use_down),
+                    ..FrameInput::default()
+                },
+            );
+            let mut played = std::mem::take(&mut r.game.sounds.local_played);
+            played.retain(|e| e.starts_with("minecraft:item."));
+            played
+        };
+        give(&mut r, "minecraft:spyglass", Vec::new());
+        assert_eq!(click(&mut r, true), ["minecraft:item.spyglass.use"]);
+        assert_eq!(click(&mut r, false), ["minecraft:item.spyglass.stop_using"]);
+        for _ in 0..5 {
+            click(&mut r, false);
+        }
+        let call = Component::Instrument(Holder::Id(1));
+        give(
+            &mut r,
+            "minecraft:goat_horn",
+            vec![(Kind::Instrument.id() as i32, call)],
+        );
+        assert_eq!(click(&mut r, true), ["minecraft:item.goat_horn.sound.5"]);
+        let p = &r.game.world.as_ref().unwrap().player;
+        assert!(p.is_using_item());
+        assert!(p.cooldowns.is_on_cooldown(p.hand(Hand::Main)));
+        for _ in 0..5 {
+            click(&mut r, false);
+        }
+        // Copper where the player looks, two blocks to the south.
+        r.packet(play::Clientbound::BlockUpdate {
+            pos: [8, 1, 10],
+            state: crate::block::state::default_of("minecraft:copper_block"),
+        });
+        give(&mut r, "minecraft:honeycomb", Vec::new());
+        let seen = |r: &Rig| {
+            let c = r.game.particles.engine.counts();
+            c.0 + c.1
+        };
+        let before = seen(&r);
+        assert_eq!(click(&mut r, true), ["minecraft:item.honeycomb.wax_on"]);
+        assert!(seen(&r) > before);
     }
 
     /// `PlayerState::sight` is the player's effects as the frame has them, and a

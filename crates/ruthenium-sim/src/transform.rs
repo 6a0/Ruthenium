@@ -25,6 +25,7 @@ use serde_json::Value;
 use crate::block::{Pos, state};
 use crate::direction::Direction;
 use crate::interact::World;
+use crate::sound::ItemSound;
 
 /// One registry entry: its transforms, in the order they are tried.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,8 +33,8 @@ pub struct Transformer {
     pub transforms: Vec<Transform>,
 }
 
-/// `BlockTransformData`, the parts the client acts on (the sound, particles, loot and
-/// item damage are the server's).
+/// `BlockTransformData`, the parts the client acts on (the loot and item damage are the
+/// server's).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transform {
     pub provider: Provider,
@@ -44,6 +45,13 @@ pub struct Transform {
     pub update_from_neighbors: bool,
     /// A stackable item is used up by one (`consume_on_use`, true by default).
     pub consume_on_use: bool,
+    /// What it sounds like.
+    pub sound: Option<ItemSound>,
+    /// The level event of its particles (`TransformParticle.getLevelEvent`), if any.
+    pub particles: Option<i32>,
+    /// `TransformType.COPPER_CHEST`: the other half of a double chest has the particles
+    /// too.
+    pub copper_chest: bool,
 }
 
 /// A block state provider (`BlockStateProvider`).
@@ -265,6 +273,14 @@ fn read_transform(v: &Value) -> Option<Transform> {
         disallowed_faces,
         update_from_neighbors: flag(v, "update_from_neighbors", true)?,
         consume_on_use: flag(v, "consume_on_use", true)?,
+        sound: v.get("sound").and_then(ItemSound::from_json),
+        particles: match v.get("particle").and_then(Value::as_str) {
+            Some("scrape") => Some(3005),
+            Some("wax_on") => Some(3003),
+            Some("wax_off") => Some(3004),
+            _ => None,
+        },
+        copper_chest: v.get("transform_type").and_then(Value::as_str) == Some("copper_chest"),
     })
 }
 

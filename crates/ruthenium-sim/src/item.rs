@@ -344,6 +344,38 @@ pub enum InstrumentRef {
     Inline,
 }
 
+/// An entry of the `minecraft:instrument` registry: the data is there when the server
+/// sent it (a pack of its own), and is vanilla's by the name otherwise.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instrument {
+    pub name: String,
+    /// The use duration.
+    pub seconds: Option<f32>,
+    /// The sound, and its range in blocks.
+    pub sound: Option<(crate::sound::ItemSound, f32)>,
+}
+
+impl Instrument {
+    pub fn from_registry(e: &ruthenium_protocol::packets::configuration::RegistryEntry) -> Self {
+        let data = e.data.as_ref().map(crate::transform::nbt_to_json);
+        let number = |key: &str| Some(data.as_ref()?.get(key)?.as_f64()? as f32);
+        let sound = data
+            .as_ref()
+            .and_then(|d| crate::sound::ItemSound::from_json(d.get("sound_event")?));
+        Instrument {
+            name: e.id.clone(),
+            seconds: number("use_duration"),
+            sound: sound.zip(number("range")),
+        }
+    }
+}
+
+/// Vanilla's goat horns, by the number of their sound
+/// (`SoundEvents.GOAT_HORN_SOUND_VARIANTS`).
+const GOAT_HORNS: [&str; 8] = [
+    "ponder", "sing", "seek", "feel", "admire", "call", "yearn", "dream",
+];
+
 /// `AttackRange`: how near and how far an item attacks from the eyes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AttackRange {
@@ -504,6 +536,12 @@ pub struct Components {
     pub minimum_attack_charge: f32,
     /// `piercing_weapon`: attacks are jabs (spears).
     pub piercing_weapon: bool,
+    /// What a jab sounds like (`PiercingWeapon.sound`).
+    pub jab_sound: Option<crate::sound::ItemSound>,
+    /// A spear held ready, and one that hits someone on the way
+    /// (`KineticWeapon.sound`, `hitSound`).
+    pub spear_sound: Option<crate::sound::ItemSound>,
+    pub spear_hit_sound: Option<crate::sound::ItemSound>,
     /// `block_transformer`: what the item turns blocks into (axes, shovels, hoes).
     pub block_transformer: Option<TransformerRef>,
     pub instrument: Option<InstrumentRef>,
@@ -753,6 +791,7 @@ impl Components {
                 .as_ref()
                 .and_then(instrument_seconds)
                 .map_or(0, |s| (s * 20.0).floor() as i32),
+            _ if self.is("BrushItem") => 200,
             _ => match &self.consumable {
                 Some(c) => c.ticks(),
                 None if self.blocks_attacks || self.spear.is_some() => 72000,
@@ -1005,6 +1044,10 @@ impl Components {
                 Component::Profile(p) => self.profile = Some(Arc::new((**p).clone())),
                 Component::BlocksAttacks { .. } => self.blocks_attacks = true,
                 Component::KineticWeapon(w) => {
+                    let sound =
+                        |s: &Option<_>| s.as_ref().and_then(crate::sound::ItemSound::from_wire);
+                    self.spear_sound = sound(&w.sound);
+                    self.spear_hit_sound = sound(&w.hit_sound);
                     self.spear = Some(SpearTiming {
                         delay: w.delay_ticks,
                         dismount: w.dismount_conditions.map_or(0, |c| c.max_duration_ticks),
@@ -1036,7 +1079,10 @@ impl Components {
                     })
                 }
                 Component::MinimumAttackCharge(v) => self.minimum_attack_charge = *v,
-                Component::PiercingWeapon { .. } => self.piercing_weapon = true,
+                Component::PiercingWeapon { sound, .. } => {
+                    self.piercing_weapon = true;
+                    self.jab_sound = sound.as_ref().and_then(crate::sound::ItemSound::from_wire);
+                }
                 Component::Instrument(h) => {
                     self.instrument = Some(match h {
                         Holder::Id(id) => InstrumentRef::Id(*id),
@@ -1426,9 +1472,8 @@ impl RecipeSets {
 #[derive(Debug, Clone, Default)]
 pub struct Items {
     defaults: Vec<Arc<Components>>,
-    /// `minecraft:instrument` entries by id: name, and use duration in seconds when
-    /// the server sent the entry's data.
-    pub instruments: Vec<(String, Option<f32>)>,
+    /// The `minecraft:instrument` registry's entries, by id.
+    pub instruments: Vec<Instrument>,
     /// The `minecraft:enchantment` registry (empty until the server sends it).
     pub enchantments: crate::enchantment::Enchantments,
     /// The `minecraft:trim_material` and `minecraft:trim_pattern` registries.
@@ -1788,10 +1833,54 @@ impl Items {
             InstrumentRef::Id(id) => usize::try_from(*id)
                 .ok()
                 .and_then(|i| self.instruments.get(i))
-                .map(|(_, s)| s.unwrap_or(7.0)),
+                .map(|i| i.seconds.unwrap_or(7.0)),
             InstrumentRef::Name(_) => Some(7.0),
             InstrumentRef::Inline => None,
         }
+    }
+
+    /// What an instrument played sounds like, and how loud (`InstrumentItem.play`: its
+    /// range over 16). Vanilla's goat horns are known by name where the server left the
+    /// entry's data to the client's own copy; one written out on the item isn't kept.
+    pub fn instrument_sound(
+        &self,
+        i: &InstrumentRef,
+    ) -> Option<(std::borrow::Cow<'static, str>, f32)> {
+        let name = match i {
+            InstrumentRef::Id(id) => {
+                let i = self.instruments.get(usize::try_from(*id).ok()?)?;
+                if let Some((sound, range)) = &i.sound {
+                    return Some((sound.event()?, range / 16.0));
+                }
+                &i.name
+            }
+            InstrumentRef::Name(name) => name,
+            InstrumentRef::Inline => return None,
+        };
+        let horn = name
+            .strip_prefix("minecraft:")?
+            .strip_suffix("_goat_horn")?;
+        let n = GOAT_HORNS.iter().position(|h| *h == horn)?;
+        Some((format!("minecraft:item.goat_horn.sound.{n}").into(), 16.0))
+    }
+
+    /// A bottle of water (`PotionContents.createItemStack(POTION, WATER)`).
+    pub fn water_bottle(&self) -> Stack {
+        self.stack(&ItemStack {
+            item: Item::Potion.id() as i32,
+            count: 1,
+            patch: ComponentPatch {
+                added: vec![(
+                    Kind::PotionContents.id() as i32,
+                    Component::PotionContents {
+                        potion: Some(ruthenium_data::v26_3::registries::Potion::Water.id() as i32),
+                        custom_color: None,
+                        custom_name: None,
+                    },
+                )],
+                ..ComponentPatch::EMPTY
+            },
+        })
     }
 
     /// `getUseDuration` of a stack.
@@ -1999,6 +2088,13 @@ fn read_defaults(c: &mut Components, v: &serde_json::Value) {
         .and_then(serde_json::Value::as_f64)
         .map_or(0.0, |f| f as f32);
     c.piercing_weapon = has("minecraft:piercing_weapon");
+    let sound = |pointer: &str| {
+        v.pointer(pointer)
+            .and_then(crate::sound::ItemSound::from_json)
+    };
+    c.jab_sound = sound("/minecraft:piercing_weapon/sound");
+    c.spear_sound = sound("/minecraft:kinetic_weapon/sound");
+    c.spear_hit_sound = sound("/minecraft:kinetic_weapon/hit_sound");
     c.block_transformer = v
         .get("minecraft:block_transformer")
         .and_then(TransformerRef::from_json);

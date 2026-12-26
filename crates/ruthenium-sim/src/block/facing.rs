@@ -20,6 +20,8 @@ use crate::item::Stack;
 use crate::place::PlaceContext;
 use crate::player::LocalPlayer;
 use crate::shape::Axis;
+use crate::sound::UseSound;
+use ruthenium_audio::SoundSource;
 
 /// The (class, behaviour) pairs this group answers for; every pair the export lists
 /// must be in some group's list (see [`super`]'s coverage test).
@@ -1061,6 +1063,9 @@ fn beehive_use(w: &mut World<'_>, p: &mut LocalPlayer, stack: &Stack, u: &Use<'_
     let mut honey = w.new_stack("minecraft:honey_bottle", 1);
     let held = p.inventory.hand_mut(u.hand);
     held.shrink(1);
+    w.use_sounds.push(
+        UseSound::player(p.position, "minecraft:item.bottle.fill").source(SoundSource::Blocks),
+    );
     if held.is_empty() {
         p.inventory.set_hand(u.hand, honey);
     } else {

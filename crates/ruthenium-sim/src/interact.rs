@@ -19,6 +19,7 @@
 //! arrives): what entities do when used (beyond armor stands taking the click), the
 //! world border, riding.
 
+use ruthenium_audio::SoundSource;
 use ruthenium_data::v26_3::registries::EntityType;
 use ruthenium_protocol::packets::play;
 
@@ -30,6 +31,7 @@ use crate::mining;
 use crate::pick::{self, BlockHit, Direction, FluidMode, HitResult};
 use crate::player::{Env, LocalPlayer};
 use crate::predict::Predictions;
+use crate::sound::{PlayerSound, SoundAt, UseSound};
 use crate::world::Level;
 
 /// The local outcome of an interaction, including who starts its swing.
@@ -165,6 +167,11 @@ pub struct World<'a> {
     pub set_log: Option<Vec<crate::block::level::SetCall>>,
     /// The block sounds the actions made, for the session to play.
     pub sounds: Vec<crate::sound::BlockSound>,
+    /// The other sounds they made that the client plays itself, for the session too.
+    pub use_sounds: Vec<UseSound>,
+    /// The level events they made for the player (`level.levelEvent(player, ...)`: the
+    /// server sends them to the others only), with no data: wax and scrape particles.
+    pub level_events: Vec<(i32, [i32; 3])>,
     /// The dimension's environment (water doesn't evaporate without it).
     pub environment: Option<&'a crate::environment::Environment>,
     /// What clicks changed of the mounts clicked, for the caller to put back
@@ -220,6 +227,8 @@ impl<'a> World<'a> {
             recipe_sets: None,
             set_log: None,
             sounds: Vec::new(),
+            use_sounds: Vec::new(),
+            level_events: Vec::new(),
             environment: None,
             mount_changes: MountChanges::default(),
             open_book_edit: None,
@@ -471,6 +480,10 @@ impl GameMode {
             ));
             p.on_attack();
             p.swing(Hand::Main, held.c.attack_swing());
+            // `PiercingWeapon.makeSound`.
+            if let Some(event) = held.c.jab_sound.as_ref().and_then(|s| s.event()) {
+                w.use_sounds.push(UseSound::player(p.position, event));
+            }
             return true;
         }
         match *hit {
@@ -1173,14 +1186,28 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
             ok
         }
         Class::Spyglass => {
+            w.use_sounds
+                .push(UseSound::player(p.position, "minecraft:item.spyglass.use"));
             p.start_using_item(hand);
             consume
         }
         Class::Instrument => {
-            if stack.c.instrument.is_none() {
+            let Some(instrument) = &stack.c.instrument else {
                 return (Outcome::Fail, None);
-            }
+            };
             p.start_using_item(hand);
+            // `InstrumentItem.play`: it goes with the player.
+            if let Some((event, volume)) = w.items.and_then(|i| i.instrument_sound(instrument)) {
+                w.use_sounds.push(UseSound {
+                    volume,
+                    source: SoundSource::Records,
+                    at: SoundAt::Entity {
+                        id: p.entity_id,
+                        position: p.position,
+                    },
+                    ..UseSound::player(p.position, event)
+                });
+            }
             if stack.c.use_duration > 0 {
                 p.cooldowns
                     .add(&stack.cooldown_group(), stack.c.use_duration);
@@ -1234,7 +1261,8 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
             (crate::place::block_item_use_on_as_placed(w, p, ctx), None)
         }
         Class::Bucket => (crate::bucket::use_bucket(p, w, hand, &stack), None),
-        Class::Boat | Class::SpawnEgg | Class::Bottle => {
+        Class::Bottle => (fill_bottle(p, w, hand), None),
+        Class::Boat | Class::SpawnEgg => {
             let fluid = match stack.c.class {
                 Class::Boat => FluidMode::Any,
                 _ => FluidMode::SourceOnly,
@@ -1242,19 +1270,28 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
             let hit = pov_hit(p, w, fluid);
             if hit.miss {
                 (Outcome::Pass, None)
-            } else if stack.c.class == Class::Bottle {
-                let state = w.level.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-                if w.blocks.fluid(state).fluid.is_water() {
-                    ok
-                } else {
-                    (Outcome::Pass, None)
-                }
             } else {
                 // Placing boats and mobs isn't predicted.
                 ok
             }
         }
     }
+}
+
+/// `BottleItem.use`: a glass bottle at a water source becomes a water bottle. (The
+/// dragon's breath is the server's: the client doesn't know whose a cloud is.)
+fn fill_bottle(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> Outcome {
+    let hit = pov_hit(p, w, FluidMode::SourceOnly);
+    if hit.miss || !w.blocks.fluid(w.get(hit.pos)).fluid.is_water() {
+        return Outcome::Pass;
+    }
+    w.use_sounds.push(
+        UseSound::player(p.position, "minecraft:item.bottle.fill").source(SoundSource::Neutral),
+    );
+    if let Some(items) = w.items {
+        crate::use_on::filled_result(p, hand, items.water_bottle());
+    }
+    Outcome::Success
 }
 
 /// `Item.use` itself (not an override), as `BlockItem.useOn` falls back on it for
@@ -1305,6 +1342,12 @@ fn plain_use(
     }
     if stack.c.blocks_attacks || stack.c.spear.is_some() {
         p.start_using_item(hand);
+        // `KineticWeapon.makeSound` (a blocking item is only raised).
+        if !stack.c.blocks_attacks
+            && let Some(event) = stack.c.spear_sound.as_ref().and_then(|s| s.event())
+        {
+            p.sound(PlayerSound::Use(UseSound::player(p.position, event)));
+        }
         return (Outcome::Consume, None);
     }
     (Outcome::Pass, None)

@@ -384,6 +384,13 @@ fn chest_partner_direction(chest: u32) -> Direction {
     }
 }
 
+/// The other half of the double chest `chest` at `pos` (`ChestBlock.getConnectedBlockPos`;
+/// none of a single one).
+pub(crate) fn other_chest_half(chest: u32, pos: Pos) -> Option<Pos> {
+    let double = matches!(state::get(chest, "type"), Some("left" | "right"));
+    double.then(|| chest_partner_direction(chest).step(pos))
+}
+
 /// Spectators see the outline of a portal or a block that supplies a menu at this position.
 pub(crate) fn spectator_outline(
     blocks: &crate::blocks::Blocks,
