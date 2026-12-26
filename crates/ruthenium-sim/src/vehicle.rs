@@ -1866,8 +1866,10 @@ impl Entity {
             e: self,
             controlled,
         };
-        let froze = crate::player::check_inside_blocks(&mut walker, env, movements);
-        if froze && self.alive() {
+        // (Whether it burns is left to the server, which says so at once: only a player
+        // is a second in the fire first.)
+        let met = crate::player::check_inside_blocks(&mut walker, env, movements);
+        if met.froze && self.alive() {
             self.body_mut().in_powder_snow = true;
         }
     }

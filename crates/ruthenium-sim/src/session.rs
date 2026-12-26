@@ -3206,7 +3206,7 @@ impl Game {
                     scoreboard,
                 );
                 r.invisible = p.data.flags & crate::player::flag::INVISIBLE != 0;
-                r.on_fire = p.data.flags & crate::player::flag::ON_FIRE != 0;
+                r.on_fire = p.is_on_fire();
                 r.sleeping = p.is_sleeping();
                 r.spin_attack = p.is_auto_spin_attack();
                 r.ticks_since_kinetic_hit = p
@@ -9041,6 +9041,84 @@ mod tests {
             r.frame(50);
         }
         assert_eq!(ticks_frozen(&r), 1);
+    }
+
+    /// The player burns from the tick it is in fire or lava, not once the server says so
+    /// (`BaseFireBlock.fireIgnite` on the client), also in creative; water, a full cauldron
+    /// and rain put it out, and only what puts out last counts.
+    #[test]
+    fn the_player_burns_at_once_in_what_sets_it_alight() {
+        use ruthenium_data::v26_3::registries::Block;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let mut f = r.frame(50);
+        for _ in 0..80 {
+            f = r.frame(50);
+        }
+        assert!(f.player.on_ground);
+        let feet = f.player.position.map(|c| c.floor() as i32);
+        let head = [feet[0], feet[1] + 1, feet[2]];
+        let mut burns = |blocks: [Block; 2], ticks: usize| {
+            for (pos, block) in [feet, head].into_iter().zip(blocks) {
+                let state = block.default_state().id();
+                r.packet(play::Clientbound::BlockUpdate { pos, state });
+            }
+            for _ in 1..ticks {
+                r.frame(50);
+            }
+            let f = r.frame(50);
+            let p = &r.game.world.as_ref().unwrap().player;
+            assert_eq!(p.data.flags & crate::player::flag::ON_FIRE, 0);
+            assert_eq!(p.shown_flags() & 1 != 0, p.is_on_fire());
+            assert_eq!(f.player.first_person.on_fire, p.is_on_fire());
+            p.is_on_fire()
+        };
+        assert!(!burns([Block::Air, Block::Air], 1));
+        assert!(burns([Block::Fire, Block::Air], 1));
+        assert!(burns([Block::Fire, Block::Air], 30));
+        assert!(!burns([Block::Air, Block::Air], 1));
+        assert!(burns([Block::SoulFire, Block::Air], 1));
+        assert!(burns([Block::Lava, Block::Air], 1));
+        assert!(!burns([Block::Water, Block::Air], 1));
+        assert!(!burns([Block::PowderSnow, Block::Air], 1));
+        assert!(!burns([Block::Fire, Block::Water], 1));
+        assert!(burns([Block::LavaCauldron, Block::Air], 1));
+        assert!(!burns([Block::WaterCauldron, Block::Fire], 1));
+        assert!(burns([Block::Cauldron, Block::Fire], 1));
+        assert!(!burns([Block::Air, Block::Air], 3));
+        // One of no burning time never does.
+        let burning = |r: &mut Rig, time| {
+            let p = &mut r.game.world.as_mut().unwrap().player;
+            p.attributes.burning_time.base = time;
+        };
+        r.packet(play::Clientbound::BlockUpdate {
+            pos: feet,
+            state: Block::Fire.default_state().id(),
+        });
+        let lit = |r: &mut Rig| {
+            r.frame(50);
+            r.game.world.as_ref().unwrap().player.is_on_fire()
+        };
+        assert!(lit(&mut r));
+        burning(&mut r, 0.0);
+        assert!(!lit(&mut r));
+        burning(&mut r, 1.0);
+        for (game_type, burns) in [(1, true), (3, false), (0, true)] {
+            let p = &mut r.game.world.as_mut().unwrap().player;
+            p.set_game_type(game_type);
+            p.spectator = game_type == play::SPECTATOR;
+            assert_eq!(lit(&mut r), burns, "game type {game_type}");
+        }
+        // Rain puts it out (`isInRain`).
+        let mut rain = |rain| {
+            let w = r.game.world.as_mut().unwrap();
+            (w.level.weather.possible, w.level.weather.rain) = (true, rain);
+            lit(&mut r)
+        };
+        assert!(!rain(1.0));
+        assert!(rain(0.0));
     }
 
     /// A spyglass narrows the view only from the eyes
