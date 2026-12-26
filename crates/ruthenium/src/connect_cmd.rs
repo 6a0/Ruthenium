@@ -982,6 +982,18 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                         pages.len()
                     );
                 }
+                SessionEvent::OpenCommandCart { entity, cart } => {
+                    println!(
+                        "{t:7.3}s  command minecart {entity} open ({:?})",
+                        cart.command
+                    );
+                }
+                SessionEvent::CommandCartOutput { entity, .. } => {
+                    println!("{t:7.3}s  command minecart {entity} output");
+                }
+                SessionEvent::CommandCartGone { entity } => {
+                    println!("{t:7.3}s  command minecart {entity} gone");
+                }
                 SessionEvent::ScreenClosed => println!("{t:7.3}s  the server closed the screen"),
                 SessionEvent::PortalClosedScreen => {
                     println!("{t:7.3}s  a portal closed the screen")

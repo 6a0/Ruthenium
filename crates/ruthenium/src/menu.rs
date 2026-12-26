@@ -66,6 +66,7 @@ mod book;
 mod chat;
 mod chat_click;
 mod closing;
+mod command;
 mod container;
 mod debug_keys;
 mod debug_screen;
@@ -424,6 +425,8 @@ enum Screen {
     Dialog,
     /// A handheld book screen (`BookViewScreen`, `BookEditScreen`, `BookSignScreen`; [`book`]).
     Book,
+    /// A command block minecart's screen (`MinecartCommandBlockEditScreen`; [`command`]).
+    Command,
     /// The advancements screen (`AdvancementsScreen`; [`advancements`]).
     Advancements,
     /// The HUD editor over the world ([`mods`]).
@@ -661,6 +664,7 @@ pub struct Menu {
     /// The server's dialogs showing, and their input.
     dialogs: dialog::Dialogs,
     books: book::Books,
+    commands: command::Commands,
     /// The advancements screen, the client's selected tab, and the toasts.
     advancements: advancements::Advancements,
     /// The HUD modules: their profile, what they read, and the HUD editor.
@@ -851,6 +855,31 @@ fn button(label: &str, action: Action) -> FormButton {
     }
 }
 
+/// Runs `f` with what command suggestions read (none before the server has sent its
+/// commands), then sends the questions they asked.
+fn with_suggest_ctx<R>(
+    session: Option<&Session>,
+    auto: bool,
+    f: impl FnOnce(Option<&mut ruthenium_sim::command::suggest::Ctx<'_>>) -> R,
+) -> R {
+    let Some((s, (data, target))) = session.and_then(|s| Some((s, s.suggest_data()?))) else {
+        return f(None);
+    };
+    let mut source = data.source.clone();
+    source.target = target;
+    let mut asks = s.suggest_asks();
+    let mut ctx = ruthenium_sim::command::suggest::Ctx {
+        tree: &data.tree,
+        source: &source,
+        asks: &mut asks,
+        auto,
+    };
+    let r = f(Some(&mut ctx));
+    drop(asks);
+    s.suggest_send();
+    r
+}
+
 impl Menu {
     /// Starts building the glyph atlas on another thread. The server list lives in
     /// `servers_path` (none: not saved).
@@ -969,6 +998,7 @@ impl Menu {
             language_seen: 0,
             dialogs: dialog::Dialogs::default(),
             books: book::Books::default(),
+            commands: command::Commands::default(),
             advancements: advancements::Advancements::default(),
             mods: mods::Mods::new(),
             session_sync: None,
@@ -1112,30 +1142,17 @@ impl Menu {
         };
         let abilities = ChatAbilities::of(self.settings.settings.chat_visibility);
         chat.suggest_set_restrictions(abilities.can_send_messages(), abilities.can_send_commands());
-        let session = self.session.as_ref();
-        let Some((s, (data, target))) = session.and_then(|s| Some((s, s.suggest_data()?))) else {
-            return Some(f(chat, None, &self.chat_history));
-        };
-        let mut source = data.source.clone();
-        source.target = target;
-        let mut asks = s.suggest_asks();
-        let mut ctx = ruthenium_sim::command::suggest::Ctx {
-            tree: &data.tree,
-            source: &source,
-            asks: &mut asks,
-            auto: self.settings.settings.auto_suggestions,
-        };
-        let r = f(chat, Some(&mut ctx), &self.chat_history);
-        drop(asks);
-        s.suggest_send();
-        Some(r)
+        let auto = self.settings.settings.auto_suggestions;
+        Some(with_suggest_ctx(self.session.as_ref(), auto, |ctx| {
+            f(chat, ctx, &self.chat_history)
+        }))
     }
 
-    /// The frame's part of the command suggestions: the server's answers matched with
-    /// the question waiting (whatever screen is open), the chat screen's list where the
-    /// HUD drew it and the pointer over it.
-    fn chat_suggest_frame(&mut self, list: Option<[i32; 4]>) {
-        let Some(session) = &self.session else { return };
+    /// The server's answers matched with the question waiting (whatever screen is open).
+    fn suggest_answers(&self) -> Vec<ruthenium_sim::session::SuggestAnswer> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
         let mut answers = Vec::new();
         for a in session.suggest_answers() {
             if session.suggest_asks().complete(a.id) {
@@ -1144,6 +1161,14 @@ impl Menu {
                 eprintln!("[suggest] answer {} is stale", a.id);
             }
         }
+        answers
+    }
+
+    /// The frame's part of the command suggestions: the server's answers matched with
+    /// the question waiting (whatever screen is open), the chat screen's list where the
+    /// HUD drew it and the pointer over it.
+    fn chat_suggest_frame(&mut self, list: Option<[i32; 4]>) {
+        let answers = self.suggest_answers();
         let pointer = self
             .gui_pointer()
             .map(|p| (p.x.floor() as i32, p.y.floor() as i32));
@@ -1728,6 +1753,7 @@ impl Menu {
     fn world_left(&mut self) {
         self.dialog_session_over();
         self.book_session_over();
+        self.command_session_over();
         self.advancement_session_over();
         self.debug_profiling_cancel();
         self.bed = false;
@@ -2305,6 +2331,13 @@ impl Menu {
                 SessionEvent::OpenBookEdit { hand, pages, owner } if !self.leaving => {
                     self.book_open_edit(hand, pages, owner);
                 }
+                SessionEvent::OpenCommandCart { entity, cart } if !self.leaving => {
+                    self.command_open(entity, cart);
+                }
+                SessionEvent::CommandCartOutput { entity, output } => {
+                    self.command_output(entity, output);
+                }
+                SessionEvent::CommandCartGone { entity } => self.command_gone(entity),
                 SessionEvent::Reconfiguring if !self.leaving => self.reconfiguring(),
                 // (The session's Closed follows: the next session replaces it.)
                 SessionEvent::Transfer(t) if !self.leaving => {
@@ -2331,6 +2364,7 @@ impl Menu {
                                     | Screen::Container
                                     | Screen::Dialog
                                     | Screen::Book
+                                    | Screen::Command
                                     | Screen::Advancements
                                     | Screen::HudEditor
                                     | Screen::Paused
@@ -2401,6 +2435,9 @@ impl Menu {
         }
         if matches!(self.screen, Screen::Book) {
             self.book_moved();
+        }
+        if matches!(self.screen, Screen::Command) {
+            self.command_moved();
         }
         if matches!(self.screen, Screen::Advancements) {
             self.advancement_moved();
@@ -2690,6 +2727,7 @@ impl Menu {
             || matches!(self.screen, Screen::Chat(_) | Screen::Dialog)
             || self.container_wants_text()
             || self.book_wants_text()
+            || self.command_wants_text()
             || self.hub_wants_text()
             || self.hud_editor_wants_text()
             || self.packs_wants_text()
@@ -3443,6 +3481,12 @@ impl Menu {
                 }
                 return None;
             }
+            Screen::Command => {
+                if down {
+                    self.command_key(scancode, shift, shortcut, clipboard);
+                }
+                return None;
+            }
             Screen::Advancements => {
                 self.advancement_key(scancode, down, repeat);
                 return None;
@@ -3479,6 +3523,7 @@ impl Menu {
             | Screen::Container
             | Screen::Dialog
             | Screen::Book
+            | Screen::Command
             | Screen::Advancements
             | Screen::HudEditor
             | Screen::Hub
@@ -3802,6 +3847,9 @@ impl Menu {
         if matches!(self.screen, Screen::Book) {
             self.book_text(text);
         }
+        if matches!(self.screen, Screen::Command) {
+            self.command_text(text);
+        }
         if matches!(self.screen, Screen::Hub) {
             self.hub_text(text);
         }
@@ -3862,6 +3910,7 @@ impl Menu {
             (Screen::Advancements, ..) => self.advancement_wheel(y),
             // A dialog is one of vanilla's screens: the wheel options scale it too.
             (Screen::Dialog, ..) => self.dialog_wheel(chat_notches),
+            (Screen::Command, ..) => self.command_wheel(f64::from(chat_notches)),
             (Screen::HudEditor, ..) => self.hud_editor_wheel(notches),
             (Screen::Hub, ..) => self.hub_wheel(notches, raw.0),
             (Screen::Language, ..) => self.language_wheel(notches),
@@ -3908,6 +3957,10 @@ impl Menu {
             let shift = self.shift_held();
             self.book_button(button, down, shift);
         }
+        if matches!(self.screen, Screen::Command) {
+            let shift = self.shift_held();
+            self.command_button(button, down, shift);
+        }
         if matches!(self.screen, Screen::Advancements) {
             let shift = self.shift_held();
             self.advancement_button(button, down, shift);
@@ -3938,6 +3991,10 @@ impl Menu {
         }
         if matches!(self.screen, Screen::Book) {
             self.book_button(1, down, shift);
+            return None;
+        }
+        if matches!(self.screen, Screen::Command) {
+            self.command_button(1, down, shift);
             return None;
         }
         if matches!(self.screen, Screen::Advancements) {
@@ -3987,7 +4044,7 @@ impl Menu {
                 self.debug_options_button(down, ux, uy, shift);
                 None
             }
-            Screen::Dialog | Screen::Book | Screen::Advancements => None,
+            Screen::Dialog | Screen::Book | Screen::Command | Screen::Advancements => None,
             // The bed screen's Leave Bed.
             Screen::Chat(chat) if chat.in_bed() => {
                 let b = self.bed_button.as_mut()?;
@@ -4707,6 +4764,7 @@ impl Menu {
             | Screen::Container
             | Screen::Dialog
             | Screen::Book
+            | Screen::Command
             | Screen::Advancements => {
                 let drawn = renderer.world_ready();
                 let debug = self.settings.settings.frame_stats;

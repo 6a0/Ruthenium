@@ -3260,6 +3260,16 @@ pub mod play {
         })
     }
 
+    /// `ServerboundSetCommandMinecartPacket`: a command block minecart's command, and
+    /// whether it keeps its last output.
+    pub fn set_command_minecart(entity: i32, command: &str, track_output: bool) -> Vec<u8> {
+        wire::packet(pl::Serverbound::SetCommandMinecart.id(), |o| {
+            wire::write_varint(o, entity);
+            wire::write_string(o, command);
+            o.push(u8::from(track_output));
+        })
+    }
+
     /// `ServerboundContainerClickPacket`: the menu, its state id, the slot (a short),
     /// the button (a byte), the `ContainerInput` id, the slots the click changed with
     /// their new stacks hashed, and the stack on the cursor hashed. `changed` is in slot

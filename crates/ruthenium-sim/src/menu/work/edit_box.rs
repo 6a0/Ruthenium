@@ -259,6 +259,13 @@ impl EditBox {
         self.edits += 1;
     }
 
+    /// `selectWord`, a double click at `at`.
+    pub fn select_word(&mut self, at: usize) {
+        let (start, end) = (self.word_position(-1, at), self.word_position(1, at));
+        self.move_cursor_to(start, false);
+        self.move_cursor_to(end, true);
+    }
+
     fn set_cursor(&mut self, at: usize) {
         self.cursor = at.min(self.value.len());
     }

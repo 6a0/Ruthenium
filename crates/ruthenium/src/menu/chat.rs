@@ -53,7 +53,6 @@ use ruthenium_sim::command::suggest::{CommandSuggestions, Ctx, Input, Key, ListR
 use ruthenium_sim::hud_text::ChatMessage;
 use ruthenium_ui::hud::{
     ChatFind, ChatHits, ChatHover, ChatInput, ChatShown, ChatTooltip, EditShown, SuggestDraw,
-    SuggestListDraw,
 };
 use ruthenium_ui::modern::TextField;
 
@@ -885,27 +884,7 @@ impl ChatScreen {
 
     /// What the HUD draws of the suggestions.
     fn suggest_draw(&self) -> SuggestDraw {
-        let v = self.field.value();
-        if let Some(l) = self.suggest.list() {
-            return SuggestDraw {
-                list: Some(SuggestListDraw {
-                    texts: l.list.iter().map(|s| s.text.clone()).collect(),
-                    offset: l.offset,
-                    current: l.current,
-                    range_start: byte_at(v, l.range_start),
-                    tooltip: self
-                        .hovered
-                        .and_then(|(x, y)| Some((Arc::new(l.tooltip()?.clone()), x, y))),
-                }),
-                ..SuggestDraw::default()
-            };
-        }
-        let (usage, at) = self.suggest.usage();
-        SuggestDraw {
-            list: None,
-            usage: usage.iter().map(|u| Arc::new(u.tag())).collect(),
-            usage_at: at.map(|a| byte_at(v, a)),
-        }
+        ruthenium_ui::hud::command::suggest_draw(&self.suggest, self.field.value(), self.hovered)
     }
 }
 

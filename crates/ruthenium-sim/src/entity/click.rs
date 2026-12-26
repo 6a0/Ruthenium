@@ -10,9 +10,12 @@
 //! ([`ClickState`]), and the few sounds the server leaves to it. What only the server
 //! does (taming, love, temper, riding, trading, most sounds) isn't done here.
 
+use std::sync::Arc;
+
 use ruthenium_audio::SoundSource;
 use ruthenium_prepare::exporters::EntityTypeData;
 use ruthenium_protocol::item::HolderSet;
+use ruthenium_protocol::nbt::Tag;
 use ruthenium_protocol::packets::play::{self, DataValue};
 
 use super::look::Look;
@@ -237,6 +240,9 @@ pub(crate) struct Fields {
     panda_flags: Option<u8>,
     panda_gene: Option<u8>,
     fuse: Option<u8>,
+    /// `MinecartCommandBlock.DATA_ID_COMMAND_NAME` and `DATA_ID_LAST_OUTPUT`.
+    pub(crate) command: Option<u8>,
+    pub(crate) last_output: Option<u8>,
 }
 
 impl Fields {
@@ -256,6 +262,8 @@ impl Fields {
             panda_flags: d.field("Panda.DATA_ID_FLAGS"),
             panda_gene: d.field("Panda.MAIN_GENE_ID"),
             fuse: d.field("SulfurCube.MAX_FUSE"),
+            command: d.field("MinecartCommandBlock.DATA_ID_COMMAND_NAME"),
+            last_output: d.field("MinecartCommandBlock.DATA_ID_LAST_OUTPUT"),
         }
     }
 }
@@ -315,6 +323,39 @@ impl Facts {
 
     pub(crate) fn leash(&self) -> i32 {
         self.leash
+    }
+}
+
+/// A command block minecart's `BaseCommandBlock` as this client knows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandCart {
+    pub command: String,
+    /// `getLastOutput`: none is empty.
+    pub last_output: Option<Arc<Tag>>,
+    /// `isTrackOutput`: the server never tells, so on until it is switched off here.
+    pub track_output: bool,
+}
+
+impl CommandCart {
+    pub(crate) fn of(kind: Kind) -> Option<Box<CommandCart>> {
+        (kind == Kind::CommandCart).then(|| {
+            Box::new(CommandCart {
+                command: String::new(),
+                last_output: None,
+                track_output: true,
+            })
+        })
+    }
+
+    /// `onSyncedDataUpdated`.
+    pub(crate) fn set_data(&mut self, f: &Fields, field: u8, value: &DataValue) {
+        match value {
+            DataValue::String(s) if f.command == Some(field) => self.command.clone_from(s),
+            DataValue::Component(t) if f.last_output == Some(field) => {
+                self.last_output = Some(Arc::new(t.clone()));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -488,7 +529,7 @@ impl Click<'_, '_> {
                     Outcome::Consume
                 }
             }
-            // (Its screen isn't made yet.)
+            // (`openMinecartCommandBlock` is the caller's.)
             Kind::CommandCart => {
                 if self.p.can_use_game_master_blocks() {
                     Outcome::Success

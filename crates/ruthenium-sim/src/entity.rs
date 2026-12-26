@@ -48,6 +48,7 @@ use crate::shape::Aabb;
 use crate::vehicle::{Body, Controller, RideKind};
 
 pub(crate) mod click;
+pub use click::CommandCart;
 mod fishing_hook;
 pub mod lightning;
 pub mod look;
@@ -1021,6 +1022,8 @@ pub struct Entity {
     pub(crate) sitting: bool,
     /// What only a click asks of it.
     pub(crate) facts: click::Facts,
+    /// A command block minecart's command.
+    pub(crate) command_cart: Option<Box<click::CommandCart>>,
     /// `Blaze.isCharged`.
     charged: bool,
     /// How a player or mannequin holds itself.
@@ -1196,6 +1199,7 @@ impl Entity {
             age_lock_timer: 0,
             sitting: false,
             facts: click::Facts::of(info.click),
+            command_cart: click::CommandCart::of(info.click),
             charged: false,
             avatar: None,
             mob: None,
@@ -1909,6 +1913,9 @@ impl Entity {
             m.set_data(&t.mob_fields, field, value, game_time, self.tick_count);
         }
         self.facts.set_data(&t.click_fields, field, value);
+        if let Some(c) = &mut self.command_cart {
+            c.set_data(&t.click_fields, field, value);
+        }
         if t.burns == Burns::Charged(Some(field))
             && let DataValue::Byte(b) = value
         {

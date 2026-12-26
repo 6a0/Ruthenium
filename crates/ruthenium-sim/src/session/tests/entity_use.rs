@@ -64,6 +64,20 @@ fn press(r: &mut Rig) -> Vec<&'static str> {
         .collect()
 }
 
+/// The id of the entity's synched data `name`.
+fn field(r: &Rig, name: &str) -> u8 {
+    let game = std::path::PathBuf::from(std::env::var_os("RUTHENIUM_GAME_DIR").unwrap());
+    let path = game
+        .join("versions/26.3/exports")
+        .join(ruthenium_prepare::exporters::ENTITY_DIMENSIONS);
+    let types =
+        ruthenium_prepare::exporters::read_entity_types(&std::fs::read(path).unwrap()).unwrap();
+    let e = r.game.world.as_ref().unwrap().entities.get(ID).unwrap();
+    (types.iter().find(|d| d.id as i32 == e.entity_type).unwrap())
+        .field(name)
+        .unwrap()
+}
+
 fn held(r: &Rig) -> String {
     let p = &r.game.world.as_ref().unwrap().player;
     p.hand(Hand::Main).describe()
@@ -86,21 +100,6 @@ fn a_taken_click_sends_no_use_of_the_item() {
 fn the_players_own_wolf_takes_the_click() {
     let Some(mut r) = facing(EntityType::Wolf, Item::Stick) else {
         return;
-    };
-    let field = |r: &Rig, name: &str| {
-        let game = std::path::PathBuf::from(std::env::var_os("RUTHENIUM_GAME_DIR").unwrap());
-        let path = game
-            .join("versions/26.3/exports")
-            .join(ruthenium_prepare::exporters::ENTITY_DIMENSIONS);
-        let types =
-            ruthenium_prepare::exporters::read_entity_types(&std::fs::read(path).unwrap()).unwrap();
-        let wolf = r.game.world.as_ref().unwrap().entities.get(ID).unwrap();
-        (types
-            .iter()
-            .find(|d| d.id as i32 == wolf.entity_type)
-            .unwrap())
-        .field(name)
-        .unwrap()
     };
     let flags = field(&r, "TamableAnimal.DATA_FLAGS_ID");
     let owner = field(&r, "TamableAnimal.DATA_OWNERUUID_ID");
@@ -142,4 +141,105 @@ fn leashes_and_scooped_fish() {
     assert_eq!(press(&mut r), ["interact"]);
     assert_eq!(held(&r), "minecraft:salmon_bucket*1");
     assert!(r.game.world.as_ref().unwrap().entities.get(ID).is_none());
+}
+
+/// A command block minecart: the click opens its screen with what the server told of it,
+/// Done sends the command, and the screen goes with the minecart.
+#[test]
+fn a_command_minecarts_screen() {
+    let Some(mut r) = facing(EntityType::CommandBlockMinecart, Item::Stick) else {
+        return;
+    };
+    let carts = |r: &mut Rig| -> Vec<SessionEvent> {
+        (r.events.try_iter())
+            .filter(|e| {
+                matches!(
+                    e,
+                    SessionEvent::OpenCommandCart { .. }
+                        | SessionEvent::CommandCartOutput { .. }
+                        | SessionEvent::CommandCartGone { .. }
+                )
+            })
+            .collect()
+    };
+    let output = ruthenium_protocol::nbt::Tag::String("[12:00:00] Set the time".into());
+    let values = vec![
+        (
+            field(&r, "MinecartCommandBlock.DATA_ID_COMMAND_NAME"),
+            play::DataValue::String("time set day".into()),
+        ),
+        (
+            field(&r, "MinecartCommandBlock.DATA_ID_LAST_OUTPUT"),
+            play::DataValue::Component(output.clone()),
+        ),
+    ];
+    r.packet(play::Clientbound::SetEntityData {
+        entity_id: ID,
+        complete: true,
+        values,
+    });
+    r.frame(50);
+    // Not for one who isn't a game master.
+    assert_eq!(press(&mut r), PASSED);
+    assert_eq!(carts(&mut r), []);
+    let p = &mut r.game.world.as_mut().unwrap().player;
+    p.set_game_type(play::CREATIVE);
+    p.permission_level = 2;
+    assert_eq!(press(&mut r), ["interact"]);
+    let open = |last_output, track_output| SessionEvent::OpenCommandCart {
+        entity: ID,
+        cart: crate::entity::CommandCart {
+            command: "time set day".into(),
+            last_output,
+            track_output,
+        },
+    };
+    let output = Some(Arc::new(output));
+    assert_eq!(carts(&mut r), [open(output.clone(), true)]);
+    // Its last output is not kept, then kept again.
+    for on in [false, true] {
+        r.game.control(Command::TrackCommandCart { entity: ID, on });
+    }
+    let told = SessionEvent::CommandCartOutput {
+        entity: ID,
+        output: output.clone(),
+    };
+    assert_eq!(carts(&mut r), [told]);
+    let _ = r.remote.sent();
+    let set = |r: &mut Rig, track_output| {
+        r.game.control(Command::SetCommandCart {
+            entity: ID,
+            command: "say hi".into(),
+            track_output,
+        });
+        (r.remote.sent().into_iter())
+            .filter_map(|s| match s {
+                Sent::Packet(p) if p[0] == pl::Serverbound::SetCommandMinecart.id() as u8 => {
+                    Some(p)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // 900 as a VarInt, the command, and whether the output is kept.
+    let packet = |on: u8| [&[56, 0x84, 0x07, 6][..], b"say hi", &[on]].concat();
+    assert_eq!(set(&mut r, true), [packet(1)]);
+    press(&mut r);
+    assert_eq!(carts(&mut r), [open(output.clone(), true)]);
+    let _ = r.remote.sent();
+    r.game.control(Command::TrackCommandCart {
+        entity: ID,
+        on: false,
+    });
+    assert_eq!(set(&mut r, false), [packet(0)]);
+    // (The command is the server's to tell; the output not kept is gone here.)
+    press(&mut r);
+    assert_eq!(carts(&mut r), [open(None, false)]);
+    r.packet(play::Clientbound::RemoveEntities { ids: vec![ID] });
+    r.frame(50);
+    r.frame(50);
+    assert_eq!(
+        carts(&mut r),
+        [SessionEvent::CommandCartGone { entity: ID }]
+    );
 }

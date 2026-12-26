@@ -28,6 +28,7 @@ impl Menu {
                 Screen::Chat(_)
                     | Screen::Dialog
                     | Screen::Book
+                    | Screen::Command
                     | Screen::Advancements
                     | Screen::HudEditor
                     | Screen::GameModeSwitcher(_)
@@ -72,6 +73,7 @@ impl Menu {
         // (A chat screen under the dialogs was put away as they opened.)
         self.dialog_session_over();
         self.book_session_over();
+        self.command_session_over();
         match self.screen {
             Screen::HudEditor => self.hud_editor_gone(),
             Screen::Language => self.language_screen = None,

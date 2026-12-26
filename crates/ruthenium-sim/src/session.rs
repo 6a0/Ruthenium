@@ -299,6 +299,23 @@ pub enum SessionEvent {
         pages: Vec<String>,
         owner: String,
     },
+    /// `LocalPlayer.openMinecartCommandBlock`: a command block minecart was clicked,
+    /// opening `MinecartCommandBlockEditScreen` client-side.
+    OpenCommandCart {
+        entity: i32,
+        cart: crate::entity::CommandCart,
+    },
+    /// The minecart's last output, for its screen as it shows it again
+    /// ([`Session::command_cart_track`]).
+    CommandCartOutput {
+        entity: i32,
+        output: Option<Arc<ruthenium_protocol::nbt::Tag>>,
+    },
+    /// The minecart whose screen opened last is gone, and so its screen
+    /// (`AbstractCommandBlockEditScreen.tick`).
+    CommandCartGone {
+        entity: i32,
+    },
     /// `ClientAdvancements.update` earned a toast (`AdvancementToast`): the advancement's
     /// display.
     AdvancementToast(Arc<crate::advancements::Display>),
@@ -351,6 +368,17 @@ enum Command {
         hand: crate::inventory::Hand,
         pages: Vec<String>,
         title: Option<String>,
+    },
+    /// The button of a command block minecart's screen that keeps its last output.
+    TrackCommandCart {
+        entity: i32,
+        on: bool,
+    },
+    /// `ServerboundSetCommandMinecartPacket`.
+    SetCommandCart {
+        entity: i32,
+        command: String,
+        track_output: bool,
     },
 }
 
@@ -1616,6 +1644,23 @@ impl Session {
             .push_control(Command::EditBook { hand, pages, title });
     }
 
+    /// Whether the command block minecart keeps its last output (`setTrackOutput`):
+    /// this client's alone until the command is set. Switched on, its last output comes
+    /// back ([`SessionEvent::CommandCartOutput`]).
+    pub fn command_cart_track(&self, entity: i32, on: bool) {
+        self.handoff
+            .push_control(Command::TrackCommandCart { entity, on });
+    }
+
+    /// Done on a command block minecart's screen (`onDone`).
+    pub fn set_command_cart(&self, entity: i32, command: String, track_output: bool) {
+        self.handoff.push_control(Command::SetCommandCart {
+            entity,
+            command,
+            track_output,
+        });
+    }
+
     /// Where the pointer is over a screen as the frame ends, in GUI units, on a GUI of
     /// that size; `drag`: it moved this frame with a button held.
     pub fn set_pointer(&self, pointer: Pointer, drag: bool) {
@@ -1745,6 +1790,8 @@ struct Game {
     section_wait: u64,
     section_shown: Arc<std::sync::atomic::AtomicU64>,
     started: Instant,
+    /// The command block minecart whose screen was opened last (it may be shut since).
+    command_cart_open: Option<i32>,
     /// Tests set the millisecond clock by hand.
     manual_ms: Option<i64>,
     /// Until when (ms) the game thread stays busy with a login, handling nothing else.
@@ -2161,6 +2208,7 @@ impl Game {
             seen_code_of_conduct: false,
             waiting_for_code_of_conduct: false,
             play_packets: 0,
+            command_cart_open: None,
             world: None,
             physics,
             tags: BlockTags::new(),
@@ -2416,7 +2464,54 @@ impl Game {
                 }
             }
             Command::EditBook { hand, pages, title } => self.edit_book(hand, pages, title),
+            Command::TrackCommandCart { entity, on } => self.track_command_cart(entity, on),
+            Command::SetCommandCart {
+                entity,
+                command,
+                track_output,
+            } => self.set_command_cart(entity, &command, track_output),
             Command::SeenAdvancements(action) => self.advancements_seen(action),
+        }
+    }
+
+    fn command_cart(&mut self, entity: i32) -> Option<&mut crate::entity::CommandCart> {
+        let e = self.world.as_mut()?.entities.get_mut(entity)?;
+        e.command_cart.as_deref_mut()
+    }
+
+    fn track_command_cart(&mut self, entity: i32, on: bool) {
+        let Some(cart) = self.command_cart(entity) else {
+            return;
+        };
+        cart.track_output = on;
+        if on {
+            let output = cart.last_output.clone();
+            let _ = self
+                .events
+                .send(SessionEvent::CommandCartOutput { entity, output });
+        }
+    }
+
+    /// `AbstractCommandBlockEditScreen.onDone`.
+    fn set_command_cart(&mut self, entity: i32, command: &str, track_output: bool) {
+        if self.phase != Phase::Play {
+            return;
+        }
+        self.connection
+            .send(play::set_command_minecart(entity, command, track_output));
+        if !track_output && let Some(cart) = self.command_cart(entity) {
+            cart.last_output = None;
+        }
+    }
+
+    /// `AbstractCommandBlockEditScreen.tick`: the screen of a minecart that is gone
+    /// closes.
+    fn command_cart_tick(&mut self) {
+        if let Some(entity) = self.command_cart_open
+            && self.command_cart(entity).is_none()
+        {
+            self.command_cart_open = None;
+            let _ = self.events.send(SessionEvent::CommandCartGone { entity });
         }
     }
 
@@ -3971,6 +4066,7 @@ impl Game {
         if self.world.is_some() {
             self.tick_chat_keys();
         }
+        self.command_cart_tick();
         let Some(w) = &mut self.world else {
             return;
         };
@@ -4239,6 +4335,7 @@ impl Game {
             }
             level_events.append(&mut world.level_events);
             let open_book_edit = world.open_book_edit.take();
+            let open_command_cart = world.open_command_cart.take();
             scooped = world.take_click_changes().apply(&mut w.entities);
             // The attacks sent wait for their sounds (the Combo Counter's stronger hits).
             for target in w.game_mode.attacked.drain(..) {
@@ -4256,6 +4353,18 @@ impl Game {
                 let _ = self
                     .events
                     .send(SessionEvent::OpenBookEdit { hand, pages, owner });
+            }
+            if let Some(entity) = open_command_cart
+                && let Some(cart) = w
+                    .entities
+                    .get(entity)
+                    .and_then(|e| e.command_cart.as_deref())
+            {
+                self.command_cart_open = Some(entity);
+                let cart = cart.clone();
+                let _ = self
+                    .events
+                    .send(SessionEvent::OpenCommandCart { entity, cart });
             }
         }
         // The cracks of the block the player is breaking, as the breaking last told

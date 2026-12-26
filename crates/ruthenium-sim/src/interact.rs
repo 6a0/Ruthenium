@@ -183,6 +183,9 @@ pub struct World<'a> {
     /// the client opens `BookEditScreen` (`WritableBookItem.java:17`,
     /// `LocalPlayer.java:673-678`).
     pub open_book_edit: Option<Hand>,
+    /// `LocalPlayer.openMinecartCommandBlock`: a command block minecart was clicked
+    /// this tick, so the client opens its screen.
+    pub open_command_cart: Option<i32>,
 }
 
 /// What clicks changed of the entities clicked on the client (their health, equipment,
@@ -244,6 +247,7 @@ impl<'a> World<'a> {
             uuid: 0,
             click_changes: ClickChanges::default(),
             open_book_edit: None,
+            open_command_cart: None,
         }
     }
 
@@ -933,6 +937,9 @@ impl GameMode {
         .run();
         if state != ClickState::of(e) {
             w.click_changes.0.push((id, state));
+        }
+        if e.command_cart.is_some() && outcome == Outcome::Success {
+            w.open_command_cart = Some(id);
         }
         outcome
     }

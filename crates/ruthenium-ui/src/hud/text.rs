@@ -87,8 +87,8 @@ use ruthenium_sim::hud_text::{
 
 use super::{
     BLACK, ChatHits, ChatInput, ChatPart, ChatPose, ChatShown, ChatStamps, ChatTip, ChatTooltip,
-    EditShown, Heart, HitLine, HudLayout, HudSprites, HudView, ListPing, WHITE, font_of,
-    hsv_to_rgb, text_width, white,
+    EditShown, Heart, HitLine, HudLayout, HudSprites, HudView, ListPing, SuggestDraw, WHITE,
+    font_of, hsv_to_rgb, text_width, white,
 };
 
 /// Room between lines' tops.
@@ -145,6 +145,8 @@ const SUGGEST_GROUND: u32 = 0xD000_0000;
 const SUGGEST_SELECTED: u32 = 0xFFFF_FF00;
 const SUGGEST_OTHER: u32 = 0xFFAA_AAAA;
 const SUGGEST_GHOST: u32 = 0xFF80_8080;
+/// `CommandSuggestions`' top when it isn't anchored to the bottom.
+const SUGGEST_TOP: i32 = 72;
 /// The room a changed message's icon takes.
 const CHAT_ICON: i32 = 9 + 4 + 2;
 /// What the Chat module adds to a message (its stamp, how many times it came) is in
@@ -156,6 +158,41 @@ const LIST_GROUND: u32 = 0x8000_0000;
 const LIST_SLOT: u32 = 0x20FF_FFFF;
 const LIST_SPECTATOR: u32 = 0x90FF_FFFF;
 const LIST_ROWS: i32 = 20;
+
+/// Where `CommandSuggestions` are drawn, and what a screen makes them with.
+pub(super) struct SuggestPlace {
+    /// The edit box's `getScreenX(0)` and `getInnerWidth`, and whether it has a border.
+    pub x: i32,
+    pub inner: i32,
+    pub bordered: bool,
+    /// `suggestionLineLimit` and `fillColor`.
+    pub lines: usize,
+    pub ground: u32,
+    /// Over the bottom of a screen this high (`anchorToBottom`), else under the box.
+    pub bottom: Option<i32>,
+}
+
+/// An edit box's text as it is drawn: places in it are byte offsets.
+pub(super) struct EditLine<'a> {
+    pub value: &'a str,
+    /// Where it is scrolled to (`displayPos`), the caret and the selection's other end.
+    pub display: usize,
+    pub caret: usize,
+    pub anchor: usize,
+    pub caret_on: bool,
+    /// As long as it may be.
+    pub full: bool,
+    pub draft: bool,
+    /// A command's colours, by byte ranges.
+    pub colours: Option<&'a [(usize, usize, u32)]>,
+    pub suggestion: Option<&'a str>,
+    pub colour: u32,
+    /// The text's left and top, the room it has, the box's width and its right edge.
+    pub at: [i32; 2],
+    pub inner: i32,
+    pub width: i32,
+    pub right: i32,
+}
 
 /// Characters with their styles, on one line.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1951,39 +1988,69 @@ impl HudLayout {
         self.tooltip_text(w.sprites, &lines, gap, style, mouse, (v.width, v.height));
     }
 
-    /// `CommandSuggestions.extractRenderState`: the list if it is up, else the usage
-    /// lines above the edit box. Returns where the list was drawn.
+    /// The chat's `CommandSuggestions` over its edit box, and the selected line's
+    /// tooltip. Returns where the list was drawn.
     fn command_suggestions(
         &mut self,
         w: &mut Words<'_, '_>,
         input: &ChatInput,
     ) -> Option<[i32; 4]> {
         let v = w.view;
-        let font = w.font;
-        let value = input.text.as_str();
-        // `EditBox.getScreenX` (at 4) and `getInnerWidth` (the screen less 4).
-        let screen_x = |at: usize| 4 + text_width(font, &value[..at.min(value.len())]);
-        let inner = v.width - 4;
+        let place = SuggestPlace {
+            x: 4,
+            inner: v.width - 4,
+            bordered: false,
+            lines: SUGGEST_LINES,
+            ground: SUGGEST_GROUND,
+            bottom: Some(v.height),
+        };
+        let words = (w.font, w.lang, &mut *w.memory);
+        let list = self.suggestions(words, &place, &input.text, &input.suggest);
+        // (A message tag's tooltip was asked for first.)
+        if let Some(l) = &input.suggest.list
+            && let Some((tip, mx, my)) = &l.tooltip
+            && !matches!(input.tooltip, Some(ChatTooltip::Tag(_)))
+        {
+            let line = w.line(tip);
+            self.suggest_tooltip(w.sprites, &line, (*mx, *my), (v.width, v.height));
+        }
+        list
+    }
+
+    /// `CommandSuggestions.extractRenderState`: the list if it is up, else the usage
+    /// lines. Returns where the list was drawn.
+    pub(super) fn suggestions(
+        &mut self,
+        (font, lang, memory): (&Font, &dyn Lang, &mut HudMemory),
+        place: &SuggestPlace,
+        value: &str,
+        suggest: &SuggestDraw,
+    ) -> Option<[i32; 4]> {
+        let ground = place.ground;
+        let screen_x = |at: usize| place.x + text_width(font, &value[..at.min(value.len())]);
+        let end = screen_x(0) + place.inner;
         // `Mth.clamp` of ints.
         let clamp = |x: i32, lo: i32, hi: i32| if x < lo { lo } else { x.min(hi) };
-        if let Some(l) = &input.suggest.list {
+        if let Some(l) = &suggest.list {
             let widest = l
                 .texts
                 .iter()
                 .map(|t| text_width(font, t))
                 .max()
                 .unwrap_or(0);
-            let x = clamp(screen_x(l.range_start), 0, screen_x(0) + inner - widest);
-            let y = v.height - 12;
-            let shown = l.texts.len().min(SUGGEST_LINES);
-            let (rx, ry) = (x - 1, y - 3 - shown as i32 * SUGGEST_LINE);
+            let shown = l.texts.len().min(place.lines);
             let (rw, rh) = (widest + 1, shown as i32 * SUGGEST_LINE);
+            let border = i32::from(place.bordered);
+            let rx = clamp(screen_x(l.range_start), 0, end - widest) - (1 - border);
+            let ry = match place.bottom {
+                Some(height) => height - 12 - 3 - rh,
+                None => SUGGEST_TOP - border,
+            };
             let previous = l.offset > 0;
             let next = l.texts.len() > l.offset + shown;
             if previous || next {
-                self.over.fill(rx, ry - 1, rx + rw, ry, SUGGEST_GROUND);
-                self.over
-                    .fill(rx, ry + rh, rx + rw, ry + rh + 1, SUGGEST_GROUND);
+                self.over.fill(rx, ry - 1, rx + rw, ry, ground);
+                self.over.fill(rx, ry + rh, rx + rw, ry + rh + 1, ground);
                 for dx in (0..rw).step_by(2) {
                     if previous {
                         self.over.fill(rx + dx, ry - 1, rx + dx + 1, ry, WHITE);
@@ -1996,8 +2063,7 @@ impl HudLayout {
             }
             for i in 0..shown {
                 let top = ry + SUGGEST_LINE * i as i32;
-                self.over
-                    .fill(rx, top, rx + rw, top + SUGGEST_LINE, SUGGEST_GROUND);
+                self.over.fill(rx, top, rx + rw, top + SUGGEST_LINE, ground);
                 let index = i + l.offset;
                 let colour = if index == l.current {
                     SUGGEST_SELECTED
@@ -2008,26 +2074,26 @@ impl HudLayout {
                     self.text(format_args!("{t}"), rx + 1, top + 2, colour, true);
                 }
             }
-            // (A message tag's tooltip was asked for first.)
-            if let Some((tip, mx, my)) = &l.tooltip
-                && !matches!(input.tooltip, Some(ChatTooltip::Tag(_)))
-            {
-                let line = w.line(tip);
-                self.suggest_tooltip(w.sprites, &line, (*mx, *my), (v.width, v.height));
-            }
             return Some([rx, ry, rw, rh]);
         }
         // `extractUsage`.
-        let lines: Vec<Arc<TextLine>> = input.suggest.usage.iter().map(|t| w.line(t)).collect();
+        let lines: Vec<Arc<TextLine>> = suggest
+            .usage
+            .iter()
+            .filter_map(|t| memory.lines(t, Wrap::Single, font, lang).first().cloned())
+            .collect();
         let width = lines.iter().map(|l| l.width).max().unwrap_or(0);
-        let x = match input.suggest.usage_at {
-            Some(at) if !lines.is_empty() => clamp(screen_x(at), 0, screen_x(0) + inner - width),
+        let x = match suggest.usage_at {
+            Some(at) if !lines.is_empty() => clamp(screen_x(at), 0, end - width),
             _ => 0,
         };
         for (i, line) in lines.iter().enumerate() {
-            let y = v.height - 27 - SUGGEST_LINE * i as i32;
+            let y = match place.bottom {
+                Some(height) => height - 27 - SUGGEST_LINE * i as i32,
+                None => SUGGEST_TOP + SUGGEST_LINE * i as i32,
+            };
             self.over
-                .fill(x - 1, y, x + width + 1, y + SUGGEST_LINE, SUGGEST_GROUND);
+                .fill(x - 1, y, x + width + 1, y + SUGGEST_LINE, ground);
             self.plain(line, x, y + 2, WHITE, true);
         }
         None
@@ -2035,7 +2101,7 @@ impl HudLayout {
 
     /// `setTooltipForNextFrame` of one line at the pointer (`DefaultTooltipPositioner`,
     /// `TooltipRenderUtil`).
-    fn suggest_tooltip(
+    pub(super) fn suggest_tooltip(
         &mut self,
         sprites: &HudSprites,
         line: &Arc<TextLine>,
@@ -2054,8 +2120,7 @@ impl HudLayout {
     }
 
     /// The chat screen's `EditBox` (`extractWidgetRenderState`): no border, at 4 and
-    /// 12 above the bottom, as wide as the screen less 4, the text from where it is
-    /// scrolled to, the caret (a bar inside the text, `_` at its end) and the selection.
+    /// 12 above the bottom, as wide as the screen less 4.
     fn edit_box(&mut self, w: &mut Words<'_, '_>, input: &ChatInput) -> EditShown {
         let v = w.view;
         let font = w.font;
@@ -2072,39 +2137,58 @@ impl HudLayout {
             width: box_width,
             top: text_y,
         };
-        let shown = head_by_width(&value[display..], box_width, font);
+        let line = EditLine {
+            value,
+            display,
+            caret: input.caret,
+            anchor: input.anchor,
+            caret_on: input.caret_on,
+            full: value.encode_utf16().count() >= CHAT_INPUT_MAX,
+            draft: input.draft,
+            colours: input.colours.as_deref(),
+            suggestion: input.suggestion.as_deref(),
+            colour: CHAT_INPUT_TEXT,
+            at: [x, text_y],
+            inner: box_width,
+            width: box_width,
+            right: x + box_width,
+        };
+        self.edit_line(font, &line);
+        edit
+    }
+
+    /// An edit box's text (`EditBox.extractWidgetRenderState`) from where it is
+    /// scrolled to, the caret (a bar inside the text, `_` at its end) and the selection.
+    pub(super) fn edit_line(&mut self, font: &Font, e: &EditLine<'_>) {
+        let ([x, text_y], value, display) = (e.at, e.value, e.display);
+        let shown = head_by_width(&value[display..], e.inner, font);
         let shown_end = display + shown.len();
-        let on_screen = (display..=shown_end).contains(&input.caret);
+        let on_screen = (display..=shown_end).contains(&e.caret);
         let mut draw_x = x;
         if !shown.is_empty() {
             let half = if on_screen {
-                &value[display..input.caret]
+                &value[display..e.caret]
             } else {
                 shown
             };
             if !half.is_empty() {
-                self.edit_text(half, display, input, draw_x, text_y, font);
+                self.edit_text(half, display, e, draw_x, font);
             }
             draw_x += text_width(font, half) + 1;
         }
-        let insert = input.caret < value.len() || value.encode_utf16().count() >= CHAT_INPUT_MAX;
+        let insert = e.caret < value.len() || e.full;
         let mut cursor_x = draw_x;
         if !on_screen {
-            cursor_x = if input.caret > display {
-                x + box_width
-            } else {
-                x
-            };
+            cursor_x = if e.caret > display { x + e.width } else { x };
         } else if insert {
             cursor_x -= 1;
             draw_x -= 1;
         }
-        if !shown.is_empty() && on_screen && input.caret < shown_end {
-            let rest = &value[input.caret..shown_end];
-            self.edit_text(rest, input.caret, input, draw_x, text_y, font);
+        if !shown.is_empty() && on_screen && e.caret < shown_end {
+            self.edit_text(&value[e.caret..shown_end], e.caret, e, draw_x, font);
         }
         // The suggestion's grey rest, after the caret at the end.
-        if !insert && let Some(s) = &input.suggestion {
+        if !insert && let Some(s) = e.suggestion {
             self.text(
                 format_args!("{s}"),
                 cursor_x - 1,
@@ -2113,11 +2197,10 @@ impl HudLayout {
                 true,
             );
         }
-        let anchor = input.anchor.clamp(display, shown_end);
-        if anchor != input.caret {
+        let anchor = e.anchor.clamp(display, shown_end);
+        if anchor != e.caret {
             let highlight_x = x + text_width(font, &value[display..anchor]);
-            let right = x + box_width;
-            let (x0, x1) = (cursor_x.min(right), (highlight_x - 1).min(right));
+            let (x0, x1) = (cursor_x.min(e.right), (highlight_x - 1).min(e.right));
             self.over.fill(
                 x0.min(x1),
                 text_y - 1,
@@ -2126,29 +2209,24 @@ impl HudLayout {
                 CHAT_INPUT_SELECTION,
             );
         }
-        if input.caret_on && on_screen {
+        if e.caret_on && on_screen {
             // (The caret is not a draft's: it keeps the box's colour, upright.)
             if insert {
-                self.over.fill(
-                    cursor_x,
-                    text_y - 1,
-                    cursor_x + 1,
-                    text_y + LINE,
-                    CHAT_INPUT_TEXT,
-                );
+                self.over
+                    .fill(cursor_x, text_y - 1, cursor_x + 1, text_y + LINE, e.colour);
             } else {
-                self.text(format_args!("_"), cursor_x, text_y, CHAT_INPUT_TEXT, true);
+                self.text(format_args!("_"), cursor_x, text_y, e.colour, true);
             }
         }
-        edit
     }
 
-    /// Part of the edit box's text, from byte `start` of it: a draft's grey and slanted
+    /// Part of an edit box's text, from byte `start` of it: a draft's grey and slanted
     /// (`ChatScreen.formatChat`'s style over the box's colour), else a command's colours
     /// (`CommandSuggestions.formatChat`), else as it is.
-    fn edit_text(&mut self, s: &str, start: usize, input: &ChatInput, x: i32, y: i32, font: &Font) {
-        if !input.draft
-            && let Some(colours) = &input.colours
+    fn edit_text(&mut self, s: &str, start: usize, e: &EditLine<'_>, x: i32, font: &Font) {
+        let y = e.at[1];
+        if !e.draft
+            && let Some(colours) = e.colours
         {
             let chars = s
                 .char_indices()
@@ -2168,19 +2246,19 @@ impl HudLayout {
                 })
                 .collect();
             let line = TextLine::new(chars, font);
-            self.plain(&Arc::new(line), x, y, CHAT_INPUT_TEXT, true);
+            self.plain(&Arc::new(line), x, y, e.colour, true);
             return;
         }
-        if input.draft {
+        if e.draft {
             let style = Style {
                 color: Some(CHAT_DRAFT),
                 italic: true,
                 ..Style::default()
             };
             let line = TextLine::new(s.chars().map(|c| (c, style)).collect(), font);
-            self.plain(&Arc::new(line), x, y, CHAT_INPUT_TEXT, true);
+            self.plain(&Arc::new(line), x, y, e.colour, true);
         } else {
-            self.text(format_args!("{s}"), x, y, CHAT_INPUT_TEXT, true);
+            self.text(format_args!("{s}"), x, y, e.colour, true);
         }
     }
 }

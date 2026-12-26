@@ -44,6 +44,8 @@ pub(super) enum Back {
     Container,
     /// A handheld book screen (`Menu::books`).
     Book,
+    /// A command block minecart's screen (`Menu::commands`).
+    Command,
     /// The connecting screen: a dialog during the configuration.
     Connecting,
 }
@@ -209,7 +211,7 @@ impl Menu {
                     self.settings.settings.game.menu_background_blur
                 })
             }
-            Screen::Container | Screen::Book => ScreenBackground::Darkened,
+            Screen::Container | Screen::Book | Screen::Command => ScreenBackground::Darkened,
             Screen::Game | Screen::Chat(_) => ScreenBackground::Nothing,
             _ => ScreenBackground::Own,
         }
@@ -276,6 +278,7 @@ impl Menu {
             Screen::Paused => Back::GameMenu,
             Screen::Container => Back::Container,
             Screen::Book => Back::Book,
+            Screen::Command => Back::Command,
             Screen::Form(super::FormKind::Connecting, ..) => Back::Connecting,
             Screen::Chat(_) => Back::Chat,
             _ => Back::World,
@@ -443,6 +446,13 @@ impl Menu {
             Back::Book => {
                 if self.books.screen.is_some() {
                     self.screen = Screen::Book;
+                } else {
+                    self.enter_game();
+                }
+            }
+            Back::Command => {
+                if self.commands.screen.is_some() {
+                    self.screen = Screen::Command;
                 } else {
                     self.enter_game();
                 }
@@ -892,7 +902,7 @@ impl Menu {
         renderer: &mut ruthenium_render::Renderer,
         pixel_size: (u32, u32),
     ) {
-        if !self.dialog_showing() && !self.book_showing() {
+        if !self.dialog_showing() && !self.book_showing() && !self.command_showing() {
             if !self.dialogs.queued.is_empty() {
                 self.dialogs.queued.clear();
             }
@@ -903,7 +913,7 @@ impl Menu {
             return;
         }
         self.dialog_layers_active = true;
-        if !self.dialog_showing() && self.book_showing() {
+        if !self.dialog_showing() {
             let gui = ruthenium_ui::GuiScale::new(
                 pixel_size.0,
                 pixel_size.1,
@@ -911,6 +921,16 @@ impl Menu {
                 self.settings.settings.force_unicode_font,
             );
             let size = [gui.width as i32, gui.height as i32];
+            if self.command_showing() {
+                // (Drawn from the GUI's sprites alone, as the toasts are.)
+                let outcomes = renderer.dialog_frame(DialogKind::Toasts, |frame| {
+                    frame.map_or_else(Vec::new, |mut f| self.command_draw_frame(&mut f, size))
+                });
+                for o in outcomes {
+                    self.command_outcome(o);
+                }
+                return;
+            }
             let outcomes = renderer.dialog_frame(DialogKind::Book, |frame| {
                 let Some(mut f) = frame else {
                     return Vec::new();

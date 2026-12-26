@@ -88,7 +88,7 @@ static LABEL_EDIT_TITLE: LazyLock<Arc<Tag>> =
 static LABEL_FINALIZE_WARNING: LazyLock<Arc<Tag>> =
     LazyLock::new(|| translated_tag("book.finalizeWarning", Vec::new()));
 
-fn translated_tag(key: &str, with: Vec<Tag>) -> Arc<Tag> {
+pub(super) fn translated_tag(key: &str, with: Vec<Tag>) -> Arc<Tag> {
     let mut c = Compound::new();
     c.put("translate", Tag::String(key.into()));
     if !with.is_empty() {
@@ -110,11 +110,11 @@ pub fn book_left(width: i32) -> i32 {
     (width - BOOK_WIDTH) / 2
 }
 
-fn contains([x, y, w, h]: [i32; 4], px: f64, py: f64) -> bool {
+pub(super) fn contains([x, y, w, h]: [i32; 4], px: f64, py: f64) -> bool {
     px >= f64::from(x) && py >= f64::from(y) && px < f64::from(x + w) && py < f64::from(y + h)
 }
 
-fn blink_visible(since: Instant) -> bool {
+pub(super) fn blink_visible(since: Instant) -> bool {
     (since.elapsed().as_millis() / BLINK_MS).is_multiple_of(2)
 }
 
@@ -124,7 +124,7 @@ fn clock_millis() -> i64 {
     START.elapsed().as_millis() as i64
 }
 
-fn byte_at_utf16(s: &str, units: usize) -> usize {
+pub(super) fn byte_at_utf16(s: &str, units: usize) -> usize {
     let mut seen = 0;
     for (i, c) in s.char_indices() {
         if seen >= units {
@@ -135,7 +135,7 @@ fn byte_at_utf16(s: &str, units: usize) -> usize {
     s.len()
 }
 
-fn edit_key_for(k: &UiKey) -> EditKey {
+pub(super) fn edit_key_for(k: &UiKey) -> EditKey {
     use dialog_scancode as s;
     match k.scancode {
         s::BACKSPACE => EditKey::Backspace,

@@ -78,7 +78,7 @@ pub(in crate::hud) struct DialogSprites {
     button: [SpriteInfo; 3],
     warning: [SpriteInfo; 3],
     /// Normal, highlighted (focused).
-    text_field: [SpriteInfo; 2],
+    pub(in crate::hud) text_field: [SpriteInfo; 2],
     /// Plain, highlighted, selected, selected and highlighted.
     checkbox: [SpriteInfo; 4],
     slider: [SpriteInfo; 2],
@@ -429,7 +429,13 @@ fn byte_at(s: &str, units: usize) -> usize {
 
 /// `EditBox.scrollTo`: where the box shows its text from, with the caret at `caret`
 /// (bytes), having shown it from `display`.
-fn scroll_to(display: usize, value: &str, caret: usize, font: &Font, width: i32) -> usize {
+pub(in crate::hud) fn scroll_to(
+    display: usize,
+    value: &str,
+    caret: usize,
+    font: &Font,
+    width: i32,
+) -> usize {
     let mut d = display.min(value.len());
     while !value.is_char_boundary(d) {
         d -= 1;
