@@ -555,7 +555,6 @@ impl HudRecord {
             p.inventory.hand(crate::inventory::Hand::Off),
         ];
         self.held_counts = held.map(|h| held_count(&p.inventory, h, item_tags));
-        self.main_hand_uses = crate::interact::saturation_main_hand_takes_use(p);
         self.attack_strength = p.attack_strength_scale(0.0);
         self.attack_delay = p.attack_strength_delay();
         self.target_alive = target_alive;

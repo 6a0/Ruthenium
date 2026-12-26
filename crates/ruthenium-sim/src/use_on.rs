@@ -209,9 +209,9 @@ fn compass(w: &mut World<'_>, p: &mut LocalPlayer, hand: Hand, hit: &BlockHit) -
     }
     let infinite = p.infinite_materials();
     if infinite || p.hand(hand).count != 1 {
-        let tracking = w.new_stack("minecraft:compass", 1);
+        let mut tracking = w.new_stack("minecraft:compass", 1);
         p.inventory.hand_mut(hand).consume(1, infinite);
-        inventory_add(p, tracking);
+        p.inventory.add_stack(&mut tracking, p.infinite_materials());
     }
     Outcome::Success
 }
@@ -766,14 +766,14 @@ fn potion(w: &mut World<'_>, p: &mut LocalPlayer, hand: Hand, hit: &BlockHit) ->
 /// without materials keeps the stack and gets the new item unless they have one
 /// already; else one of the stack is used and the new item replaces it if it was the
 /// last, or goes into the inventory.
-pub(crate) fn filled_result(p: &mut LocalPlayer, hand: Hand, made: Stack) {
+pub(crate) fn filled_result(p: &mut LocalPlayer, hand: Hand, mut made: Stack) {
     if p.infinite_materials() {
         let has = (0..crate::inventory::SIZE).any(|i| {
             let s = p.inventory.get(i);
             !s.is_empty() && s.same_item_same_components(&made)
         });
         if !has {
-            inventory_add(p, made);
+            p.inventory.add_stack(&mut made, p.infinite_materials());
         }
         return;
     }
@@ -781,52 +781,7 @@ pub(crate) fn filled_result(p: &mut LocalPlayer, hand: Hand, made: Stack) {
     if p.hand(hand).is_empty() {
         p.inventory.set_hand(hand, made);
     } else {
-        inventory_add(p, made);
-    }
-}
-
-/// `Inventory.add` of an undamaged stack: onto stacks of the same item and
-/// components with room (the selected slot first, then the off hand, then the main
-/// slots in order), then into empty main slots, until it is all in. What doesn't fit
-/// would be dropped, which is the server's; a player building without materials
-/// loses it.
-fn inventory_add(p: &mut LocalPlayer, mut stack: Stack) {
-    let selected = usize::try_from(p.inventory.selected).unwrap_or(0).min(8);
-    let max = stack.c.max_stack_size();
-    while stack.count > 0 {
-        let has_room = |s: &Stack| {
-            !s.is_empty()
-                && s.same_item_same_components(&stack)
-                && stackable(s)
-                && s.count < s.c.max_stack_size()
-        };
-        let inv = &p.inventory;
-        let slot = [selected, crate::inventory::SLOT_OFFHAND]
-            .into_iter()
-            .chain(0..36)
-            .find(|&i| has_room(inv.get(i)))
-            .or_else(|| (0..36).find(|&i| inv.get(i).is_empty()));
-        let Some(slot) = slot else {
-            return;
-        };
-        let target = p.inventory.get(slot);
-        let room = if target.is_empty() {
-            max
-        } else {
-            target.c.max_stack_size() - target.count
-        };
-        let moving = stack.count.min(room);
-        if moving <= 0 {
-            return;
-        }
-        if target.is_empty() {
-            let mut placed = stack.copy();
-            placed.count = moving;
-            p.inventory.set(slot, placed);
-        } else if let Some(t) = p.inventory.get_mut(slot) {
-            t.count += moving;
-        }
-        stack.count -= moving;
+        p.inventory.add_stack(&mut made, p.infinite_materials());
     }
 }
 

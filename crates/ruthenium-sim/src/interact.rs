@@ -25,7 +25,7 @@ use ruthenium_protocol::packets::play;
 use crate::blocks::{BlockTags, Blocks};
 use crate::entity::{Entities, PlayerInfos, Touched};
 use crate::inventory::{Hand, Inventory};
-use crate::item::{Class, Stack};
+use crate::item::{Class, Items, Stack};
 use crate::mining;
 use crate::pick::{self, BlockHit, Direction, FluidMode, HitResult};
 use crate::player::{Env, LocalPlayer};
@@ -1080,7 +1080,8 @@ fn stack_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> Outcome {
 /// block or an entity in reach (a block item placed, an animal fed), a bucket's, a
 /// boat's or a bottle's ray, an ender eye at a portal frame, a riptide trident's water
 /// or rain.
-pub fn saturation_main_hand_takes_use(p: &LocalPlayer) -> bool {
+/// (`items` knows who may wear an item; without it, anyone.)
+pub fn saturation_main_hand_takes_use(p: &LocalPlayer, items: Option<&Items>) -> bool {
     let stack = p.hand(Hand::Main);
     if stack.is_empty() || p.game_type() == play::SPECTATOR || p.cooldowns.is_on_cooldown(stack) {
         return false;
@@ -1095,8 +1096,7 @@ pub fn saturation_main_hand_takes_use(p: &LocalPlayer) -> bool {
             if let Some(e) = stack.c.equippable
                 && e.swappable
             {
-                let worn = p.inventory.get(p.inventory.slot_of(e.slot));
-                return !stack.same_item_same_components(worn);
+                return equipment_swap(p, items, stack, e.slot) == Outcome::Success;
             }
             stack.c.blocks_attacks || stack.c.spear.is_some()
         }
@@ -1131,7 +1131,7 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
     let ok = (Outcome::Success, None);
     let consume = (Outcome::Consume, None);
     match stack.c.class {
-        Class::Plain => plain_use(p, hand, &stack),
+        Class::Plain => plain_use(p, w.items, hand, &stack),
         Class::Bow => {
             if !infinite && projectile(&p.inventory, &stack).is_none() {
                 return (Outcome::Fail, None);
@@ -1259,9 +1259,9 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
 
 /// `Item.use` itself (not an override), as `BlockItem.useOn` falls back on it for
 /// a block item that is also eaten.
-pub fn plain_item_use(p: &mut LocalPlayer, hand: Hand) -> Outcome {
+pub fn plain_item_use(p: &mut LocalPlayer, items: Option<&Items>, hand: Hand) -> Outcome {
     let stack = p.hand(hand).clone();
-    let (result, transformed) = plain_use(p, hand, &stack);
+    let (result, transformed) = plain_use(p, items, hand, &stack);
     if let Some(t) = transformed {
         p.inventory.set_hand(hand, t);
     }
@@ -1270,7 +1270,12 @@ pub fn plain_item_use(p: &mut LocalPlayer, hand: Hand) -> Outcome {
 
 /// `Item.use` itself: a consumable, an equippable that swaps, a blocking item or a
 /// kinetic weapon.
-fn plain_use(p: &mut LocalPlayer, hand: Hand, stack: &Stack) -> (Outcome, Option<Stack>) {
+fn plain_use(
+    p: &mut LocalPlayer,
+    items: Option<&Items>,
+    hand: Hand,
+    stack: &Stack,
+) -> (Outcome, Option<Stack>) {
     if let Some(c) = &stack.c.consumable {
         // `Consumable.startConsuming`.
         let can = stack.c.food.is_none_or(|f| p.can_eat(f.can_always_eat));
@@ -1293,7 +1298,10 @@ fn plain_use(p: &mut LocalPlayer, hand: Hand, stack: &Stack) -> (Outcome, Option
     if let Some(e) = stack.c.equippable
         && e.swappable
     {
-        return swap_with_equipment_slot(p, hand, e.slot);
+        return match equipment_swap(p, items, stack, e.slot) {
+            Outcome::Success => swap_with_equipment_slot(p, hand, e.slot),
+            refused => (refused, None),
+        };
     }
     if stack.c.blocks_attacks || stack.c.spear.is_some() {
         p.start_using_item(hand);
@@ -1302,7 +1310,28 @@ fn plain_use(p: &mut LocalPlayer, hand: Hand, stack: &Stack) -> (Outcome, Option
     (Outcome::Pass, None)
 }
 
-/// `Equippable.swapWithEquipmentSlot` (the curse of binding isn't read).
+/// Whether `Equippable.swapWithEquipmentSlot` puts `stack` in `slot`: passed over if a
+/// player may not wear it, refused where what is worn is bound (but in creative) or is
+/// the same.
+fn equipment_swap(
+    p: &LocalPlayer,
+    items: Option<&Items>,
+    stack: &Stack,
+    slot: crate::item::EquipmentSlot,
+) -> Outcome {
+    let player = ruthenium_data::v26_3::registries::EntityType::Player as i32;
+    if !items.is_none_or(|i| i.can_be_equipped_by(stack, player)) {
+        return Outcome::Pass;
+    }
+    let worn = p.inventory.get(p.inventory.slot_of(slot));
+    let bound = !worn.is_empty() && worn.c.prevent_armor_change;
+    if bound && p.game_type() != play::CREATIVE || stack.same_item_same_components(worn) {
+        return Outcome::Fail;
+    }
+    Outcome::Success
+}
+
+/// `Equippable.swapWithEquipmentSlot`, once [`equipment_swap`] has allowed it.
 fn swap_with_equipment_slot(
     p: &mut LocalPlayer,
     hand: Hand,
@@ -1312,9 +1341,6 @@ fn swap_with_equipment_slot(
     let index = p.inventory.slot_of(slot);
     let in_slot = p.inventory.get(index).clone();
     let in_hand = p.hand(hand).clone();
-    if in_hand.same_item_same_components(&in_slot) {
-        return (Outcome::Fail, None);
-    }
     // `copyAndClear`: a copy, and the original emptied.
     if in_hand.count <= 1 {
         let to_hand = if in_slot.is_empty() {
@@ -1336,7 +1362,9 @@ fn swap_with_equipment_slot(
         p.inventory.hand_mut(hand).shrink(1);
     }
     p.inventory.set(index, to_equipment);
-    let _ = p.inventory.add(in_slot.copy());
+    // (One that doesn't fit is dropped, which is the server's to show.)
+    let infinite = p.infinite_materials();
+    p.inventory.add_stack(&mut in_slot.copy(), infinite);
     (Outcome::Success, Some(p.hand(hand).clone()))
 }
 
@@ -1434,12 +1462,12 @@ mod tests {
             return;
         };
         f.player.food = 20;
-        assert!(!takes(&f.player), "nothing held");
+        assert!(!takes(&f.player, Some(f.items())), "nothing held");
         // A bow with nothing to shoot, then with arrows in the other hand.
         f.hold(Hand::Main, "minecraft:bow", 1);
-        assert!(!takes(&f.player));
+        assert!(!takes(&f.player, Some(f.items())));
         f.hold(Hand::Off, "minecraft:arrow", 5);
-        assert!(takes(&f.player));
+        assert!(takes(&f.player, Some(f.items())));
         f.hold(Hand::Off, "minecraft:bread", 5);
         for (item, uses) in [
             ("minecraft:shield", true),
@@ -1455,22 +1483,106 @@ mod tests {
             ("minecraft:wheat_seeds", false),
         ] {
             f.hold(Hand::Main, item, 1);
-            assert_eq!(takes(&f.player), uses, "{item}");
+            assert_eq!(takes(&f.player, Some(f.items())), uses, "{item}");
         }
+        // Not a player's to wear.
+        f.hold(Hand::Main, "minecraft:saddle", 1);
+        assert!(!takes(&f.player, Some(f.items())));
         f.player.food = 10;
         f.hold(Hand::Main, "minecraft:apple", 1);
-        assert!(takes(&f.player));
+        assert!(takes(&f.player, Some(f.items())));
         // A helmet goes on, unless the same one is worn.
         f.hold(Hand::Main, "minecraft:iron_helmet", 1);
-        assert!(takes(&f.player));
+        assert!(takes(&f.player, Some(f.items())));
         let head = f.player.inventory.slot_of(crate::item::EquipmentSlot::Head);
         let worn = f.stack("minecraft:iron_helmet", 1);
         f.player.inventory.set(head, worn);
-        assert!(!takes(&f.player));
+        assert!(!takes(&f.player, Some(f.items())));
         // A spectator uses nothing.
         f.hold(Hand::Main, "minecraft:shield", 1);
         f.player.set_game_type(play::SPECTATOR);
-        assert!(!takes(&f.player));
+        assert!(!takes(&f.player, Some(f.items())));
+    }
+
+    /// How many of an item the player holds in all.
+    fn count_of(f: &Fixture, name: &str) -> i32 {
+        (0..crate::inventory::SIZE)
+            .map(|i| f.player.inventory.get(i))
+            .filter(|s| s.c.name == name)
+            .map(|s| s.count)
+            .sum()
+    }
+
+    /// One of a stack drunk: what it leaves is the server's to hand out
+    /// (`handleExtraItemsCreatedOnUse` does nothing on the client). The last of them
+    /// leaves it in the hand.
+    #[test]
+    fn a_stack_used_leaves_no_remainder_the_server_did_not_give() {
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        f.hold(Hand::Main, "minecraft:honey_bottle", 2);
+        let bottles = f.stack("minecraft:glass_bottle", 5);
+        f.player.inventory.set(20, bottles);
+        let drink = |f: &mut Fixture| {
+            let before = f.player.hand(Hand::Main).copy();
+            f.player.inventory.hand_mut(Hand::Main).consume(1, false);
+            f.player.after_use(Hand::Main, &before);
+        };
+        drink(&mut f);
+        assert_eq!(count_of(&f, "minecraft:honey_bottle"), 1);
+        assert_eq!(count_of(&f, "minecraft:glass_bottle"), 5);
+        drink(&mut f);
+        assert_eq!(f.player.hand(Hand::Main).c.name, "minecraft:glass_bottle");
+        assert_eq!(count_of(&f, "minecraft:glass_bottle"), 6);
+    }
+
+    /// `Equippable.swapWithEquipmentSlot`: what a player may not wear is passed over, a
+    /// worn item that is bound stays (but in creative), and nothing moves.
+    #[test]
+    fn only_what_a_player_may_wear_goes_on_and_bound_armour_stays() {
+        use super::{Outcome, stack_use};
+        use crate::item::EquipmentSlot;
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        for name in [
+            "minecraft:saddle",
+            "minecraft:diamond_horse_armor",
+            "minecraft:white_carpet",
+        ] {
+            f.hold(Hand::Main, name, 1);
+            let before = f.player.inventory.clone();
+            let mut p = std::mem::take(&mut f.player);
+            let mut w = f.world();
+            let result = stack_use(&mut p, &mut w, Hand::Main);
+            drop(w);
+            f.player = p;
+            assert_eq!(result, Outcome::Pass, "{name}");
+            assert_eq!(f.player.inventory, before, "{name}");
+        }
+        let head = f.player.inventory.slot_of(EquipmentSlot::Head);
+        let mut bound = f.stack("minecraft:iron_helmet", 1);
+        std::sync::Arc::make_mut(&mut bound.c).prevent_armor_change = true;
+        let wear = |f: &mut Fixture| {
+            let mut p = std::mem::take(&mut f.player);
+            let mut w = f.world();
+            let result = stack_use(&mut p, &mut w, Hand::Main);
+            drop(w);
+            f.player = p;
+            result
+        };
+        f.player.inventory.set(head, bound);
+        f.hold(Hand::Main, "minecraft:diamond_helmet", 1);
+        assert_eq!(wear(&mut f), Outcome::Fail);
+        assert_eq!(f.player.inventory.get(head).c.name, "minecraft:iron_helmet");
+        assert_eq!(f.player.hand(Hand::Main).c.name, "minecraft:diamond_helmet");
+        f.player.set_game_type(play::CREATIVE);
+        assert_eq!(wear(&mut f), Outcome::Success);
+        assert_eq!(
+            f.player.inventory.get(head).c.name,
+            "minecraft:diamond_helmet"
+        );
     }
 
     /// Hitting a dragon's part sends the attack for the part, by its own id; the part

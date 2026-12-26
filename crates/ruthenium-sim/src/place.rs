@@ -314,7 +314,7 @@ pub fn block_item_use_on_as_placed(
         return plain;
     }
     if stack.c.consumable.is_some() {
-        return crate::interact::plain_item_use(p, hand);
+        return crate::interact::plain_item_use(p, w.items, hand);
     }
     placed
 }

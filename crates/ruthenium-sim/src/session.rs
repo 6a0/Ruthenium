@@ -2866,6 +2866,7 @@ impl Game {
         let reduced_debug_info = self.reduced_debug_info;
         let server_policy = &self.server_policy;
         let item_tags = &self.item_tags;
+        let items = self.physics.as_ref().map(|p| &*p.items);
         // (Frozen while a step runs too, and stepping: the debug screen's "frozen -
         // stepping", DebugEntryTps.java:31-33.)
         let rates = &w.tick_rate_manager;
@@ -3075,6 +3076,7 @@ impl Game {
                 }
                 f.hud
                     .fill(hud, p, hardcore, left_handed, target_alive, item_tags);
+                f.hud.main_hand_uses = interact::saturation_main_hand_takes_use(p, items);
                 f.hud.first_person = camera_type.is_first_person();
                 f.hud.camera_front = camera_type.is_mirrored();
                 f.hud.ping = ping;

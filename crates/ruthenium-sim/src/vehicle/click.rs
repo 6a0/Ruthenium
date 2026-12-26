@@ -259,23 +259,18 @@ impl Click<'_, '_> {
         self.p.inventory.hand_mut(self.hand).consume(1, infinite);
     }
 
-    /// `Mob.usePlayerItem`: one used up, its use remainder in its place.
+    /// `Mob.usePlayerItem`: one used up, its use remainder in the hand if it was the last.
     fn use_player_item(&mut self) {
         let before = self.held().clone();
         self.consume();
         let Some(remainder) = before.c.remainder.clone() else {
             return;
         };
-        // `UseRemainder.convertIntoRemainder`.
+        // `UseRemainder.convertIntoRemainder`; of a stack with some left, the server
+        // hands it out (`handleExtraItemsCreatedOnUse` does nothing on the client).
         let now = self.held();
-        if !self.p.infinite_materials() && now.count < before.count {
-            let made = remainder.copy();
-            if now.is_empty() {
-                self.p.inventory.set_hand(self.hand, made);
-            } else {
-                // Dropped when it doesn't fit: the server's inventory update follows.
-                let _ = self.p.inventory.add(made);
-            }
+        if !self.p.infinite_materials() && now.count < before.count && now.is_empty() {
+            self.p.inventory.set_hand(self.hand, remainder.copy());
         }
     }
 

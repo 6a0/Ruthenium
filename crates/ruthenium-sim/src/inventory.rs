@@ -130,28 +130,6 @@ impl Inventory {
     pub fn set_hand(&mut self, hand: Hand, stack: Stack) {
         *self.hand_mut(hand) = stack;
     }
-
-    /// `Inventory.add` for one stack that doesn't stack with others (the off-hand and
-    /// armour swaps): the first free main slot, the selected one first. Whether it
-    /// fitted.
-    pub fn add(&mut self, stack: Stack) -> bool {
-        if stack.is_empty() {
-            return false;
-        }
-        let selected = self.selected_index();
-        let free = if self.items[selected].is_empty() {
-            Some(selected)
-        } else {
-            self.items.iter().position(Stack::is_empty)
-        };
-        match free {
-            Some(i) => {
-                self.items[i] = stack;
-                true
-            }
-            None => false,
-        }
-    }
 }
 
 impl Inventory {

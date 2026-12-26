@@ -1689,13 +1689,10 @@ impl LocalPlayer {
     pub fn after_use(&mut self, hand: Hand, before: &Stack) {
         if let Some(remainder) = before.c.remainder.clone() {
             let used = self.hand(hand);
-            if !self.infinite_materials() && used.count < before.count {
-                let made = remainder.copy();
-                if used.is_empty() {
-                    self.inventory.set_hand(hand, made);
-                } else if !self.inventory.add(made) {
-                    // Dropped: the server's inventory update follows.
-                }
+            // (Of a stack with some left it is the server's to hand out:
+            // `handleExtraItemsCreatedOnUse` does nothing on the client.)
+            if !self.infinite_materials() && used.count < before.count && used.is_empty() {
+                self.inventory.set_hand(hand, remainder.copy());
             }
         }
         if let Some(cd) = &before.c.use_cooldown {
