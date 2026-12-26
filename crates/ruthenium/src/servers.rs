@@ -41,6 +41,8 @@ enum Icon {
 struct Entry {
     /// The ping's id: a new one per ping, so late answers to an old ping are ignored.
     id: u64,
+    /// Its ping was started (it is when the row first shows and there is room).
+    asked: bool,
     ping: Ping,
     motd: StyledText,
     status: StyledText,
@@ -156,7 +158,7 @@ fn vanilla_list() -> Option<(PathBuf, ServerList)> {
 }
 
 impl Servers {
-    /// Loads the list and pings every server; `look` says whether to look for games on
+    /// Loads the list, whose servers are pinged as their rows show; `look` says whether to look for games on
     /// the local network at once.
     pub fn open(path: Option<PathBuf>, scale: UiScale, fonts: &Fonts, look: bool) -> Servers {
         let list = match &path {
@@ -216,7 +218,7 @@ impl Servers {
         self.dirty = true;
     }
 
-    /// New entries for the list as it is now, each pinged afresh; icons come from the
+    /// New entries for the list as it is now, each to be pinged afresh; icons come from the
     /// saved favicons.
     fn rebuild(&mut self) {
         for e in self.entries.drain(..) {
@@ -238,11 +240,9 @@ impl Servers {
     fn entry_for(&mut self, s: &ServerEntry) -> Entry {
         let id = self.next_id;
         self.next_id += 1;
-        if let Some(p) = &self.pinger {
-            p.ping(id, &s.ip);
-        }
         Entry {
             id,
+            asked: false,
             ping: Ping::Pinging,
             motd: StyledText::literal(
                 &ruthenium_ui::lang::tr("multiplayer.status.pinging", "Pinging..."),
@@ -258,6 +258,25 @@ impl Servers {
         }
     }
 
+    /// Pings the servers whose rows show and that weren't pinged yet, from the top, while
+    /// the pinger has room (`OnlineServerEntry.extractContent` pings a row the first time
+    /// it is drawn). A row scrolled past before its turn is left for when it shows again.
+    fn ping_visible(&mut self) {
+        let Some(pinger) = &self.pinger else { return };
+        for i in self.screen.visible() {
+            let (Some(e), Some(s)) = (self.entries.get_mut(i), self.list.servers.get(i)) else {
+                return;
+            };
+            if e.asked {
+                continue;
+            }
+            if !pinger.ping(e.id, &s.ip) {
+                return;
+            }
+            e.asked = true;
+        }
+    }
+
     pub fn save(&self) {
         if let Some(p) = &self.path
             && let Err(e) = self.list.save(p)
@@ -266,7 +285,7 @@ impl Servers {
         }
     }
 
-    /// Pings every server again (the Refresh button), reloading the file as vanilla does.
+    /// Has every server pinged again (the Refresh button), reloading the file as vanilla does.
     pub fn refresh(&mut self) {
         if let Some(p) = &self.path {
             self.list = ServerList::load(p);
@@ -291,8 +310,10 @@ impl Servers {
         self.dirty = true;
     }
 
-    /// Takes in ping results and games found on the local network.
+    /// Takes in ping results and games found on the local network, and pings the servers
+    /// that came into view.
     pub fn poll(&mut self) {
+        self.ping_visible();
         if let Some(found) = self.detector.as_ref().and_then(LanDetector::take_changed) {
             self.lan = found
                 .into_iter()
@@ -352,6 +373,11 @@ impl Servers {
                 PingEvent::Pong(ms) => {
                     if e.ping != Ping::Incompatible {
                         e.ping = Ping::Latency(ms);
+                    }
+                }
+                PingEvent::NoPong => {
+                    if e.ping != Ping::Incompatible {
+                        e.ping = Ping::Untimed;
                     }
                 }
                 // Whatever the cause, vanilla says this (`ServerStatusPinger.onPingFailed`).
@@ -480,7 +506,7 @@ impl Servers {
         })
     }
 
-    /// Adds a server from Add Server and pings it.
+    /// Adds a server from Add Server, to be pinged when its row shows.
     pub fn add(&mut self, server: ServerEntry) {
         self.list.add_shown(server);
         self.save();
@@ -492,7 +518,7 @@ impl Servers {
         self.dirty = true;
     }
 
-    /// Applies Edit Server to server `i` and pings it again.
+    /// Applies Edit Server to server `i`, to be pinged again.
     pub fn edit(&mut self, i: usize, edited: ServerEntry) {
         let Some(s) = self.list.servers.get_mut(i) else {
             return;
@@ -812,6 +838,54 @@ mod tests {
         // Past the end: nothing.
         s.swap(2, 3);
         assert_eq!(s.list.servers[2].name, "B");
+    }
+
+    /// Of a long list only the servers that show are pinged, a few at a time, the others
+    /// when they are scrolled to.
+    #[test]
+    fn servers_are_pinged_as_their_rows_show() {
+        let fonts = Fonts::new(&ruthenium_ui::modern::WEIGHTS);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.dat");
+        let list = ServerList {
+            servers: (0..100)
+                .map(|i| ServerEntry::new(&format!("S{i}"), "127.0.0.1:1"))
+                .collect(),
+            hidden: Vec::new(),
+        };
+        list.save(&path).unwrap();
+        let mut s = Servers::open(Some(path), UiScale::new(1600, 900), &fonts, false);
+        let asked =
+            |s: &Servers| -> Vec<usize> { (0..100).filter(|&i| s.entries[i].asked).collect() };
+        let poll_until_asked = |s: &mut Servers| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < end
+                && !s
+                    .screen
+                    .visible()
+                    .all(|i| s.entries[i].ping == Ping::Failed)
+            {
+                s.poll();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        assert!(asked(&s).is_empty());
+        poll_until_asked(&mut s);
+        let top: Vec<usize> = s.screen.visible().collect();
+        assert!(top.len() > 5 && top.len() < 20, "{top:?}");
+        assert_eq!(asked(&s), top);
+        // At the end: the last ones too, and none of those between.
+        s.screen.select(Some(99));
+        s.screen.update(10.0);
+        poll_until_asked(&mut s);
+        let end: Vec<usize> = s.screen.visible().collect();
+        assert_eq!(end.last(), Some(&99));
+        assert_eq!(asked(&s), [top, end].concat());
+        // Refreshed: those that show are pinged again.
+        s.refresh();
+        assert!(asked(&s).is_empty());
+        poll_until_asked(&mut s);
+        assert!(s.entries[99].asked && !s.entries[0].asked);
     }
 
     /// A window that changes size (or moves to a screen of another scale) after the

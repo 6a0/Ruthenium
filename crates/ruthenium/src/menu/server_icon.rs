@@ -167,7 +167,8 @@ impl ServerIcon {
                     Some(rgba) => State::Found(rgba),
                     None => match Pinger::new() {
                         Ok(p) => {
-                            p.ping(0, address);
+                            // (Its only ping: there is room.)
+                            let _ = p.ping(0, address);
                             State::Pinging(p)
                         }
                         Err(e) => {
@@ -187,7 +188,7 @@ impl ServerIcon {
                                 .and_then(crate::servers::decode_icon)
                                 .map_or(State::None, State::Found),
                         ),
-                        PingEvent::Pong(_) => continue,
+                        PingEvent::Pong(_) | PingEvent::NoPong => continue,
                         PingEvent::Failed(e) => {
                             eprintln!("[ruthenium] can't ping {address} for its icon: {e}");
                             Some(State::None)
