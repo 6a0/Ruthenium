@@ -77,6 +77,8 @@ pub(crate) enum Kind {
     /// `LlamaSpitRenderer` and `ShulkerBulletRenderer`: turned as the entity is.
     LlamaSpit,
     ShulkerBullet,
+    /// `LeashKnotRenderer`.
+    LeashKnot,
     /// `ArmorStandRenderer`: its flags, and how its six parts are turned ([`Stand::poses`]).
     ArmorStand {
         flags: Option<u8>,
@@ -624,6 +626,7 @@ impl Kind {
             "wind_charge" | "breeze_wind_charge" => Some(Kind::WindCharge),
             "llama_spit" => Some(Kind::LlamaSpit),
             "shulker_bullet" => Some(Kind::ShulkerBullet),
+            "leash_knot" => Some(Kind::LeashKnot),
             "armor_stand" => Some(Kind::ArmorStand {
                 flags: d.field("ArmorStand.DATA_CLIENT_FLAGS"),
                 poses: [
@@ -769,6 +772,8 @@ pub enum Look {
     /// its age).
     LlamaSpit,
     ShulkerBullet,
+    /// The knot of the leashes on a fence.
+    LeashKnot,
     /// An armour stand. (Shared, not copied, each time a frame takes it.)
     ArmorStand(Arc<Stand>),
     /// A fishing bobber: its casting player's entity id, the entity it hooked, and
@@ -862,6 +867,7 @@ impl Look {
             Kind::WindCharge => Look::WindCharge,
             Kind::LlamaSpit => Look::LlamaSpit,
             Kind::ShulkerBullet => Look::ShulkerBullet,
+            Kind::LeashKnot => Look::LeashKnot,
             Kind::ArmorStand { .. } => Look::ArmorStand(Arc::default()),
             Kind::FishingHook { .. } => Look::FishingHook {
                 owner: p.data,

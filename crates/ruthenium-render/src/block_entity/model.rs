@@ -51,6 +51,8 @@ pub enum Model {
     /// Llama spit and a shulker bullet (`LlamaSpitModel`, `ShulkerBulletModel`).
     LlamaSpit,
     ShulkerBullet,
+    /// The knot of the leashes on a fence (`LeashKnotModel`).
+    LeashKnot,
     /// An experience orb: one square turned to the camera, with one of the eleven
     /// pictures of its sheet (0 to 10).
     Orb(u8),
@@ -78,7 +80,7 @@ pub enum Model {
 pub const ORBS: u8 = 11;
 
 impl Model {
-    pub const ALL: [Model; 58] = [
+    pub const ALL: [Model; 59] = [
         Model::Chest,
         Model::ChestLeft,
         Model::ChestRight,
@@ -185,6 +187,7 @@ impl Model {
         Model::Elytra { baby: true },
         Model::FishingHook,
         Model::EndCube,
+        Model::LeashKnot,
     ];
 
     /// The game's model layer.
@@ -215,6 +218,7 @@ impl Model {
             Model::WindCharge => "minecraft:wind_charge#main",
             Model::LlamaSpit => "minecraft:llama_spit#main",
             Model::ShulkerBullet => "minecraft:shulker_bullet#main",
+            Model::LeashKnot => "minecraft:leash_knot#main",
             // (Made here: see [`Model::made`].)
             Model::Orb(_) => "ruthenium:experience_orb#main",
             Model::ArmorStand { small: false } => "minecraft:armor_stand#main",
@@ -415,6 +419,7 @@ impl Model {
             Model::Elytra { baby: true } => 55,
             Model::FishingHook => 56,
             Model::EndCube => 57,
+            Model::LeashKnot => 58,
             _ => unreachable!("every model is in Model::ALL"),
         }
     }

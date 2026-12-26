@@ -124,5 +124,6 @@ pub(super) fn own_record(
         avatar,
         name,
         outline,
+        leash: None,
     }
 }

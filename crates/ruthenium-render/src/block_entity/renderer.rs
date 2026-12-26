@@ -64,6 +64,7 @@ mod display_block;
 mod entities;
 mod flames;
 mod gui_entity;
+mod leashes;
 pub mod lightning;
 mod maps;
 mod mob_anims;
@@ -5598,6 +5599,7 @@ impl BlockEntityRenderer {
             } else {
                 self.mob_textures_waiting.remove(&path)
             };
+            let image = image.or_else(|| (path == leashes::PLAIN).then(leashes::plain_picture));
             let image = image.or_else(|| {
                 let resources = self.resources.as_ref()?;
                 entity_picture(resources, &path, self.gpu.caps().max_image_dimension_2d)

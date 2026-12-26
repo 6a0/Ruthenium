@@ -260,7 +260,7 @@ impl Game {
             baby: e.baby,
             age: e.tick_count + 1,
             size: [e.size.width, e.size.height],
-            eye_height: e.info().eye_height,
+            eye_height: e.eye_height(),
             flags: e.shared_flags,
             vehicle: e.vehicle,
             look: e.look.clone(),
@@ -268,6 +268,7 @@ impl Game {
             avatar: None,
             name: None,
             outline: None,
+            leash: None,
         };
         if let Some((feet, eye_height)) = target {
             self.particles

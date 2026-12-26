@@ -19,6 +19,7 @@ use ruthenium_sim::scene::EntityRecord;
 use super::display_block::display_light;
 #[cfg(test)]
 use super::display_block::display_models;
+use super::leashes::{Holder, Leashes};
 use super::moving_blocks::{BlockLook, MovingBlock};
 use super::*;
 use crate::block_entity::model::{Moved, ORBS};
@@ -129,6 +130,7 @@ fn in_reach(e: &EntityRecord, look: Option<&Look>, away: f64, view_scale: f64) -
         Some(Look::EndCrystal { beam: Some(_), .. }) => true,
         Some(Look::FishingHook { .. }) => away < 4096.0,
         Some(Look::ShulkerBullet) => away < 16384.0,
+        Some(Look::LeashKnot) => away < 1024.0,
         Some(Look::ItemFrame { .. }) => within(16.0 * 64.0 * view_scale),
         Some(Look::Painting { width, height, .. }) => {
             let size = (f64::from(*width) + f64::from(*height) + 0.0625) / 3.0;
@@ -1357,7 +1359,15 @@ impl BlockEntityRenderer {
                     (low[1] + size[1] + grow - vb[1]) as f32,
                     (low[2] + size[2] + grow - vb[2]) as f32,
                 ];
-                if !view.sees(min, max) {
+                // (What is out of view itself may hang from one in it.)
+                let leash_in_view = || {
+                    let holder = Holder::of(e.leash.as_deref()?, frame, seen)?;
+                    let from = |c: [f64; 3]| std::array::from_fn(|i| (c[i] - vb[i]) as f32);
+                    let low: [f64; 3] = std::array::from_fn(|i| low[i] - grow);
+                    let high = std::array::from_fn(|i| low[i] + size[i] + 2.0 * grow);
+                    Some(holder.in_view(low, high, |min, max| view.sees(from(min), from(max))))
+                };
+                if !view.sees(min, max) && !leash_in_view().unwrap_or(false) {
                     continue;
                 }
             }
@@ -1460,6 +1470,19 @@ impl BlockEntityRenderer {
                 }
                 flames.add(from, e.size, sky, &mut self.lit_quads[LIT_CUTOUT]);
                 self.active_block_animated |= flames.anims;
+            }
+            if let Some(leash) = e.leash.as_deref()
+                && let Some(holder) = Holder::of(leash, frame, seen)
+                && let Some(plain) = self.mob_texture(leashes::PLAIN, textures)
+            {
+                let leashes = Leashes::of(e, leash, &holder, (here, motion), frame, seen);
+                let held = (probes.probe(leashes.holder_eyes))
+                    .map_or((0, 15), |p| (p.block_light, p.sky_light));
+                let lights = [
+                    (if leashes::shines(e) { 15 } else { block }, sky),
+                    (if leashes.holder_bright { 15 } else { held.0 }, held.1),
+                ];
+                leashes.add(camera, lights, plain, &mut self.lit_quads[LIT_CUTOUT]);
             }
             let base = Affine::IDENTITY.translate(from);
             let age = e.age as f32 + partial;
@@ -1778,6 +1801,19 @@ impl BlockEntityRenderer {
                 }
                 Look::ShulkerBullet => {
                     self.add_shulker_bullet(base, age, turned(e, motion), light, textures);
+                }
+                // (`LeashKnotRenderer.submit`.)
+                Look::LeashKnot => {
+                    let Some(texture) = usable(self, leashes::KNOT) else {
+                        continue;
+                    };
+                    self.add_model(
+                        Model::LeashKnot,
+                        base.scale([-1.0, -1.0, 1.0]),
+                        (CUTOUT, texture, WHITE, Glint::None),
+                        light,
+                        |_, _| true,
+                    );
                 }
                 Look::ArmorStand(s) => {
                     let s: &Stand = s;
@@ -3407,6 +3443,7 @@ pub(super) mod tests {
             avatar: None,
             name: None,
             outline: None,
+            leash: None,
         }
     }
 

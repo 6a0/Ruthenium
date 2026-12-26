@@ -790,6 +790,8 @@ pub struct EntityRecord {
     pub name: Option<crate::scoreboard::NameRecord>,
     /// The colour of its Glowing outline (`0xRRGGBB`), if it has one.
     pub outline: Option<u32>,
+    /// The leash someone has it on.
+    pub leash: Option<Box<crate::entity::leash::LeashRecord>>,
 }
 
 impl EntityRecord {
@@ -1656,6 +1658,7 @@ mod tests {
             avatar: None,
             name: None,
             outline: None,
+            leash: None,
         }
     }
 

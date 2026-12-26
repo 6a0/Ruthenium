@@ -1091,7 +1091,7 @@ impl Entity {
         let height = (if self.removed {
             0.009999999776482582
         } else {
-            self.body_anchor(driver, game_time, scale)
+            self.body_anchor(driver, game_time, 0.0, scale)
         }) as f32;
         if self.passengers.len() > 1 && !driver {
             offset = -0.7;
@@ -1102,8 +1102,14 @@ impl Entity {
         )
     }
 
-    /// `getBodyAnchorAnimationYOffset` at the tick (no partial tick).
-    fn body_anchor(&self, is_front: bool, game_time: i64, scale: f32) -> f64 {
+    /// `getBodyAnchorAnimationYOffset`.
+    pub(crate) fn body_anchor(
+        &self,
+        is_front: bool,
+        game_time: i64,
+        partial: f32,
+        scale: f32,
+    ) -> f64 {
         let age_sit_offset = if self.baby { 0.09375 } else { 0.375 };
         let mut base = f64::from(self.size.height) - age_sit_offset;
         let sitting_difference = scale * 1.43;
@@ -1121,7 +1127,11 @@ impl Entity {
                     if is_front { 0.6f32 } else { 0.35 },
                 )
             };
-            let pose_time = mth_clamp(self.pose_time(game_time) as f32 + 0.0, 0.0, duration as f32);
+            let pose_time = mth_clamp(
+                self.pose_time(game_time) as f32 + partial,
+                0.0,
+                duration as f32,
+            );
             let first = pose_time < half as f32;
             let part = if first {
                 pose_time / half as f32

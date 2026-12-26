@@ -50,6 +50,7 @@ use crate::vehicle::{Body, Controller, RideKind};
 pub(crate) mod click;
 pub use click::CommandCart;
 mod fishing_hook;
+pub mod leash;
 pub mod lightning;
 pub mod look;
 pub mod mob;
@@ -321,8 +322,11 @@ pub struct TypeInfo {
     attached_to_field: Option<u8>,
     /// `blocksBuilding`: whether it stops blocks being placed where it is.
     pub blocks_building: BlocksBuilding,
-    /// The default size's eye height.
+    /// The default size's eye height, and a young one's if its size says so.
     pub(crate) eye_height: f32,
+    baby_eyes: Option<f32>,
+    /// Where a leash is tied to it.
+    tie: leash::Tie,
     /// Where its passengers sit (the n-th at the n-th point, the last for more),
     /// unrotated.
     pub(crate) passenger_points: Vec<[f64; 3]>,
@@ -592,6 +596,8 @@ impl EntityTypes {
                     BlocksBuilding::No
                 },
                 eye_height: d.eye_height,
+                baby_eyes: leash::baby_eyes(&d.key),
+                tie: leash::Tie::of(d),
                 passenger_points: if d.passenger_points.is_empty() {
                     vec![[0.0, f64::from(d.height), 0.0]]
                 } else {
@@ -1315,12 +1321,26 @@ impl Entity {
         &self.info
     }
 
-    /// `getEyeHeight`: an avatar's by its pose and scale, another's its type's.
+    /// `getEyeHeight`: an avatar's by its pose and scale, another's its type's, as high
+    /// in its box as in the type's.
     pub(crate) fn eye_height(&self) -> f32 {
-        if self.avatar.is_none() {
-            return self.info.eye_height;
-        }
         let scale = self.scale.value() as f32;
+        if self.avatar.is_none() {
+            let t = &self.info;
+            return if t.living && self.pose == pose::SLEEPING {
+                0.2
+            } else if t.ride == RideKind::Camel && self.pose == pose::SITTING {
+                (if self.baby { 0.41 } else { 0.845 }) * scale
+            } else if self.baby
+                && let Some(eyes) = t.baby_eyes
+            {
+                eyes * scale
+            } else if t.size.height > 0.0 {
+                t.eye_height * self.size.height / t.size.height
+            } else {
+                t.eye_height
+            };
+        }
         match self.pose {
             pose::SLEEPING => 0.2,
             pose::FALL_FLYING | pose::SWIMMING | pose::SPIN_ATTACK => 0.4 * scale,
@@ -1672,6 +1692,13 @@ impl Entity {
             self.sync_hanging_pos();
             return;
         }
+        let p = if matches!(self.look, Some(look::Look::LeashKnot)) {
+            // `LeashFenceKnotEntity.recalculateBoundingBox`: about the fence's post.
+            let [x, y, z] = p.map(f64::floor);
+            [x + 0.5, y + 0.375, z + 0.5]
+        } else {
+            p
+        };
         self.position = p;
         self.bounding_box = self.size.bounding_box(p);
         if self.info.wind_charge {
@@ -2509,6 +2536,11 @@ impl Entities {
 
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty()
+    }
+
+    /// The level's time as of the last tick.
+    pub(crate) fn game_time(&self) -> i64 {
+        self.game_time
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Entity> {

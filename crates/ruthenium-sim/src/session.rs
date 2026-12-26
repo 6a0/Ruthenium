@@ -58,6 +58,7 @@ use crate::biome::Climate;
 use crate::blocks::{BlockTags, Blocks};
 use crate::clock::{self, TickClock};
 use crate::effect::Effect;
+use crate::entity::leash::find_holders;
 use crate::entity::{Entities, EntityTypes, Local as LocalInfo, PlayerInfos, Teams, TickContext};
 use crate::environment::{Clocks, Environment, LocalRegistries};
 use crate::first_person::{self, Destruction};
@@ -3280,7 +3281,7 @@ impl Game {
                             baby: e.baby,
                             age: e.tick_count,
                             size: [e.size.width, e.size.height],
-                            eye_height: e.info().eye_height,
+                            eye_height: e.eye_height(),
                             flags: e.shown_flags(),
                             vehicle: e.vehicle,
                             look: e.look_for_frame(|[x, y, z]| w.level.block(x, y, z)),
@@ -3301,8 +3302,10 @@ impl Game {
                                 hud_hidden,
                             ),
                             outline,
+                            leash: e.leash_record(w.entities.game_time()),
                         });
                     }
+                    find_holders(&mut list);
                     riders_of(p.entity_id, &list, &mut self.entities_riders);
                     self.entities_snapshot = Arc::new(list);
                     self.entities_dropped_snapshot = dropped;

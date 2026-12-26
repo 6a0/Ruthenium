@@ -277,6 +277,7 @@ mod tests {
             avatar: None,
             name: None,
             outline: None,
+            leash: None,
         }
     }
 
