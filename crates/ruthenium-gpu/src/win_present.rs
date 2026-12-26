@@ -1104,6 +1104,7 @@ struct WinDxgi {
     extent: vk::Extent2D,
     generation: u32,
     latency_set_for_vsync: Option<bool>,
+    just_resized: bool,
     d3d: D3d11Core,
 }
 
@@ -1206,6 +1207,7 @@ impl WinDxgi {
             },
             generation,
             latency_set_for_vsync: None,
+            just_resized: true,
             d3d,
         };
         dxgi.fetch_backbuffer()?;
@@ -1316,6 +1318,7 @@ impl WinDxgi {
         self.configure_latency(policy, frames_ahead);
         self.allocate_staging(pixel_size, want_readable)?;
         self.generation = generation;
+        self.just_resized = true;
         Ok(())
     }
 
@@ -1365,7 +1368,13 @@ impl WinDxgi {
             return WinPresentResult::Lost;
         };
         slot.shared.last_vk_frame = vk_frame;
+        let post_resize = std::mem::take(&mut self.just_resized);
         let (sync_interval, flags) = match (policy, tearing && self.d3d.tearing_supported) {
+            // On the first frame after creation or `ResizeBuffers`, submit tear-free mailbox
+            // (`Present(0, 0)`) even under VSync so DWM immediately replaces any queued
+            // pre-resize frame and latches the new size on the earliest VBlank instead of
+            // displaying the old size for an extra refresh.
+            (PresentPolicy::VSync, _) if post_resize => (0, DXGI_PRESENT(0)),
             (PresentPolicy::VSync, _) => (1, DXGI_PRESENT(0)),
             (PresentPolicy::NoVSync, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (PresentPolicy::NoVSync, false) => (0, DXGI_PRESENT(0)),
