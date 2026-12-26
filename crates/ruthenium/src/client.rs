@@ -1715,6 +1715,7 @@ fn run_inner(
         policy(applied.vsync),
         window.win32_hwnd(),
         opts.present_backend,
+        applied.fullscreen,
         cache_dir.as_deref(),
     )
     .map_err(|e| crate::cannot_draw::CannotDraw::gpu(Box::new(e)))?;
@@ -2473,6 +2474,7 @@ fn run_inner(
                 _ => {
                     fullscreen_pending = None;
                     applied.fullscreen = on;
+                    renderer.frames_mut().set_fullscreen(on);
                     menu.set_fullscreen(on);
                 }
             }
@@ -2519,6 +2521,7 @@ fn run_inner(
                 }
                 if wanted.fullscreen != applied.fullscreen {
                     window.set_fullscreen(wanted.fullscreen);
+                    renderer.frames_mut().set_fullscreen(wanted.fullscreen);
                     fullscreen_pending = Some((wanted.fullscreen, Instant::now()));
                 }
                 if wanted.frame_stats != applied.frame_stats {

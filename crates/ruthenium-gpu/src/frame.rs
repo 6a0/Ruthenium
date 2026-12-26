@@ -138,15 +138,48 @@ impl Handover {
         }
     }
 
-    /// Driver- and backend-aware default handover: on Windows Intel flip-model backends
-    /// (`Composition`, `Dxgi`) there is no hidden GDI Blt copy, so `BeforeEnd(300 µs)` is
-    /// used immediately; on Windows Intel `Vulkan` WSI it starts in `BeforeEnd(300 µs)`
-    /// under [`AdaptiveHandover`] supervision.
+    /// Driver- and backend-aware default handover:
+    /// - RADV uses `BeforeEnd(100 µs)`.
+    /// - Windows Intel uses `BeforeEnd(300 µs)` on zero-copy backends (`Vulkan` fullscreen
+    ///   `Hardware: Legacy Flip` under [`AdaptiveHandover`], and `Composition`).
+    /// - Windows Intel `Dxgi` uses `AfterEnd`: draining Vulkan between frames lets D3D11
+    ///   `CopyResource` + `Present` run immediately on the empty GPU without 2-frame display
+    ///   bunching and without a per-frame `D3D11 -> Vulkan` cross-API semaphore round-trip.
     pub fn for_driver_and_backend(driver: vk::DriverId, backend: PresentBackend) -> Handover {
         match (driver, backend) {
             (vk::DriverId::MESA_RADV, _) => Handover::BeforeEnd(RADV_AHEAD),
-            (vk::DriverId::INTEL_PROPRIETARY_WINDOWS, _) => Handover::BeforeEnd(INTEL_WIN_AHEAD),
+            (
+                vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+                PresentBackend::Vulkan | PresentBackend::Composition,
+            ) => Handover::BeforeEnd(INTEL_WIN_AHEAD),
             _ => Handover::AfterEnd,
+        }
+    }
+}
+
+/// Whether Windows [`FrameLoop`] should use a D3D11/DXGI flip-model presenter rather than
+/// native Vulkan WSI (`VkSwapchainKHR`).
+///
+/// Under [`PresentBackendChoice::Auto`]:
+/// - **Fullscreen** uses native Vulkan WSI (`Hardware: Legacy Flip` / `Independent Flip`,
+///   zero copy, tearing, 43 µs handover gap, 1,775 FPS / 1.02 ms on Intel N100).
+/// - **Windowed / maximised** on non-NVIDIA Windows (Intel/AMD, where Vulkan WSI falls back
+///   to 60 Hz DWM `Composed: Copy with GPU GDI`) uses `WinDxgi` (`Hardware Composed:
+///   Independent Flip` with `ALLOW_TEARING`). NVIDIA's Windows driver already layers
+///   windowed Vulkan onto zero-copy DXGI flip model natively.
+/// - Explicit `--present-backend dxgi | comp | vulkan` always overrides `Auto`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn use_windows_presenter(
+    choice: PresentBackendChoice,
+    driver: vk::DriverId,
+    fullscreen: bool,
+    vulkan_only_overrides: bool,
+) -> bool {
+    match choice {
+        PresentBackendChoice::Vulkan => false,
+        PresentBackendChoice::Composition | PresentBackendChoice::Dxgi => true,
+        PresentBackendChoice::Auto => {
+            !fullscreen && !vulkan_only_overrides && driver != vk::DriverId::NVIDIA_PROPRIETARY
         }
     }
 }
@@ -762,6 +795,7 @@ pub struct FrameLoop {
     #[cfg_attr(not(windows), allow(dead_code))]
     window_hwnd: Option<isize>,
     backend_choice: PresentBackendChoice,
+    fullscreen: bool,
     #[cfg(windows)]
     pending_win_wait: Option<(vk::Semaphore, u64)>,
     /// Pending inline present-mode switch via `VkSwapchainPresentModeInfoKHR`.
@@ -881,18 +915,27 @@ impl FrameLoop {
         pixel_size: (u32, u32),
         policy: PresentPolicy,
     ) -> Result<FrameLoop, Error> {
-        Self::new_with_window(gpu, pixel_size, policy, None, PresentBackendChoice::Auto)
+        Self::new_with_window(
+            gpu,
+            pixel_size,
+            policy,
+            None,
+            PresentBackendChoice::Auto,
+            false,
+        )
     }
 
-    /// Creates a frame loop targeting a window with an optional native Win32 `HWND` and
-    /// requested presentation backend (`Auto` prefers DXGI flip-discard, then Win11
-    /// Composition, then Vulkan WSI).
+    /// Creates a frame loop targeting a window with an optional native Win32 `HWND`,
+    /// requested presentation backend (`Auto` uses native Vulkan WSI in fullscreen and DXGI
+    /// flip-discard in windowed/maximised mode on non-NVIDIA Windows), and initial
+    /// fullscreen state.
     pub fn new_with_window(
         gpu: Arc<Gpu>,
         pixel_size: (u32, u32),
         policy: PresentPolicy,
         window_hwnd: Option<isize>,
         backend_choice: PresentBackendChoice,
+        fullscreen: bool,
     ) -> Result<FrameLoop, Error> {
         let d = &gpu.device;
         let mut type_info = vk::SemaphoreTypeCreateInfo::default()
@@ -939,6 +982,7 @@ impl FrameLoop {
             presenter: SurfacePresenter::None,
             window_hwnd,
             backend_choice,
+            fullscreen,
             #[cfg(windows)]
             pending_win_wait: None,
             pending_present_mode: None,
@@ -1349,6 +1393,32 @@ impl FrameLoop {
         if pixel_size != self.pixel_size {
             self.pixel_size = pixel_size;
             self.stale = true;
+        }
+    }
+
+    /// Updates whether the window is fullscreen. Under Windows `PresentBackendChoice::Auto`,
+    /// toggling between windowed/maximised (`WinDxgi` Independent Flip) and fullscreen
+    /// (zero-copy `Vulkan` WSI `Hardware: Legacy Flip`) marks the presenter stale so the next
+    /// [`Self::prepare`] switches cleanly.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        if fullscreen == self.fullscreen {
+            return;
+        }
+        self.fullscreen = fullscreen;
+        #[cfg(windows)]
+        if self.backend_choice == PresentBackendChoice::Auto && self.window_hwnd.is_some() {
+            let want_win = use_windows_presenter(
+                self.backend_choice,
+                self.gpu.caps().driver_id,
+                self.fullscreen,
+                self.gpu.pretend_srgb != PretendSrgb::Never
+                    || self.present_mode_override.is_some()
+                    || self.min_images.is_some(),
+            );
+            let is_win = matches!(self.presenter, SurfacePresenter::Windows(_));
+            if want_win != is_win {
+                self.stale = true;
+            }
         }
     }
 
@@ -3006,6 +3076,48 @@ impl FrameLoop {
         self.counters.retired_peak = self.counters.retired_peak.max(self.retired.len() as u32);
     }
 
+    /// Synchronously waits for GPU idle and destroys any live or retired Vulkan swapchain
+    /// (and its pending present fences) so a Windows DXGI/Composition presenter can attach
+    /// cleanly to the same `HWND` (e.g. when toggling fullscreen -> windowed).
+    #[cfg(windows)]
+    fn destroy_vulkan_swapchains_now(&mut self) {
+        if !matches!(self.presenter, SurfacePresenter::Vulkan(_)) && self.retired.is_empty() {
+            return;
+        }
+        let d = &self.gpu.device;
+        // SAFETY: waits for device idle before destroying swapchains and waiting/returning
+        // their present fences (identical lifecycle to `FrameLoop::drop`).
+        unsafe {
+            let _ = d.device_wait_idle();
+            let out: Vec<vk::Fence> = self
+                .presents
+                .drain(..)
+                .map(|p| p.fence)
+                .filter(|f| !f.is_null())
+                .collect();
+            if !out.is_empty() {
+                if d.wait_for_fences(&out, true, DROP_PRESENT_WAIT.as_nanos() as u64)
+                    .is_ok()
+                    && d.reset_fences(&out).is_ok()
+                {
+                    self.fences.extend(out);
+                } else {
+                    self.stuck_fences.extend(out);
+                }
+            }
+            for mut r in self.retired.drain(..) {
+                r.swapchain.destroy(&self.gpu);
+                self.counters.swapchains_destroyed += 1;
+            }
+            if let SurfacePresenter::Vulkan(mut sc) =
+                std::mem::replace(&mut self.presenter, SurfacePresenter::None)
+            {
+                sc.destroy(&self.gpu);
+                self.counters.swapchains_destroyed += 1;
+            }
+        }
+    }
+
     fn reset_handover_for_backend(&mut self, backend: PresentBackend) {
         self.last_gpu_end = (0, None);
         if self.handover_locked {
@@ -3021,12 +3133,16 @@ impl FrameLoop {
 
         #[cfg(windows)]
         {
-            let force_vulkan = self.backend_choice == PresentBackendChoice::Vulkan
-                || (self.backend_choice == PresentBackendChoice::Auto
-                    && (self.gpu.pretend_srgb != PretendSrgb::Never
-                        || self.present_mode_override.is_some()
-                        || self.min_images.is_some()));
-            if !force_vulkan && let Some(hwnd) = self.window_hwnd {
+            let vulkan_only_overrides = self.gpu.pretend_srgb != PretendSrgb::Never
+                || self.present_mode_override.is_some()
+                || self.min_images.is_some();
+            let want_win = use_windows_presenter(
+                self.backend_choice,
+                self.gpu.caps().driver_id,
+                self.fullscreen,
+                vulkan_only_overrides,
+            );
+            if want_win && let Some(hwnd) = self.window_hwnd {
                 if self.pixel_size.0 == 0 || self.pixel_size.1 == 0 {
                     if self.drawn_frame > 0 {
                         let _ = self.wait_timeline(self.drawn_frame);
@@ -3057,11 +3173,12 @@ impl FrameLoop {
                     }
                 }
                 if !resized_existing {
-                    if let SurfacePresenter::Vulkan(sc) =
-                        std::mem::replace(&mut self.presenter, SurfacePresenter::None)
-                    {
-                        self.retire_vulkan_swapchain(*sc);
-                    }
+                    // Detach any live or retired VkSwapchainKHR from `hwnd` before
+                    // `CreateSwapChainForHwnd` attaches a DXGI swapchain to the same window.
+                    self.destroy_vulkan_swapchains_now();
+                    // Also drop any failed/lost Windows presenter before creating a new one
+                    // on the same HWND.
+                    self.presenter = SurfacePresenter::None;
                     match crate::win_present::WinPresenter::create(
                         self.gpu.clone(),
                         hwnd,
@@ -3534,6 +3651,13 @@ mod tests {
         assert_eq!(
             Handover::for_driver_and_backend(
                 vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+                PresentBackend::Vulkan
+            ),
+            Handover::BeforeEnd(INTEL_WIN_AHEAD)
+        );
+        assert_eq!(
+            Handover::for_driver_and_backend(
+                vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
                 PresentBackend::Composition
             ),
             Handover::BeforeEnd(INTEL_WIN_AHEAD)
@@ -3543,8 +3667,57 @@ mod tests {
                 vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
                 PresentBackend::Dxgi
             ),
-            Handover::BeforeEnd(INTEL_WIN_AHEAD)
+            Handover::AfterEnd
         );
+    }
+
+    #[test]
+    fn windows_auto_presenter_uses_dxgi_windowed_and_vulkan_fullscreen() {
+        // Intel/AMD windowed -> DXGI Independent Flip; fullscreen -> zero-copy Vulkan WSI.
+        assert!(use_windows_presenter(
+            PresentBackendChoice::Auto,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+            false,
+            false,
+        ));
+        assert!(!use_windows_presenter(
+            PresentBackendChoice::Auto,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+            true,
+            false,
+        ));
+        assert!(use_windows_presenter(
+            PresentBackendChoice::Auto,
+            vk::DriverId::AMD_PROPRIETARY,
+            false,
+            false,
+        ));
+        // NVIDIA already layers windowed Vulkan onto zero-copy DXGI natively.
+        assert!(!use_windows_presenter(
+            PresentBackendChoice::Auto,
+            vk::DriverId::NVIDIA_PROPRIETARY,
+            false,
+            false,
+        ));
+        // Explicit backend overrides always win regardless of fullscreen/vendor.
+        assert!(use_windows_presenter(
+            PresentBackendChoice::Dxgi,
+            vk::DriverId::NVIDIA_PROPRIETARY,
+            true,
+            true,
+        ));
+        assert!(use_windows_presenter(
+            PresentBackendChoice::Composition,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+            true,
+            true,
+        ));
+        assert!(!use_windows_presenter(
+            PresentBackendChoice::Vulkan,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+            false,
+            false,
+        ));
     }
 
     #[test]

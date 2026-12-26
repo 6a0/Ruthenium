@@ -1296,18 +1296,22 @@ impl Renderer {
             policy,
             None,
             PresentBackendChoice::Auto,
+            false,
             cache_dir,
         )
     }
 
-    /// Creates the frame loop with an optional native Win32 `HWND` and presentation backend
-    /// preference, then builds every pipeline through the on-disk pipeline cache.
+    /// Creates the frame loop with an optional native Win32 `HWND`, presentation backend
+    /// preference, and initial fullscreen state, then builds every pipeline through the
+    /// on-disk pipeline cache.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_window(
         gpu: Arc<Gpu>,
         pixel_size: (u32, u32),
         policy: PresentPolicy,
         window_hwnd: Option<isize>,
         present_backend: PresentBackendChoice,
+        fullscreen: bool,
         cache_dir: Option<&Path>,
     ) -> Result<Renderer, ruthenium_gpu::Error> {
         let frames = FrameLoop::new_with_window(
@@ -1316,6 +1320,7 @@ impl Renderer {
             policy,
             window_hwnd,
             present_backend,
+            fullscreen,
         )?;
         let ring_bytes = if gpu.caps().unified_memory
             || gpu.caps().device_type == ruthenium_gpu::vk::PhysicalDeviceType::INTEGRATED_GPU

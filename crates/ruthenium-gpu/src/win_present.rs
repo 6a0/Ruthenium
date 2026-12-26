@@ -1074,6 +1074,13 @@ impl Drop for WinComposition {
     }
 }
 
+/// One shared staging texture in `WinDxgi` paired with the `copy_done_fence` sequence of
+/// its most recent D3D11 `CopyResource`.
+struct DxgiSlot {
+    shared: SharedImage,
+    copy_seq: u64,
+}
+
 /// Windows DXGI flip-discard presenter (`IDXGISwapChain3`) for Windows 10 & 11: promotes
 /// windowed, maximised, and borderless fullscreen into `Hardware Composed: Independent
 /// Flip` with explicit `ALLOW_TEARING` support.
@@ -1086,7 +1093,7 @@ struct WinDxgi {
     copy_seq: u64,
     // Keep staging textures and cached DXGI backbuffer ahead of `swapchain` and `d3d` so
     // all backbuffer references release before `swapchain` and `d3d` drop.
-    buffers: Vec<SharedImage>,
+    buffers: Vec<DxgiSlot>,
     backbuffer: Option<ID3D11Texture2D>,
     swapchain: IDXGISwapChain3,
     swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
@@ -1229,7 +1236,10 @@ impl WinDxgi {
         for _ in 0..DXGI_STAGING_COUNT {
             let shared =
                 SharedImage::create(self.gpu.clone(), &self.d3d.device, w, h, want_readable)?;
-            next.push(shared);
+            next.push(DxgiSlot {
+                shared,
+                copy_seq: 0,
+            });
         }
         self.buffers = next;
         self.next_slot = 0;
@@ -1303,19 +1313,26 @@ impl WinDxgi {
         let i = self.next_slot % n;
         self.next_slot = (i + 1) % n;
         let slot = &self.buffers[i];
-        // Wait on the *previous* frame's D3D11 CopyResource (not just this staging slot's
-        // 3-frames-old copy). Under early handover (`BeforeEnd`), this forces Vulkan's WDDM
-        // context to yield cleanly to D3D11 right after Frame N-1 finishes rendering instead
-        // of running Frame N back-to-back on Vulkan and starving Frame N-1's CopyResource +
-        // Flip for an entire extra frame (which caused 2-frame display bunching on Intel N100).
-        let wait_timeline =
-            (self.copy_seq > 0).then_some((self.copy_done_fence.vk_semaphore, self.copy_seq));
+        // Wait only on *this staging slot's* prior D3D11 CopyResource (3 frames old), and
+        // skip attaching the cross-API semaphore entirely when the user-mode fence value
+        // shows that copy is already complete. Forcing every frame to wait on `self.copy_seq`
+        // serialized Vulkan -> D3D11 -> Vulkan across WDDM contexts (~1.0-1.7 ms idle bubble
+        // per frame) and caused Intel iGPU DVFS to downclock; `Handover::AfterEnd` already
+        // drains Vulkan between frames so D3D11 copies and flips immediately without bunching.
+        let wait_timeline = if slot.copy_seq > 0
+            // SAFETY: live `ID3D11Fence`.
+            && unsafe { self.copy_done_fence.d3d_fence.GetCompletedValue() } < slot.copy_seq
+        {
+            Some((self.copy_done_fence.vk_semaphore, slot.copy_seq))
+        } else {
+            None
+        };
         WinAcquire::Ready(WinAcquiredImage {
-            image: slot.vk_image,
-            view: slot.vk_view,
+            image: slot.shared.vk_image,
+            view: slot.shared.vk_view,
             extent: self.extent,
             format: vk::Format::B8G8R8A8_UNORM,
-            readable: slot.readable,
+            readable: slot.shared.readable,
             generation: self.generation,
             index: i as u32,
             wait_timeline,
@@ -1333,7 +1350,7 @@ impl WinDxgi {
         let Some(slot) = self.buffers.get_mut(index as usize) else {
             return WinPresentResult::Lost;
         };
-        slot.last_vk_frame = vk_frame;
+        slot.shared.last_vk_frame = vk_frame;
         let (sync_interval, flags) = match (policy, tearing && self.d3d.tearing_supported) {
             (PresentPolicy::VSync, _) => (1, DXGI_PRESENT(0)),
             (PresentPolicy::NoVSync, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
@@ -1355,7 +1372,9 @@ impl WinDxgi {
                 eprintln!("[gpu] DXGI backbuffer missing during present");
                 return WinPresentResult::Lost;
             };
-            self.d3d.context.CopyResource(backbuffer, &slot.d3d_texture);
+            self.d3d
+                .context
+                .CopyResource(backbuffer, &slot.shared.d3d_texture);
             self.copy_seq += 1;
             let copy_seq = self.copy_seq;
             if let Err(e) = self
@@ -1366,6 +1385,7 @@ impl WinDxgi {
                 eprintln!("[gpu] ID3D11DeviceContext4::Signal failed: {e}");
                 return WinPresentResult::Lost;
             }
+            slot.copy_seq = copy_seq;
             let hr = self.swapchain.Present(sync_interval, flags);
             if hr.is_ok() {
                 if hr == DXGI_STATUS_OCCLUDED {
@@ -1546,7 +1566,7 @@ impl WinPresenter {
     pub(crate) fn readable(&self) -> bool {
         match self {
             WinPresenter::Composition(c) => c.buffers.first().is_some_and(|b| b.shared.readable),
-            WinPresenter::Dxgi(d) => d.buffers.first().is_some_and(|b| b.readable),
+            WinPresenter::Dxgi(d) => d.buffers.first().is_some_and(|b| b.shared.readable),
         }
     }
 
