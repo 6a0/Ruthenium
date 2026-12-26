@@ -11,20 +11,21 @@
 //! weight; so does this.
 //!
 //! Servers on Mojang's list of blocked servers do not resolve (`AddressCheck`,
-//! `ServerNameResolver`): the list is fetched once, the first time an address is
-//! resolved, and the address as typed, the host it resolved to (by name and by IP) and an
+//! `ServerNameResolver`): the list is fetched once, on a thread of its own from the
+//! first time an address is resolved, and the address as typed, the host it resolved to (by name and by IP) and an
 //! SRV target are checked against it; a blocked one is an unknown host, in the list's
 //! ping and when joining alike. See [`BlockedServers`].
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::RData;
 use sha1::{Digest, Sha1};
-use tokio::sync::OnceCell;
+use tokio::sync::watch;
 
 use crate::address::{DEFAULT_PORT, ServerAddress};
 
@@ -121,42 +122,64 @@ fn hash(pattern: &str) -> String {
 /// Whether resolving checks Mojang's list, which the game's binaries turn on
 /// ([`check_blocked_servers`]); off for libraries and tests.
 static CHECK: AtomicU8 = AtomicU8::new(0);
-/// The list, fetched the first time it is needed (`None`: it couldn't be).
-static MOJANG_LIST: OnceCell<Option<Arc<BlockedServers>>> = OnceCell::const_new();
+/// Mojang's list, whose fetch starts the first time it is needed.
+static MOJANG_LIST: LazyLock<Fetch> = LazyLock::new(Fetch::start);
+/// How long after the fetch started the server list's pings still wait for it. (Joining
+/// waits for its end.)
+const PING_PATIENCE: Duration = Duration::from_secs(2);
 
 /// Turns the check against Mojang's list of blocked servers on or off for every resolver.
 pub fn check_blocked_servers(on: bool) {
     CHECK.store(u8::from(on), Ordering::Relaxed);
 }
 
-/// Fetches Mojang's list (once a run: a list that couldn't be fetched stays unfetched,
-/// as in vanilla, where every server is then allowed).
-async fn mojang_list() -> Option<Arc<BlockedServers>> {
-    MOJANG_LIST
-        .get_or_init(|| async {
-            let fetched = tokio::task::spawn_blocking(fetch_blocked_servers)
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-            match fetched {
+/// Mojang's list on its way, or here. Fetched once a run: a list that couldn't be fetched
+/// stays unfetched, as in vanilla, where every server is then allowed. It has a thread of
+/// its own, so that a ping cancelled while it waits doesn't start the fetch over.
+struct Fetch {
+    started: Instant,
+    /// The list once it is here. The sender is gone when there will be none.
+    list: watch::Receiver<Option<Arc<BlockedServers>>>,
+}
+
+impl Fetch {
+    fn start() -> Fetch {
+        let (tx, list) = watch::channel(None);
+        let thread = std::thread::Builder::new()
+            .name("blocked servers".into())
+            .spawn(move || match fetch_blocked_servers() {
                 Ok(list) => {
                     eprintln!("[net] {} blocked servers", list.len());
-                    Some(Arc::new(list))
+                    tx.send_replace(Some(Arc::new(list)));
                 }
-                Err(e) => {
-                    eprintln!("[net] couldn't fetch the blocked servers: {e}");
-                    None
-                }
-            }
-        })
-        .await
-        .clone()
+                Err(e) => eprintln!("[net] couldn't fetch the blocked servers: {e}"),
+            });
+        if let Err(e) = thread {
+            eprintln!("[net] couldn't fetch the blocked servers: {e}");
+        }
+        Fetch {
+            started: Instant::now(),
+            list,
+        }
+    }
+
+    /// The list, waited for until the fetch ends or it has taken `patience`.
+    async fn wait(&self, patience: Option<Duration>) -> Option<Arc<BlockedServers>> {
+        let mut list = self.list.clone();
+        let here = async { list.wait_for(Option::is_some).await.ok()?.clone() };
+        match patience {
+            Some(p) => tokio::time::timeout_at((self.started + p).into(), here)
+                .await
+                .ok()?,
+            None => here.await,
+        }
+    }
 }
 
 /// A plain GET of [`BLOCKED_SERVERS_URL`], as the game makes it.
 fn fetch_blocked_servers() -> Result<BlockedServers, String> {
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .new_agent();
     let text = agent
@@ -181,6 +204,8 @@ enum Check {
 pub struct Resolver {
     srv: Option<TokioResolver>,
     check: Check,
+    /// How long after its fetch started Mojang's list is waited for (none: to the end).
+    patience: Option<Duration>,
 }
 
 /// A host resolved to an address (`ResolvedServerAddress`).
@@ -221,6 +246,16 @@ impl Resolver {
         Resolver {
             srv,
             check: Check::Mojang,
+            patience: None,
+        }
+    }
+
+    /// Like [`Resolver::new`], for the server list's pings: if Mojang's list is slow to
+    /// come they go on without it (joining a server always checks it).
+    pub fn for_pings() -> Resolver {
+        Resolver {
+            patience: Some(PING_PATIENCE),
+            ..Resolver::new()
         }
     }
 
@@ -236,7 +271,9 @@ impl Resolver {
     async fn blocked(&self) -> Option<Arc<BlockedServers>> {
         match &self.check {
             Check::Fixed(l) => Some(l.clone()),
-            Check::Mojang if CHECK.load(Ordering::Relaxed) == 1 => mojang_list().await,
+            Check::Mojang if CHECK.load(Ordering::Relaxed) == 1 => {
+                MOJANG_LIST.wait(self.patience).await
+            }
             Check::Mojang => None,
         }
         .filter(|l| !l.is_empty())
@@ -401,6 +438,7 @@ mod tests {
         Resolver {
             srv: None,
             check: Check::Fixed(Arc::new(list)),
+            patience: None,
         }
     }
 
@@ -523,6 +561,35 @@ mod tests {
                 .is_some()
         );
         assert_eq!(java_ip("::1".parse().unwrap()), "0:0:0:0:0:0:0:1");
+    }
+
+    /// Pings wait only so long for a list that is slow to come, counted from the fetch's
+    /// start and not from each ping; joining waits for it, or for it to fail.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_list_holds_up_joining_but_not_pings() {
+        let (tx, list) = watch::channel(None);
+        let fetch = Fetch {
+            started: Instant::now(),
+            list,
+        };
+        let short = Some(Duration::from_millis(50));
+        assert!(fetch.wait(short).await.is_none());
+        let second = Instant::now();
+        assert!(fetch.wait(short).await.is_none());
+        assert!(second.elapsed() < Duration::from_millis(40));
+        let join = fetch.wait(None);
+        let arrive = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send_replace(Some(Arc::new(BlockedServers::of_patterns(["a.test"]))));
+        };
+        assert!(tokio::join!(join, arrive).0.unwrap().blocks("a.test"));
+        // Here: pings have it too, however late.
+        assert!(fetch.wait(short).await.is_some());
+        // Failed: nobody waits.
+        let (tx, list) = watch::channel(None);
+        drop(tx);
+        let started = Instant::now();
+        assert!(Fetch { started, list }.wait(None).await.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

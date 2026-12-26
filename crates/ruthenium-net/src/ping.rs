@@ -5,9 +5,17 @@
 //! (protocol version, the host and port **as typed**, before any SRV redirect, and the
 //! status intent) and a status request; read the status response; send a ping request
 //! and time the pong. Each step reports as it happens, so the list can show the status
-//! before the latency arrives. A second status response is refused, as vanilla does.
+//! before the latency arrives. A second status response is refused, as vanilla does. A
+//! server that hangs up between its status and the pong keeps the status it gave
+//! (`success` in `ServerStatusPinger.java`).
 //!
-//! When the status ping fails after the address resolved, the legacy ping (`0xFE`, the
+//! Only [`AT_ONCE`] servers are asked at a time, as vanilla's pool of five threads does:
+//! a home router drops or refuses lookups when hundreds arrive together, and a network
+//! with many of the list's servers drops connections, so live servers looked dead. A
+//! server slow to answer gives its slot up after [`SLOT_TIME`], so dead ones do not hold
+//! up the rest.
+//!
+//! When the status ping fails after the server was connected to, the legacy ping (`0xFE`, the
 //! server list ping of 1.4 to 1.6, `LegacyServerPinger.java`) is tried on the same
 //! address, as vanilla does; servers that still answer it report their version, message
 //! and player count.
@@ -23,7 +31,7 @@ use ruthenium_protocol::status::{MAX_RESPONSE, ServerStatus};
 use ruthenium_protocol::wire::{self, Reader, WireError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::address::ServerAddress;
@@ -32,18 +40,24 @@ use crate::resolve::Resolver;
 /// Netty's default connect timeout and vanilla's read timeout (`Connection.java`).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many servers are asked at the same time (`ServerSelectionList.THREAD_POOL`).
+pub const AT_ONCE: usize = 5;
+/// How long a server that hasn't answered counts as one of them.
+const SLOT_TIME: Duration = Duration::from_secs(3);
 /// The handshake's intent for a status query (`ClientIntent.STATUS`).
 const INTENT_STATUS: i32 = 1;
 /// The handshake's host field limit (`ClientIntentionPacket`).
 const MAX_HOST: usize = 255;
 
-/// What a ping reports, in order: `Status` then `Pong`, or `Failed` at any point, and
-/// after a failure maybe `Legacy`.
+/// What a ping reports, in order: `Status` then `Pong` or `NoPong`; or `Failed`, and then
+/// maybe `Legacy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PingEvent {
     Status(ServerStatus),
     /// Milliseconds from the ping request to the pong.
     Pong(u64),
+    /// The server gave its status, but hung up (or fell silent) before the pong.
+    NoPong,
     Failed(PingError),
     /// The server answered the legacy ping.
     Legacy(LegacyStatus),
@@ -78,7 +92,11 @@ impl std::fmt::Display for PingError {
 }
 
 enum Command {
-    Ping { id: u64, address: String },
+    Ping {
+        id: u64,
+        address: String,
+        slot: OwnedSemaphorePermit,
+    },
     CancelAll,
 }
 
@@ -86,6 +104,7 @@ enum Command {
 pub struct Pinger {
     commands: mpsc::UnboundedSender<Command>,
     events: std_mpsc::Receiver<(u64, PingEvent)>,
+    slots: Arc<Semaphore>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -106,18 +125,27 @@ impl Pinger {
             .name("server pinger".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    let resolver = Arc::new(Resolver::new());
+                    let resolver = Arc::new(Resolver::for_pings());
                     let mut tasks = JoinSet::new();
                     loop {
                         tokio::select! {
                             command = rx.recv() => match command {
-                                Some(Command::Ping { id, address }) => {
+                                Some(Command::Ping { id, address, slot }) => {
                                     let (resolver, tx) = (resolver.clone(), tx.clone());
                                     tasks.spawn(async move {
-                                        ping(&resolver, &address, |e| {
+                                        // Dropped with the first event.
+                                        let (waiting, answered) = oneshot::channel::<()>();
+                                        let mut waiting = Some(waiting);
+                                        let ping = ping(&resolver, &address, move |e| {
                                             let _ = tx.send((id, e));
-                                        })
-                                        .await;
+                                            drop(waiting.take());
+                                        });
+                                        let give_up_slot = async {
+                                            let _ =
+                                                tokio::time::timeout(SLOT_TIME, answered).await;
+                                            drop(slot);
+                                        };
+                                        tokio::join!(ping, give_up_slot);
                                     });
                                 }
                                 Some(Command::CancelAll) => tasks.abort_all(),
@@ -133,16 +161,24 @@ impl Pinger {
         Ok(Pinger {
             commands,
             events,
+            slots: Arc::new(Semaphore::new(AT_ONCE)),
             thread: Some(thread),
         })
     }
 
-    /// Starts pinging `address` (as typed); its events come back under `id`.
-    pub fn ping(&self, id: u64, address: &str) {
+    /// Starts pinging `address` (as typed); its events come back under `id`. False, and
+    /// nothing is started, while [`AT_ONCE`] others are being asked: try again later.
+    #[must_use]
+    pub fn ping(&self, id: u64, address: &str) -> bool {
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return false;
+        };
         let _ = self.commands.send(Command::Ping {
             id,
             address: address.to_owned(),
+            slot,
         });
+        true
     }
 
     /// Stops every ping in flight; their remaining events never arrive.
@@ -172,7 +208,24 @@ async fn ping(resolver: &Resolver, input: &str, mut report: impl FnMut(PingEvent
         report(PingEvent::Failed(PingError::UnknownHost));
         return;
     };
-    if let Err(e) = exchange(socket, &address, &mut report).await {
+    // (No legacy ping for a server that can't be connected to, as in vanilla.)
+    let stream = match connect(socket).await {
+        Ok(s) => s,
+        Err(e) => {
+            report(PingEvent::Failed(PingError::Connection(e)));
+            return;
+        }
+    };
+    let mut answered = false;
+    let done = exchange(stream, &address, |e| {
+        answered = true;
+        report(e);
+    })
+    .await;
+    let Err(e) = done else { return };
+    if answered {
+        report(PingEvent::NoPong);
+    } else {
         report(PingEvent::Failed(PingError::Connection(e)));
         if let Ok(Some(legacy)) = legacy_ping(socket, &address).await {
             report(PingEvent::Legacy(legacy));
@@ -232,16 +285,21 @@ fn legacy_answer(bytes: &[u8]) -> Option<Option<LegacyStatus>> {
     }))
 }
 
+async fn connect(socket: std::net::SocketAddr) -> Result<TcpStream, String> {
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(socket))
+        .await
+        .map_err(|_| "connection timed out".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 /// The legacy ping: what the server answers, if it answers in kind.
 async fn legacy_ping(
     socket: std::net::SocketAddr,
     address: &ServerAddress,
 ) -> Result<Option<LegacyStatus>, String> {
-    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(socket))
-        .await
-        .map_err(|_| "connection timed out".to_owned())?
-        .map_err(|e| e.to_string())?;
-    let _ = stream.set_nodelay(true);
+    let mut stream = connect(socket).await?;
     stream
         .write_all(&legacy_request(&address.host_ascii(), address.port()))
         .await
@@ -264,15 +322,10 @@ async fn legacy_ping(
 }
 
 async fn exchange(
-    socket: std::net::SocketAddr,
+    mut stream: TcpStream,
     address: &ServerAddress,
-    report: &mut impl FnMut(PingEvent),
+    mut report: impl FnMut(PingEvent),
 ) -> Result<(), String> {
-    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(socket))
-        .await
-        .map_err(|_| "connection timed out".to_owned())?
-        .map_err(|e| e.to_string())?;
-    let _ = stream.set_nodelay(true);
     let mut host = address.host_ascii();
     if host.encode_utf16().count() > MAX_HOST {
         host = host.chars().take(MAX_HOST).collect();
@@ -399,7 +452,7 @@ mod tests {
             r#"{"description":"Hi","players":{"max":5,"online":1}}"#,
         ));
         let pinger = Pinger::new().unwrap();
-        pinger.ping(7, &format!("127.0.0.1:{port}"));
+        assert!(pinger.ping(7, &format!("127.0.0.1:{port}")));
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         while got.len() < 2 && Instant::now() < deadline {
@@ -409,6 +462,109 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(matches!(&got[0], (7, PingEvent::Status(s)) if s.description.plain() == "Hi"));
         assert!(matches!(got[1], (7, PingEvent::Pong(_))));
+    }
+
+    /// The events of `pinger` until `n` came or ten seconds passed.
+    fn events(pinger: &Pinger, n: usize) -> Vec<(u64, PingEvent)> {
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while got.len() < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            got.extend(pinger.poll());
+        }
+        got
+    }
+
+    /// A server that hangs up after its status keeps it: no failure, and no legacy ping.
+    #[test]
+    fn a_status_without_a_pong_is_no_failure() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let again = rt.spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            next_frame(&mut s, &mut buf).await.unwrap();
+            next_frame(&mut s, &mut buf).await.unwrap();
+            let mut body = Vec::new();
+            wire::write_string(&mut body, r#"{"description":"Hi"}"#);
+            s.write_all(&wire::frame(0, &body)).await.unwrap();
+            // (The ping request is read, so that closing doesn't reset the connection.)
+            next_frame(&mut s, &mut buf).await.unwrap();
+            drop(s);
+            tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_ok()
+        });
+        let pinger = Pinger::new().unwrap();
+        assert!(pinger.ping(1, &format!("127.0.0.1:{port}")));
+        let got = events(&pinger, 2);
+        assert!(matches!(got[0], (1, PingEvent::Status(_))), "{got:?}");
+        assert_eq!(got[1..], [(1, PingEvent::NoPong)]);
+        assert!(!rt.block_on(again).unwrap(), "it was pinged again");
+        assert_eq!(pinger.poll().count(), 0);
+    }
+
+    /// The status makes room for another server, though the pong is still awaited.
+    #[test]
+    fn a_status_makes_room_before_the_pong() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        rt.spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut body = Vec::new();
+            wire::write_string(&mut body, r#"{"description":"Hi"}"#);
+            s.write_all(&wire::frame(0, &body)).await.unwrap();
+            // Open and silent from here on.
+            std::future::pending::<()>().await;
+        });
+        let pinger = Pinger::new().unwrap();
+        assert!(pinger.ping(1, &format!("127.0.0.1:{port}")));
+        assert_eq!(pinger.slots.available_permits(), AT_ONCE - 1);
+        let got = events(&pinger, 1);
+        assert!(matches!(got[0], (1, PingEvent::Status(_))), "{got:?}");
+        std::thread::sleep(SLOT_TIME / 6);
+        assert_eq!(pinger.slots.available_permits(), AT_ONCE);
+        assert_eq!(pinger.poll().count(), 0, "the ping goes on");
+    }
+
+    /// No more than [`AT_ONCE`] servers are asked together; an answer, a cancel and time
+    /// passing each make room for others.
+    #[test]
+    fn few_servers_are_asked_at_once() {
+        // Connects (the system's backlog) and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let pinger = Pinger::new().unwrap();
+        let fill = |from: u64| {
+            (from..from + 20)
+                .filter(|&i| pinger.ping(i, &silent))
+                .count()
+        };
+        let room_within = |time: Duration| {
+            let start = Instant::now();
+            while pinger.slots.available_permits() < AT_ONCE && start.elapsed() < time {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (pinger.slots.available_permits(), start.elapsed())
+        };
+        assert_eq!(fill(0), AT_ONCE);
+        // Cancelled: room at once.
+        pinger.cancel_all();
+        let (room, took) = room_within(Duration::from_secs(2));
+        assert_eq!(room, AT_ONCE);
+        assert!(took < SLOT_TIME / 2, "{took:?}");
+        // Silent: room after a while, with the pings still under way.
+        assert_eq!(fill(100), AT_ONCE);
+        assert_eq!(room_within(SLOT_TIME * 3).0, AT_ONCE);
+        assert_eq!(pinger.poll().count(), 0, "none of them ended");
+        // Answered (here refused): room at once.
+        for i in 0..AT_ONCE as u64 {
+            assert!(pinger.ping(200 + i, ""));
+        }
+        assert_eq!(events(&pinger, AT_ONCE).len(), AT_ONCE);
+        assert!(room_within(Duration::from_secs(2)).1 < SLOT_TIME / 2);
     }
 
     #[test]
@@ -504,7 +660,7 @@ mod tests {
             .unwrap();
         });
         let pinger = Pinger::new().unwrap();
-        pinger.ping(3, &format!("127.0.0.1:{port}"));
+        assert!(pinger.ping(3, &format!("127.0.0.1:{port}")));
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         while got.len() < 2 && Instant::now() < deadline {
@@ -537,8 +693,8 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        pinger.ping(1, &format!("127.0.0.1:{port}"));
-        pinger.ping(2, "this-host-does-not-exist.invalid:1");
+        assert!(pinger.ping(1, &format!("127.0.0.1:{port}")));
+        assert!(pinger.ping(2, "this-host-does-not-exist.invalid:1"));
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         while got.len() < 2 && Instant::now() < deadline {

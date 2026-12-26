@@ -36,6 +36,8 @@ pub enum Ping {
     Pinging,
     /// Answered, in this many milliseconds.
     Latency(u64),
+    /// Answered, but hung up before the time could be taken.
+    Untimed,
     /// Answered, but plays another version.
     Incompatible,
     Failed,
@@ -793,6 +795,11 @@ impl ServerListScreen {
         self.list.selected()
     }
 
+    /// The saved servers whose rows show, from the top.
+    pub fn visible(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.rows.len()).filter(|&i| self.list.shows(self.list.row_rect(i), 0.0))
+    }
+
     /// What the selected row is.
     pub fn selected_entry(&self) -> Option<Entry> {
         self.entry(self.list.selected()?)
@@ -1283,7 +1290,7 @@ impl ServerListScreen {
                     [1.0, 1.0, 1.0, 0.12 + 0.5 * wave * wave]
                 }
                 Ping::Failed | Ping::Incompatible => BAR_FAILED,
-                Ping::Latency(_) => BAR_OFF,
+                Ping::Latency(_) | Ping::Untimed => BAR_OFF,
             };
             shapes.rounded(s, bar, 1.5, color);
         }
@@ -1574,9 +1581,14 @@ mod tests {
             .collect();
         screen.set_rows(&fonts, &views);
         assert!(screen.list.max_scroll() > 0.0);
+        let shown: Vec<usize> = screen.visible().collect();
+        assert!(shown.len() > 3 && shown.len() < 15, "{shown:?}");
+        assert!(shown.iter().copied().eq(0..shown.len()), "{shown:?}");
         // Selecting the last row scrolls it into view.
         screen.select(Some(19));
         screen.update(1.0);
+        assert_eq!(screen.visible().last(), Some(19));
+        assert!(screen.visible().all(|i| i > 3));
         let last = screen.list.row_rect(19);
         let area = screen.list.area;
         assert!(last.y + last.h <= area.y + area.h + 0.01);
