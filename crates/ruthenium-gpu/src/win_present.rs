@@ -39,9 +39,10 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
-    ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
+    D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext,
+    ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
     COMPOSITIONOBJECT_READ, COMPOSITIONOBJECT_WRITE, IDCompositionDesktopDevice,
@@ -81,6 +82,10 @@ const COMP_BUFFER_COUNT: usize = 4;
 /// Shared staging textures for `WinDxgi`: 1 being copied by D3D11, 1 being rendered by
 /// Vulkan, and 1 ready for the next frame.
 const DXGI_STAGING_COUNT: usize = 3;
+
+/// DXGI flip-discard backbuffer count: triple-buffered (1 displaying, 1 flipping/copying,
+/// 1 free) keeps VRAM and frame-latency queuing minimal.
+const DXGI_BACKBUFFER_COUNT: u32 = 3;
 
 /// `COMPOSITIONOBJECT_ALL_ACCESS` (`COMPOSITIONOBJECT_READ | COMPOSITIONOBJECT_WRITE`).
 const COMPOSITIONOBJECT_ALL_ACCESS: u32 = (COMPOSITIONOBJECT_READ | COMPOSITIONOBJECT_WRITE) as u32;
@@ -566,14 +571,15 @@ impl D3d11Core {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
-        // SAFETY: creating a D3D11 device on the matched DXGI adapter (`D3D_DRIVER_TYPE_UNKNOWN`
-        // is required when passing a non-null adapter).
+        // SAFETY: creating a single-threaded D3D11 device on the matched DXGI adapter
+        // (`D3D_DRIVER_TYPE_UNKNOWN` is required when passing a non-null adapter); every
+        // D3D11/DXGI/DirectComposition call happens strictly on the main render thread.
         unsafe {
             D3D11CreateDevice(
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -1067,32 +1073,29 @@ impl Drop for WinComposition {
     }
 }
 
-/// One shared Vulkan-writable staging buffer in `WinDxgi`.
-struct DxgiStaging {
-    shared: SharedImage,
-    /// `copy_done_fence` value signalled when D3D11 finishes `CopyResource` from this buffer.
-    copy_seq: u64,
-}
-
-/// Windows DXGI flip-discard presenter (`IDXGISwapChain3`) for Windows 10 and explicit
-/// tearing (`ALLOW_TEARING`) on Windows 11.
+/// Windows DXGI flip-discard presenter (`IDXGISwapChain3`) for Windows 10 & 11: promotes
+/// windowed, maximised, and borderless fullscreen into `Hardware Composed: Independent
+/// Flip` with explicit `ALLOW_TEARING` support.
 struct WinDxgi {
     gpu: Arc<Gpu>,
-    d3d: D3d11Core,
     render_fence: SharedFence,
     copy_done_fence: SharedFence,
     copy_done_event: OwnedHandle,
     render_seq: u64,
     copy_seq: u64,
+    // Keep staging textures and cached DXGI backbuffers ahead of `swapchain` and `d3d` so
+    // all backbuffer references release before `swapchain` and `d3d` drop.
+    buffers: Vec<SharedImage>,
+    backbuffers: Vec<ID3D11Texture2D>,
     swapchain: IDXGISwapChain3,
     swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
     waitable: OwnedHandle,
     buffer_count: u32,
-    buffers: Vec<DxgiStaging>,
     next_slot: usize,
     extent: vk::Extent2D,
     generation: u32,
     latency_set_for_vsync: Option<bool>,
+    d3d: D3d11Core,
 }
 
 impl WinDxgi {
@@ -1116,11 +1119,7 @@ impl WinDxgi {
                 .map_err(|e| format!("CreateEventW(dxgi_copy): {e}"))?,
         );
 
-        let buffer_count = if policy == PresentPolicy::NoVSync && frames_ahead >= 1 {
-            4
-        } else {
-            3
-        };
+        let buffer_count = DXGI_BACKBUFFER_COUNT;
         let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
         if d3d.tearing_supported {
             flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
@@ -1167,17 +1166,17 @@ impl WinDxgi {
 
         let mut dxgi = WinDxgi {
             gpu,
-            d3d,
             render_fence,
             copy_done_fence,
             copy_done_event,
             render_seq: 0,
             copy_seq: 0,
+            buffers: Vec::with_capacity(DXGI_STAGING_COUNT),
+            backbuffers: Vec::with_capacity(buffer_count as usize),
             swapchain,
             swapchain_flags,
             waitable,
             buffer_count,
-            buffers: Vec::with_capacity(DXGI_STAGING_COUNT),
             next_slot: 0,
             extent: vk::Extent2D {
                 width: pixel_size.0,
@@ -1185,10 +1184,24 @@ impl WinDxgi {
             },
             generation,
             latency_set_for_vsync: None,
+            d3d,
         };
+        dxgi.fetch_backbuffers()?;
         dxgi.configure_latency(policy, frames_ahead);
         dxgi.allocate_staging(pixel_size, want_readable)?;
         Ok(dxgi)
+    }
+
+    fn fetch_backbuffers(&mut self) -> Result<(), String> {
+        let mut bbs = Vec::with_capacity(self.buffer_count as usize);
+        for i in 0..self.buffer_count {
+            // SAFETY: `i < self.buffer_count` on a live swapchain.
+            let bb: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(i) }
+                .map_err(|e| format!("IDXGISwapChain::GetBuffer({i}): {e}"))?;
+            bbs.push(bb);
+        }
+        self.backbuffers = bbs;
+        Ok(())
     }
 
     fn configure_latency(&mut self, policy: PresentPolicy, frames_ahead: u64) {
@@ -1199,7 +1212,7 @@ impl WinDxgi {
         let max_latency = if is_vsync {
             (frames_ahead as u32 + 1).clamp(1, 2)
         } else {
-            self.buffer_count.saturating_sub(1).max(1)
+            self.buffer_count.saturating_sub(1).clamp(1, 2)
         };
         // SAFETY: created with `FRAME_LATENCY_WAITABLE_OBJECT`.
         let _ = unsafe { self.swapchain.SetMaximumFrameLatency(max_latency) };
@@ -1216,10 +1229,7 @@ impl WinDxgi {
         for _ in 0..DXGI_STAGING_COUNT {
             let shared =
                 SharedImage::create(self.gpu.clone(), &self.d3d.device, w, h, want_readable)?;
-            next.push(DxgiStaging {
-                shared,
-                copy_seq: 0,
-            });
+            next.push(shared);
         }
         self.buffers = next;
         self.next_slot = 0;
@@ -1261,6 +1271,9 @@ impl WinDxgi {
     ) -> Result<(), String> {
         self.wait_copy_idle();
         self.buffers.clear();
+        // DXGI requires every outstanding backbuffer COM reference to be dropped before
+        // `ResizeBuffers`.
+        self.backbuffers.clear();
         let (w, h) = pixel_size;
         // SAFETY: no outstanding COM references to DXGI backbuffers exist.
         unsafe {
@@ -1273,6 +1286,7 @@ impl WinDxgi {
             )
         }
         .map_err(|e| format!("IDXGISwapChain::ResizeBuffers: {e}"))?;
+        self.fetch_backbuffers()?;
         self.configure_latency(policy, frames_ahead);
         self.allocate_staging(pixel_size, want_readable)?;
         self.generation = generation;
@@ -1287,14 +1301,19 @@ impl WinDxgi {
         let i = self.next_slot % n;
         self.next_slot = (i + 1) % n;
         let slot = &self.buffers[i];
+        // Wait on the *previous* frame's D3D11 CopyResource (not just this staging slot's
+        // 3-frames-old copy). Under early handover (`BeforeEnd`), this forces Vulkan's WDDM
+        // context to yield cleanly to D3D11 right after Frame N-1 finishes rendering instead
+        // of running Frame N back-to-back on Vulkan and starving Frame N-1's CopyResource +
+        // Flip for an entire extra frame (which caused 2-frame display bunching on Intel N100).
         let wait_timeline =
-            (slot.copy_seq > 0).then_some((self.copy_done_fence.vk_semaphore, slot.copy_seq));
+            (self.copy_seq > 0).then_some((self.copy_done_fence.vk_semaphore, self.copy_seq));
         WinAcquire::Ready(WinAcquiredImage {
-            image: slot.shared.vk_image,
-            view: slot.shared.vk_view,
+            image: slot.vk_image,
+            view: slot.vk_view,
             extent: self.extent,
             format: vk::Format::B8G8R8A8_UNORM,
-            readable: slot.shared.readable,
+            readable: slot.readable,
             generation: self.generation,
             index: i as u32,
             wait_timeline,
@@ -1312,14 +1331,15 @@ impl WinDxgi {
         let Some(slot) = self.buffers.get_mut(index as usize) else {
             return WinPresentResult::Lost;
         };
-        slot.shared.last_vk_frame = vk_frame;
+        slot.last_vk_frame = vk_frame;
         let (sync_interval, flags) = match (policy, tearing && self.d3d.tearing_supported) {
             (PresentPolicy::VSync, _) => (1, DXGI_PRESENT(0)),
             (PresentPolicy::NoVSync, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (PresentPolicy::NoVSync, false) => (0, DXGI_PRESENT(0)),
         };
         // SAFETY: GPU-side wait for Vulkan's `render_fence`, GPU-side `CopyResource` into
-        // the current DXGI backbuffer, GPU-side signal of `copy_done_fence`, then flip.
+        // the cached current DXGI backbuffer, GPU-side signal of `copy_done_fence`, then
+        // flip (`IDXGISwapChain::Present` flushes the D3D11 context automatically).
         unsafe {
             if let Err(e) = self
                 .d3d
@@ -1330,17 +1350,11 @@ impl WinDxgi {
                 return WinPresentResult::Lost;
             }
             let bb_index = self.swapchain.GetCurrentBackBufferIndex();
-            let backbuffer: ID3D11Texture2D = match self.swapchain.GetBuffer(bb_index) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("[gpu] IDXGISwapChain::GetBuffer({bb_index}) failed: {e}");
-                    return WinPresentResult::Lost;
-                }
+            let Some(backbuffer) = self.backbuffers.get(bb_index as usize) else {
+                eprintln!("[gpu] DXGI backbuffer index {bb_index} out of range");
+                return WinPresentResult::Lost;
             };
-            self.d3d
-                .context
-                .CopyResource(&backbuffer, &slot.shared.d3d_texture);
-            drop(backbuffer);
+            self.d3d.context.CopyResource(backbuffer, &slot.d3d_texture);
             self.copy_seq += 1;
             let copy_seq = self.copy_seq;
             if let Err(e) = self
@@ -1351,9 +1365,7 @@ impl WinDxgi {
                 eprintln!("[gpu] ID3D11DeviceContext4::Signal failed: {e}");
                 return WinPresentResult::Lost;
             }
-            slot.copy_seq = copy_seq;
             let hr = self.swapchain.Present(sync_interval, flags);
-            self.d3d.context.Flush();
             if hr.is_ok() || hr == DXGI_STATUS_OCCLUDED {
                 WinPresentResult::Presented
             } else if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
@@ -1442,30 +1454,34 @@ impl WinPresenter {
             )
             .map(|d| WinPresenter::Dxgi(Box::new(d))),
             PresentBackendChoice::Auto => {
-                match WinComposition::create(
+                // Prefer DXGI flip-discard (`IDXGISwapChain3`): promotes windowed, maximised,
+                // and fullscreen directly to `Hardware Composed: Independent Flip` with
+                // `ALLOW_TEARING` on both Windows 10 and Windows 11, whereas `IPresentationManager`
+                // v1 lacks `SetAllowTearing` and stays in 60 Hz-paced `Composed: Flip`.
+                match WinDxgi::create(
                     gpu.clone(),
                     luid,
                     hwnd,
                     pixel_size,
+                    policy,
+                    frames_ahead,
                     want_readable,
                     generation,
                 ) {
-                    Ok(comp) => Ok(WinPresenter::Composition(Box::new(comp))),
-                    Err(comp_err) => {
+                    Ok(dxgi) => Ok(WinPresenter::Dxgi(Box::new(dxgi))),
+                    Err(dxgi_err) => {
                         eprintln!(
-                            "[gpu] Win11 Composition presentation unavailable ({comp_err}); trying DXGI flip-discard"
+                            "[gpu] DXGI flip-discard presentation unavailable ({dxgi_err}); trying Win11 Composition"
                         );
-                        WinDxgi::create(
+                        WinComposition::create(
                             gpu,
                             luid,
                             hwnd,
                             pixel_size,
-                            policy,
-                            frames_ahead,
                             want_readable,
                             generation,
                         )
-                        .map(|d| WinPresenter::Dxgi(Box::new(d)))
+                        .map(|c| WinPresenter::Composition(Box::new(c)))
                     }
                 }
             }
@@ -1522,7 +1538,7 @@ impl WinPresenter {
     pub(crate) fn readable(&self) -> bool {
         match self {
             WinPresenter::Composition(c) => c.buffers.first().is_some_and(|b| b.shared.readable),
-            WinPresenter::Dxgi(d) => d.buffers.first().is_some_and(|b| b.shared.readable),
+            WinPresenter::Dxgi(d) => d.buffers.first().is_some_and(|b| b.readable),
         }
     }
 

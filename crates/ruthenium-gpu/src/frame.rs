@@ -157,28 +157,58 @@ impl Handover {
 /// `MsUntilDisplayed` from `1.74 ms` to `0.90 ms`, and lifted FPS from 487 to 1,720).
 const INTEL_WIN_AHEAD: Duration = Duration::from_micros(300);
 
+/// Maximum CPU-side WDDM semaphore notification lag subtracted when estimating when the
+/// previous frame finished on the GPU in [`FrameLoop::wait_to_start_queued`]. On Intel
+/// Windows with cross-API `D3D12_FENCE` signalling, `vkGetSemaphoreCounterValue` can lag
+/// the hardware GPU timestamp end by ~1.4-2.0 ms; clamping prevents unbounded drift while
+/// cancelling that lag.
+const MAX_TIMELINE_NOTIFY_LAG: Duration = Duration::from_millis(3);
+
+/// Resolves when `before` actually finished on the GPU given an optional CPU completion
+/// instant `done` and a timestamp-propagated estimate `est_end`, cancelling WDDM cross-API
+/// semaphore notification lag while bounding drift against `done`.
+fn resolve_before_end(done: Option<Instant>, est_end: Option<Instant>) -> Option<Instant> {
+    match (done, est_end) {
+        (Some(done), Some(est)) => {
+            let floor = done.checked_sub(MAX_TIMELINE_NOTIFY_LAG).unwrap_or(est);
+            Some(est.clamp(floor, done))
+        }
+        (Some(done), None) => Some(done),
+        (None, Some(est)) => Some(est),
+        (None, None) => None,
+    }
+}
+
 /// Adaptive handover controller for Windows Intel on Vulkan WSI
 /// (`INTEL_PROPRIETARY_WINDOWS` + `PresentBackend::Vulkan`): fullscreen (`Hardware: Legacy
 /// Flip`) collapses `gpu_gap_ns` to ~43 µs under `BeforeEnd`, whereas windowed/maximised
 /// (`Composed: Copy with GPU GDI`) holds `gpu_gap_ns` at ~870-1010 µs due to DWM's hidden
 /// Blt copy and runs ~10-15% faster under `AfterEnd`. Watching `gpu_gap_ns` switches
-/// cleanly across fullscreen, windowed, and Alt-Tab focus transitions.
+/// cleanly across fullscreen, windowed, and Alt-Tab focus transitions while skipping
+/// post-recreate warmup frames and OS hitch outliers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AdaptiveHandover {
     mode: Handover,
     ahead: Duration,
     window: [u64; Self::WINDOW],
     count: usize,
+    warmup: u32,
     cooldown: u32,
+    high_streak: u8,
 }
 
 impl AdaptiveHandover {
     const WINDOW: usize = 16;
     const CHECK_STRIDE: usize = 8;
+    const WARMUP: u32 = 32;
     const COOLDOWN: u32 = 64;
+    const HIGH_STREAK_TO_SWITCH: u8 = 2;
     /// Median `gpu_gap_ns` at or above which Intel Windows Vulkan WSI is assumed to be in
     /// `Composed: Copy with GPU GDI` (~870-1010 µs measured vs ~43 µs under flip).
     const GDI_GAP_MIN_NS: u64 = 450_000;
+    /// Ignore isolated OS/fullscreen-transition stalls above 3 ms so they do not masquerade
+    /// as steady GDI Blt copy overhead.
+    const MAX_SAMPLE_NS: u64 = 3_000_000;
 
     fn new(ahead: Duration) -> Self {
         Self {
@@ -186,13 +216,22 @@ impl AdaptiveHandover {
             ahead,
             window: [0; Self::WINDOW],
             count: 0,
+            warmup: Self::WARMUP,
             cooldown: 0,
+            high_streak: 0,
         }
     }
 
     /// Feeds one observed `gpu_gap_ns` sample; returns `Some(new_mode)` when the handover
     /// strategy should switch.
     fn observe(&mut self, gap_ns: u64) -> Option<Handover> {
+        if self.warmup > 0 {
+            self.warmup -= 1;
+            return None;
+        }
+        if gap_ns > Self::MAX_SAMPLE_NS {
+            return None;
+        }
         self.window[self.count % Self::WINDOW] = gap_ns;
         self.count = self.count.saturating_add(1);
         if self.cooldown > 0 {
@@ -206,13 +245,20 @@ impl AdaptiveHandover {
         sorted.sort_unstable();
         let median = sorted[Self::WINDOW / 2];
         let wanted = if median >= Self::GDI_GAP_MIN_NS {
-            Handover::AfterEnd
+            self.high_streak = self.high_streak.saturating_add(1);
+            if self.mode == Handover::AfterEnd || self.high_streak >= Self::HIGH_STREAK_TO_SWITCH {
+                Handover::AfterEnd
+            } else {
+                self.mode
+            }
         } else {
+            self.high_streak = 0;
             Handover::BeforeEnd(self.ahead)
         };
         if wanted != self.mode {
             self.mode = wanted;
             self.cooldown = Self::COOLDOWN;
+            self.high_streak = 0;
             Some(wanted)
         } else {
             None
@@ -750,6 +796,11 @@ pub struct FrameLoop {
     gpu_recent: WallWaitEstimator,
     /// The number and end (in ticks) of the last frame whose timestamps were read.
     last_end: (u64, u64),
+    /// Estimated wall-clock instant when `last_gpu_end.0`'s GPU work finished, propagated
+    /// from hardware GPU timestamps (`gpu_ns` + `gpu_gap_ns`) and anchored to `submitted` /
+    /// completion so WDDM cross-API semaphore notification lag does not push
+    /// [`Self::wait_to_start_queued`] past the next frame's end.
+    last_gpu_end: (u64, Option<Instant>),
     sleep_late: std::cell::Cell<SleepLate>,
     policy: PresentPolicy,
     /// Whether a frame may be shown in the middle of a refresh where the policy is
@@ -895,6 +946,7 @@ impl FrameLoop {
             beyond_gpu: WallWaitEstimator::default(),
             gpu_recent: WallWaitEstimator::default(),
             last_end: (0, 0),
+            last_gpu_end: (0, None),
             sleep_late: std::cell::Cell::new(SleepLate::default()),
             policy,
             tearing: true,
@@ -1122,6 +1174,7 @@ impl FrameLoop {
             self.policy = policy;
             self.wait_wall.set(WallWaitEstimator::default());
             self.lead = LeadEstimator::default();
+            self.last_gpu_end = (0, None);
             #[cfg(windows)]
             {
                 let ahead = self.image_ring_ahead();
@@ -1218,6 +1271,7 @@ impl FrameLoop {
             self.wait_wall.set(WallWaitEstimator::default());
             self.lead = LeadEstimator::default();
             self.beyond_gpu = WallWaitEstimator::default();
+            self.last_gpu_end = (0, None);
             self.released = None;
             if self.min_images.is_none() && old_default != new_default {
                 self.stale = true;
@@ -1239,6 +1293,7 @@ impl FrameLoop {
             self.handover = handover;
             self.wait_wall.set(WallWaitEstimator::default());
             self.beyond_gpu = WallWaitEstimator::default();
+            self.last_gpu_end = (0, None);
         }
     }
 
@@ -1613,11 +1668,21 @@ impl FrameLoop {
                 self.wait_for_gpu_spun(before)?;
             }
             before_done = Some(Instant::now());
-            // Its GPU time, the newest there is, for the estimate below.
-            self.prepare_next_slot()?;
         }
+        // `before` is now proven complete: prepare its slot and read its fresh GPU
+        // timestamps + `last_gpu_end` before estimating when `target` finishes.
+        self.prepare_next_slot()?;
         if self.completed()? >= target {
             return Ok(());
+        }
+        let est_end = (self.last_gpu_end.0 == before)
+            .then_some(self.last_gpu_end.1)
+            .flatten();
+        let before_end = resolve_before_end(before_done, est_end);
+        if let Some(end) = before_end
+            && self.last_gpu_end.0 == before
+        {
+            self.last_gpu_end.1 = Some(end);
         }
         let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
         let Some(sub) = (slot.frame == target).then_some(slot.submitted).flatten() else {
@@ -1625,7 +1690,7 @@ impl FrameLoop {
         };
         // It started when the frame before ended, or when it was submitted if that was
         // later (then on an idle GPU, and later than this says: the next start is early).
-        let began = before_done.map_or(sub, |done| done.max(sub));
+        let began = before_end.map_or(sub, |end| end.max(sub));
         let end = began + QUEUED_START + self.gpu_recent.estimate();
         let start = start_before(end, self.lead.estimate() + ahead, sub);
         let mut first = true;
@@ -2171,6 +2236,17 @@ impl FrameLoop {
             (gap as f64 * f64::from(caps.timestamp_period_ns)) as u64
         });
         self.last_end = (slot.frame, ticks[1]);
+        if let Some(sub) = slot.submitted {
+            let now = Instant::now();
+            let est_start = match (self.last_gpu_end, gap_nanos) {
+                ((prev_f, Some(prev_end)), Some(gap)) if prev_f + 1 == slot.frame => {
+                    (prev_end + Duration::from_nanos(gap)).max(sub)
+                }
+                _ => sub,
+            };
+            let est_end = (est_start + Duration::from_nanos(ns as u64)).min(now);
+            self.last_gpu_end = (slot.frame, Some(est_end));
+        }
         let gpu_time = GpuTime {
             frame: slot.frame,
             nanos: ns as u64,
@@ -2440,7 +2516,7 @@ impl FrameLoop {
             waits[wait_count] = vk::SemaphoreSubmitInfo::default()
                 .semaphore(sem)
                 .value(val)
-                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
+                .stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE);
             wait_count += 1;
         }
         for w in &ctx.waits[..ctx.wait_count] {
@@ -2898,6 +2974,7 @@ impl FrameLoop {
     }
 
     fn reset_handover_for_backend(&mut self, backend: PresentBackend) {
+        self.last_gpu_end = (0, None);
         if self.handover_locked {
             return;
         }
@@ -3440,15 +3517,23 @@ mod tests {
     #[test]
     fn adaptive_handover_tracks_intel_windows_flip_vs_gdi() {
         let mut adapt = AdaptiveHandover::new(INTEL_WIN_AHEAD);
-        // Fullscreen Hardware: Legacy Flip (~43 us gap) stays on BeforeEnd.
-        for _ in 0..32 {
-            assert_eq!(adapt.observe(43_000), None);
+        // Post-recreate warmup frames (e.g. 15 ms fullscreen transition stalls) never flip it.
+        for _ in 0..AdaptiveHandover::WARMUP {
+            assert_eq!(adapt.observe(15_000_000), None);
         }
         assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
 
-        // Windowed/unfocused Composed: Copy with GPU GDI (~950 us gap) switches to AfterEnd.
+        // Fullscreen Hardware: Legacy Flip (~43 us gap) with isolated >3 ms hitches stays on BeforeEnd.
+        for i in 0..48 {
+            let sample = if i % 8 == 0 { 12_000_000 } else { 43_000 };
+            assert_eq!(adapt.observe(sample), None);
+        }
+        assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
+
+        // Windowed/unfocused Composed: Copy with GPU GDI (~950 us gap) switches to AfterEnd
+        // after two consecutive high-median windows.
         let mut switched = None;
-        for _ in 0..24 {
+        for _ in 0..32 {
             if let Some(m) = adapt.observe(950_000) {
                 switched = Some(m);
             }
@@ -3469,6 +3554,30 @@ mod tests {
         }
         assert_eq!(back, Some(Handover::BeforeEnd(INTEL_WIN_AHEAD)));
         assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
+    }
+
+    #[test]
+    fn resolve_before_end_cancels_wddm_lag_and_bounds_drift() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        // Normal WDDM lag (2 ms): trust timestamp-propagated estimate.
+        let done = now + ms(10);
+        let est = done - ms(2);
+        assert_eq!(resolve_before_end(Some(done), Some(est)), Some(est));
+        // Estimate ahead of CPU observation is clamped to `done`.
+        assert_eq!(
+            resolve_before_end(Some(done), Some(done + ms(1))),
+            Some(done)
+        );
+        // Drift further than MAX_TIMELINE_NOTIFY_LAG is bounded at `done - MAX_TIMELINE_NOTIFY_LAG`.
+        assert_eq!(
+            resolve_before_end(Some(done), Some(done - ms(6))),
+            Some(done - MAX_TIMELINE_NOTIFY_LAG)
+        );
+        // Without timestamps, falls back to `done`; without `done`, uses `est`.
+        assert_eq!(resolve_before_end(Some(done), None), Some(done));
+        assert_eq!(resolve_before_end(None, Some(est)), Some(est));
+        assert_eq!(resolve_before_end(None, None), None);
     }
 
     #[test]
