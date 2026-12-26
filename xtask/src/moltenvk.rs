@@ -114,11 +114,13 @@ fn fetch(root: &Path) -> Result<PathBuf, String> {
 fn bundle(root: &Path, args: &[String]) -> Result<PathBuf, String> {
     let mut binary: Option<PathBuf> = None;
     let mut out = root.join("target/bundle");
+    let mut identity = String::from("-");
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--binary" => binary = Some(it.next().ok_or("--binary needs a path")?.into()),
             "--out" => out = it.next().ok_or("--out needs a folder")?.into(),
+            "--sign" => identity = it.next().ok_or("--sign needs an identity")?.clone(),
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -184,10 +186,18 @@ fn bundle(root: &Path, args: &[String]) -> Result<PathBuf, String> {
         // Ad hoc: enough to run on the machine that built it and in CI. A bundle for
         // players needs a Developer ID signature and notarisation on top.
         run(Command::new("codesign")
-            .args(["--force", "--deep", "--sign", "-"])
+            .args(codesign_args(&identity))
             .arg(&app))?;
     }
     Ok(app)
+}
+
+fn codesign_args(identity: &str) -> Vec<&str> {
+    let mut args = vec!["--force", "--deep", "--sign", identity];
+    if identity != "-" {
+        args.extend(["--options", "runtime", "--timestamp"]);
+    }
+    args
 }
 
 /// `ruthenium.icns` from the 1024-pixel PNG, with `sips` and `iconutil`.
@@ -212,6 +222,10 @@ fn make_icon(png: &Path, icns: &Path) -> Result<(), String> {
     std::fs::remove_dir_all(&set).map_err(|e| format!("{}: {e}", set.display()))
 }
 
+/// What macOS says when it asks whether the client may use the local network.
+const LOCAL_NETWORK: &str =
+    "Ruthenium shows the games open to your local network and joins servers on it.";
+
 fn info_plist(version: &str, icon: bool) -> String {
     let icon = if icon {
         "\t<key>CFBundleIconFile</key>\n\t<string>ruthenium</string>\n"
@@ -234,6 +248,7 @@ fn info_plist(version: &str, icon: bool) -> String {
 {icon}\
 \t<key>LSMinimumSystemVersion</key>\n\t<string>{MINIMUM_MACOS}</string>\n\
 \t<key>LSApplicationCategoryType</key>\n\t<string>public.app-category.games</string>\n\
+\t<key>NSLocalNetworkUsageDescription</key>\n\t<string>{LOCAL_NETWORK}</string>\n\
 \t<key>NSHighResolutionCapable</key>\n\t<true/>\n\
 \t<key>NSSupportsAutomaticGraphicsSwitching</key>\n\t<true/>\n\
 </dict>\n\
@@ -283,6 +298,15 @@ mod tests {
     fn the_build_is_made_for_the_oldest_macos_the_bundle_claims() {
         let config = include_str!("../../.cargo/config.toml");
         assert!(config.contains(&format!("MACOSX_DEPLOYMENT_TARGET = \"{MINIMUM_MACOS}\"")));
+    }
+
+    #[test]
+    fn only_a_real_identity_gets_the_hardened_runtime() {
+        assert_eq!(codesign_args("-"), ["--force", "--deep", "--sign", "-"]);
+        let id = "Developer ID Application: Someone (ABCDE12345)";
+        let args = codesign_args(id);
+        assert_eq!(&args[..4], ["--force", "--deep", "--sign", id]);
+        assert!(args.ends_with(&["--options", "runtime", "--timestamp"]));
     }
 
     #[test]

@@ -31,10 +31,8 @@ use crate::player::{
 };
 use crate::shape::Aabb;
 
-mod click;
 mod loose;
 mod pushed;
-pub(crate) use click::{Click, Lookup, Mount, MountState};
 pub(crate) use loose::{Loose, OrbTarget};
 
 /// What kind of vehicle an entity type is, for the client's simulation.
@@ -112,7 +110,7 @@ pub(crate) struct Body {
     // AbstractBoat.
     status: Option<Status>,
     old_status: Option<Status>,
-    out_of_control_ticks: f32,
+    pub(crate) out_of_control_ticks: f32,
     pub(crate) delta_rotation: f32,
     /// The rider's keys, as its last tick set them: left, right, forward, backward.
     pub(crate) input: [bool; 4],
@@ -224,7 +222,7 @@ fn normalize(v: [f64; 3]) -> [f64; 3] {
 const SUFFOCATING: &str = "minecraft:suffocating";
 
 /// `AbstractHorse`'s flag bits.
-const HORSE_TAMED: u8 = 2;
+pub(crate) const HORSE_TAMED: u8 = 2;
 const HORSE_EATING: u8 = 16;
 const HORSE_STANDING: u8 = 32;
 
@@ -890,6 +888,10 @@ impl Entity {
             }
             _ => {}
         }
+        let y_rot = self.y_rot;
+        if let Some(m) = &mut self.mob {
+            m.steered(y_rot);
+        }
     }
 
     /// `AbstractHorse.executeRidersJump`.
@@ -1089,7 +1091,7 @@ impl Entity {
         let height = (if self.removed {
             0.009999999776482582
         } else {
-            self.body_anchor(driver, game_time, scale)
+            self.body_anchor(driver, game_time, 0.0, scale)
         }) as f32;
         if self.passengers.len() > 1 && !driver {
             offset = -0.7;
@@ -1100,8 +1102,14 @@ impl Entity {
         )
     }
 
-    /// `getBodyAnchorAnimationYOffset` at the tick (no partial tick).
-    fn body_anchor(&self, is_front: bool, game_time: i64, scale: f32) -> f64 {
+    /// `getBodyAnchorAnimationYOffset`.
+    pub(crate) fn body_anchor(
+        &self,
+        is_front: bool,
+        game_time: i64,
+        partial: f32,
+        scale: f32,
+    ) -> f64 {
         let age_sit_offset = if self.baby { 0.09375 } else { 0.375 };
         let mut base = f64::from(self.size.height) - age_sit_offset;
         let sitting_difference = scale * 1.43;
@@ -1119,7 +1127,11 @@ impl Entity {
                     if is_front { 0.6f32 } else { 0.35 },
                 )
             };
-            let pose_time = mth_clamp(self.pose_time(game_time) as f32 + 0.0, 0.0, duration as f32);
+            let pose_time = mth_clamp(
+                self.pose_time(game_time) as f32 + partial,
+                0.0,
+                duration as f32,
+            );
             let first = pose_time < half as f32;
             let part = if first {
                 pose_time / half as f32
@@ -1854,8 +1866,10 @@ impl Entity {
             e: self,
             controlled,
         };
-        let froze = crate::player::check_inside_blocks(&mut walker, env, movements);
-        if froze && self.alive() {
+        // (Whether it burns is left to the server, which says so at once: only a player
+        // is a second in the fire first.)
+        let met = crate::player::check_inside_blocks(&mut walker, env, movements);
+        if met.froze && self.alive() {
             self.body_mut().in_powder_snow = true;
         }
     }

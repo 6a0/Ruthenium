@@ -403,6 +403,8 @@ pub enum Action {
     EditServer,
     DeleteServer,
     Refresh,
+    /// The server list: start looking for games on the local network.
+    LookForLan,
     /// Forms: the main button (Done, Join, Delete) and Cancel.
     Confirm,
     Cancel,

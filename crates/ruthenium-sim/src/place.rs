@@ -17,6 +17,7 @@ use crate::item::Stack;
 use crate::pick::BlockHit;
 use crate::player::LocalPlayer;
 use crate::shape::Axis;
+use crate::sound::{Pitch, UseSound};
 
 /// What placing reads of the player (`UseOnContext.getPlayer()`), taken as the
 /// click happens.
@@ -314,7 +315,7 @@ pub fn block_item_use_on_as_placed(
         return plain;
     }
     if stack.c.consumable.is_some() {
-        return crate::interact::plain_item_use(p, hand);
+        return crate::interact::plain_item_use(p, w.items, hand);
     }
     placed
 }
@@ -353,8 +354,15 @@ pub fn place(w: &mut World<'_>, p: &mut LocalPlayer, ctx: PlaceContext) -> Outco
         // Block entity data is the server's.
         block::set_placed_by(w, p, placed, pos, ctx.hand());
     }
-    w.sounds
-        .push(crate::sound::BlockSound::Place { pos, state: placed });
+    if stack.c.is("SolidBucketItem") {
+        // `SolidBucketItem.getPlaceSound`, as loud and high as powder snow's own.
+        let event = "minecraft:item.bucket.empty_powder_snow";
+        w.use_sounds
+            .push(UseSound::block(pos, event).pitch(Pitch::Fixed(0.8)));
+    } else {
+        w.sounds
+            .push(crate::sound::BlockSound::Place { pos, state: placed });
+    }
     let infinite = p.infinite_materials();
     p.inventory.hand_mut(ctx.hand()).consume(1, infinite);
     Outcome::Success

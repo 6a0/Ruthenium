@@ -62,7 +62,9 @@ use crate::terrain::{CameraPose, View};
 
 mod display_block;
 mod entities;
+mod flames;
 mod gui_entity;
+mod leashes;
 pub mod lightning;
 mod maps;
 mod mob_anims;
@@ -1816,6 +1818,8 @@ impl std::fmt::Debug for GuiItems {
 #[derive(Default)]
 pub(crate) struct GuiPlayer {
     instances: Vec<Instance>,
+    /// The flames on it.
+    flames: Vec<LitQuad>,
     /// Its see-through parts' ranges, back to front by their depth in the GUI.
     sorted: Vec<(f32, std::ops::Range<usize>)>,
     /// Scissor rectangle `[x0, y0, x1, y1]` in physical pixels.
@@ -1824,7 +1828,7 @@ pub(crate) struct GuiPlayer {
 
 impl GuiPlayer {
     pub(crate) fn is_empty(&self) -> bool {
-        self.instances.is_empty()
+        self.instances.is_empty() && self.flames.is_empty()
     }
 }
 
@@ -4445,6 +4449,8 @@ pub(crate) struct BlockEntityRenderer {
     owner: Option<Owner>,
     /// Bitmask of animated block-atlas sprite indices referenced by gathered models/items.
     pub(super) active_block_animated: u128,
+    /// The world's flames as last gathered, for those a GUI shows.
+    flames: Option<flames::Flames>,
     /// CPU copy of the active 16×16 lightmap (`0x00BB_GGRR`, indexed by `(sky << 4) | block`)
     /// so `model.vert`, `model_fast_vert.glsl`, and `sign_vert.glsl` skip per-vertex
     /// `textureLod(lightmap)` fetches.
@@ -4986,6 +4992,7 @@ impl BlockEntityRenderer {
             item_world: Some(Box::default()),
             owner: None,
             active_block_animated: 0,
+            flames: None,
             lightmap_rgb: [0x00FF_FFFF; 256],
             lightmap_rev: 1,
             held_assets_rev: 1,
@@ -5592,6 +5599,7 @@ impl BlockEntityRenderer {
             } else {
                 self.mob_textures_waiting.remove(&path)
             };
+            let image = image.or_else(|| (path == leashes::PLAIN).then(leashes::plain_picture));
             let image = image.or_else(|| {
                 let resources = self.resources.as_ref()?;
                 entity_picture(resources, &path, self.gpu.caps().max_image_dimension_2d)
@@ -6932,7 +6940,7 @@ impl BlockEntityRenderer {
                     continue;
                 }
                 let Some(r) = e.avatar.as_deref() else {
-                    if e.look.is_some() || e.mob.is_some() || e.name.is_some() {
+                    if e.is_drawn() {
                         self.non_avatar_entities.push(idx as u32);
                     }
                     continue;
@@ -7417,6 +7425,8 @@ impl BlockEntityRenderer {
         if order.len() > 1 && !order.windows(2).all(|w| w[0].0 <= w[1].0) {
             order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         }
+        let flames =
+            flames::Flames::new(axes, frame.environment.cardinal_light, table, block_atlas);
         let mut probes = terrain.probe_cache();
         let terrain_epoch = terrain.epoch();
         let terrain_stamp = terrain.stamp();
@@ -7507,6 +7517,32 @@ impl BlockEntityRenderer {
                 here,
                 tick_slot,
             } = visible[vis_idx as usize];
+            // Its flames (`displayFireAnimation`), whichever way it is drawn itself, and
+            // of one that can't be seen as well.
+            let may_burn = tick_slot == u32::MAX
+                || player_tick.avatars[tick_slot as usize].flags & TA_ON_FIRE != 0;
+            if may_burn
+                && atlases.blocks.is_some()
+                && let Some(e) = if idx as usize == own_idx {
+                    frame.own.as_ref()
+                } else {
+                    entities.get(idx as usize)
+                }
+                && let Some(r) = e.avatar.as_deref()
+                && r.on_fire
+                && !r.spectator
+            {
+                let eyes = [here[0], here[1] + f64::from(r.eye_height), here[2]];
+                let sky =
+                    (probes.probe(eyes.map(|c| c.floor() as i32))).map_or(15, |p| p.sky_light);
+                let mut from: [f32; 3] = std::array::from_fn(|i| (here[i] - camera[i]) as f32);
+                // (`AvatarRenderer.getRenderOffset`.)
+                if e.pose == ruthenium_sim::entity::pose::CROUCHING {
+                    from[1] -= r.scale * 2.0 / 16.0;
+                }
+                flames.add(from, r.size, sky, &mut self.lit_quads[LIT_CUTOUT]);
+                self.active_block_animated |= flames.anims;
+            }
             // Ultra-fast settled sub-tick path: skips `entities[idx]` and `Box<AvatarRecord>`
             // heap dereferences completely across ALL standing, turning, and walking settled
             // players (with or without held items) in `crowd`!
@@ -10199,11 +10235,47 @@ impl BlockEntityRenderer {
         }
         std::mem::swap(&mut self.instances, &mut world);
         let scissor = preview.rect.map(|c| (c as f32 * gui_scale).round() as i32);
+        let burns = r.on_fire && !r.spectator;
+        let crouches = p.pose == ruthenium_sim::player::Pose::Crouching;
+        let size = r.size.map(|c| c / r.scale);
         GuiPlayer {
             instances: world,
+            flames: self.gui_flames(burns, gui_transform, crouches, size, atlases.blocks),
             sorted,
             scissor,
         }
+    }
+
+    /// The world's flames, for those a GUI shows: whatever else is in view.
+    pub(crate) fn set_flames(
+        &mut self,
+        axes: [[f32; 3]; 3],
+        cardinal: CardinalLight,
+        table: &BlockTable,
+        atlas: TextureId,
+    ) {
+        self.flames = Some(flames::Flames::new(axes, cardinal, table, atlas));
+    }
+
+    /// The flames on an entity of this size at scale 1 in a GUI, if it `burns`, whose own
+    /// space `at` places there.
+    fn gui_flames(
+        &mut self,
+        burns: bool,
+        at: Affine,
+        crouches: bool,
+        size: [f32; 2],
+        atlas: Option<TextureId>,
+    ) -> Vec<LitQuad> {
+        let mut out = Vec::new();
+        if burns
+            && atlas.is_some()
+            && let Some(flames) = &self.flames
+        {
+            flames.add_gui(at, crouches, size, &mut out);
+            self.active_block_animated |= flames.anims;
+        }
+        out
     }
 
     /// Draws the inventory player preview gathered by [`Self::gather_gui_player`] into
@@ -10220,7 +10292,7 @@ impl BlockEntityRenderer {
         indices: (vk::Buffer, u64),
         player: &mut GuiPlayer,
     ) {
-        if player.instances.is_empty() {
+        if player.is_empty() {
             return;
         }
         let Some(range) = self.pool.resolve(self.range).filter(|_| self.ready) else {
@@ -10253,6 +10325,14 @@ impl BlockEntityRenderer {
         std::mem::swap(&mut self.instances, &mut player.instances);
         self.shadows = shadows;
         self.sorted = sorted;
+        if !player.flames.is_empty() {
+            let world = std::mem::take(&mut self.lit_quads);
+            std::mem::swap(&mut self.lit_quads[LIT_CUTOUT], &mut player.flames);
+            // SAFETY: the caller's.
+            unsafe { self.draw_lit_quads(pass, frame_data, &view, &Fog::NONE, lightmap) };
+            std::mem::swap(&mut self.lit_quads[LIT_CUTOUT], &mut player.flames);
+            self.lit_quads = world;
+        }
         pass.reset_scissor();
     }
 
@@ -10294,6 +10374,7 @@ impl BlockEntityRenderer {
             .collect();
         GuiPlayer {
             instances,
+            flames: Vec::new(),
             sorted: Vec::new(),
             scissor: rect.map(|c| (c as f32 * gui_scale).round() as i32),
         }

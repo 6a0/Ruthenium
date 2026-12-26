@@ -58,6 +58,7 @@ use crate::biome::Climate;
 use crate::blocks::{BlockTags, Blocks};
 use crate::clock::{self, TickClock};
 use crate::effect::Effect;
+use crate::entity::leash::find_holders;
 use crate::entity::{Entities, EntityTypes, Local as LocalInfo, PlayerInfos, Teams, TickContext};
 use crate::environment::{Clocks, Environment, LocalRegistries};
 use crate::first_person::{self, Destruction};
@@ -299,6 +300,23 @@ pub enum SessionEvent {
         pages: Vec<String>,
         owner: String,
     },
+    /// `LocalPlayer.openMinecartCommandBlock`: a command block minecart was clicked,
+    /// opening `MinecartCommandBlockEditScreen` client-side.
+    OpenCommandCart {
+        entity: i32,
+        cart: crate::entity::CommandCart,
+    },
+    /// The minecart's last output, for its screen as it shows it again
+    /// ([`Session::command_cart_track`]).
+    CommandCartOutput {
+        entity: i32,
+        output: Option<Arc<ruthenium_protocol::nbt::Tag>>,
+    },
+    /// The minecart whose screen opened last is gone, and so its screen
+    /// (`AbstractCommandBlockEditScreen.tick`).
+    CommandCartGone {
+        entity: i32,
+    },
     /// `ClientAdvancements.update` earned a toast (`AdvancementToast`): the advancement's
     /// display.
     AdvancementToast(Arc<crate::advancements::Display>),
@@ -351,6 +369,17 @@ enum Command {
         hand: crate::inventory::Hand,
         pages: Vec<String>,
         title: Option<String>,
+    },
+    /// The button of a command block minecart's screen that keeps its last output.
+    TrackCommandCart {
+        entity: i32,
+        on: bool,
+    },
+    /// `ServerboundSetCommandMinecartPacket`.
+    SetCommandCart {
+        entity: i32,
+        command: String,
+        track_output: bool,
     },
 }
 
@@ -1616,6 +1645,23 @@ impl Session {
             .push_control(Command::EditBook { hand, pages, title });
     }
 
+    /// Whether the command block minecart keeps its last output (`setTrackOutput`):
+    /// this client's alone until the command is set. Switched on, its last output comes
+    /// back ([`SessionEvent::CommandCartOutput`]).
+    pub fn command_cart_track(&self, entity: i32, on: bool) {
+        self.handoff
+            .push_control(Command::TrackCommandCart { entity, on });
+    }
+
+    /// Done on a command block minecart's screen (`onDone`).
+    pub fn set_command_cart(&self, entity: i32, command: String, track_output: bool) {
+        self.handoff.push_control(Command::SetCommandCart {
+            entity,
+            command,
+            track_output,
+        });
+    }
+
     /// Where the pointer is over a screen as the frame ends, in GUI units, on a GUI of
     /// that size; `drag`: it moved this frame with a button held.
     pub fn set_pointer(&self, pointer: Pointer, drag: bool) {
@@ -1745,6 +1791,8 @@ struct Game {
     section_wait: u64,
     section_shown: Arc<std::sync::atomic::AtomicU64>,
     started: Instant,
+    /// The command block minecart whose screen was opened last (it may be shut since).
+    command_cart_open: Option<i32>,
     /// Tests set the millisecond clock by hand.
     manual_ms: Option<i64>,
     /// Until when (ms) the game thread stays busy with a login, handling nothing else.
@@ -2161,6 +2209,7 @@ impl Game {
             seen_code_of_conduct: false,
             waiting_for_code_of_conduct: false,
             play_packets: 0,
+            command_cart_open: None,
             world: None,
             physics,
             tags: BlockTags::new(),
@@ -2416,7 +2465,54 @@ impl Game {
                 }
             }
             Command::EditBook { hand, pages, title } => self.edit_book(hand, pages, title),
+            Command::TrackCommandCart { entity, on } => self.track_command_cart(entity, on),
+            Command::SetCommandCart {
+                entity,
+                command,
+                track_output,
+            } => self.set_command_cart(entity, &command, track_output),
             Command::SeenAdvancements(action) => self.advancements_seen(action),
+        }
+    }
+
+    fn command_cart(&mut self, entity: i32) -> Option<&mut crate::entity::CommandCart> {
+        let e = self.world.as_mut()?.entities.get_mut(entity)?;
+        e.command_cart.as_deref_mut()
+    }
+
+    fn track_command_cart(&mut self, entity: i32, on: bool) {
+        let Some(cart) = self.command_cart(entity) else {
+            return;
+        };
+        cart.track_output = on;
+        if on {
+            let output = cart.last_output.clone();
+            let _ = self
+                .events
+                .send(SessionEvent::CommandCartOutput { entity, output });
+        }
+    }
+
+    /// `AbstractCommandBlockEditScreen.onDone`.
+    fn set_command_cart(&mut self, entity: i32, command: &str, track_output: bool) {
+        if self.phase != Phase::Play {
+            return;
+        }
+        self.connection
+            .send(play::set_command_minecart(entity, command, track_output));
+        if !track_output && let Some(cart) = self.command_cart(entity) {
+            cart.last_output = None;
+        }
+    }
+
+    /// `AbstractCommandBlockEditScreen.tick`: the screen of a minecart that is gone
+    /// closes.
+    fn command_cart_tick(&mut self) {
+        if let Some(entity) = self.command_cart_open
+            && self.command_cart(entity).is_none()
+        {
+            self.command_cart_open = None;
+            let _ = self.events.send(SessionEvent::CommandCartGone { entity });
         }
     }
 
@@ -2866,6 +2962,7 @@ impl Game {
         let reduced_debug_info = self.reduced_debug_info;
         let server_policy = &self.server_policy;
         let item_tags = &self.item_tags;
+        let items = self.physics.as_ref().map(|p| &*p.items);
         // (Frozen while a step runs too, and stepping: the debug screen's "frozen -
         // stepping", DebugEntryTps.java:31-33.)
         let rates = &w.tick_rate_manager;
@@ -3075,6 +3172,7 @@ impl Game {
                 }
                 f.hud
                     .fill(hud, p, hardcore, left_handed, target_alive, item_tags);
+                f.hud.main_hand_uses = interact::saturation_main_hand_takes_use(p, items);
                 f.hud.first_person = camera_type.is_first_person();
                 f.hud.camera_front = camera_type.is_mirrored();
                 f.hud.ping = ping;
@@ -3108,7 +3206,7 @@ impl Game {
                     scoreboard,
                 );
                 r.invisible = p.data.flags & crate::player::flag::INVISIBLE != 0;
-                r.on_fire = p.data.flags & crate::player::flag::ON_FIRE != 0;
+                r.on_fire = p.is_on_fire();
                 r.sleeping = p.is_sleeping();
                 r.spin_attack = p.is_auto_spin_attack();
                 r.ticks_since_kinetic_hit = p
@@ -3183,8 +3281,8 @@ impl Game {
                             baby: e.baby,
                             age: e.tick_count,
                             size: [e.size.width, e.size.height],
-                            eye_height: e.info().eye_height,
-                            flags: e.shared_flags,
+                            eye_height: e.eye_height(),
+                            flags: e.shown_flags(),
                             vehicle: e.vehicle,
                             look: e.look_for_frame(|[x, y, z]| w.level.block(x, y, z)),
                             mob: w
@@ -3204,8 +3302,10 @@ impl Game {
                                 hud_hidden,
                             ),
                             outline,
+                            leash: e.leash_record(w.entities.game_time()),
                         });
                     }
+                    find_holders(&mut list);
                     riders_of(p.entity_id, &list, &mut self.entities_riders);
                     self.entities_snapshot = Arc::new(list);
                     self.entities_dropped_snapshot = dropped;
@@ -3824,8 +3924,8 @@ impl Game {
         crate::use_on::Transformers::from_registry(entries, &vanilla)
     }
 
-    /// The items read the enchantment registry the server sent (a riptide trident's
-    /// spin).
+    /// The items read the registries the server sent: enchantments (a riptide trident's
+    /// spin), trims, banner patterns and instruments (goat horns).
     fn configure_enchantments(&mut self) {
         let Some(physics) = &mut self.physics else {
             return;
@@ -3862,6 +3962,10 @@ impl Game {
                     .unwrap_or(&e.id)
                     .into()
             })
+            .collect();
+        items.instruments = registry("minecraft:instrument")
+            .iter()
+            .map(crate::item::Instrument::from_registry)
             .collect();
         physics.items = std::sync::Arc::new(items);
     }
@@ -3965,6 +4069,7 @@ impl Game {
         if self.world.is_some() {
             self.tick_chat_keys();
         }
+        self.command_cart_tick();
         let Some(w) = &mut self.world else {
             return;
         };
@@ -4181,6 +4286,11 @@ impl Game {
             self.connection.send(play::client_tick_end());
             return;
         };
+        // The level events of the player's own actions, which the server sends to the
+        // others only.
+        let mut level_events = Vec::new();
+        // The entities its clicks took out of the level.
+        let mut scooped = Vec::new();
         if let (true, Some(hit)) = (keybinds, hit) {
             let mut world = interact::World::new(
                 &mut w.level,
@@ -4192,6 +4302,7 @@ impl Game {
             )
             .with_players(&self.players)
             .with_items(&physics.items)
+            .with_uuid(self.uuid)
             .with_item_tags(&self.item_tags)
             .with_transformers(&self.transformers)
             .with_recipe_sets(&self.recipe_sets)
@@ -4222,8 +4333,13 @@ impl Game {
             for s in world.sounds.drain(..) {
                 self.sounds.block(s, &physics.blocks);
             }
+            for s in world.use_sounds.drain(..) {
+                self.sounds.use_sound(s);
+            }
+            level_events.append(&mut world.level_events);
             let open_book_edit = world.open_book_edit.take();
-            world.take_mount_changes().apply(&mut w.entities);
+            let open_command_cart = world.open_command_cart.take();
+            scooped = world.take_click_changes().apply(&mut w.entities);
             // The attacks sent wait for their sounds (the Combo Counter's stronger hits).
             for target in w.game_mode.attacked.drain(..) {
                 self.hud.hits.attack_sent(target, self.hud.ticks());
@@ -4240,6 +4356,18 @@ impl Game {
                 let _ = self
                     .events
                     .send(SessionEvent::OpenBookEdit { hand, pages, owner });
+            }
+            if let Some(entity) = open_command_cart
+                && let Some(cart) = w
+                    .entities
+                    .get(entity)
+                    .and_then(|e| e.command_cart.as_deref())
+            {
+                self.command_cart_open = Some(entity);
+                let cart = cart.clone();
+                let _ = self
+                    .events
+                    .send(SessionEvent::OpenCommandCart { entity, cart });
             }
         }
         // The cracks of the block the player is breaking, as the breaking last told
@@ -4323,6 +4451,11 @@ impl Game {
             }
             self.local_player_sound(s);
         }
+        for (event, pos) in level_events {
+            self.event_level_event(event, pos, 0);
+        }
+        self.particle_entities_removed(&scooped);
+        self.event_entities_removed(&scooped);
         // `handlePortalTransitionEffect` (LocalPlayer.java:961): in a nether portal, a
         // screen not allowed there closes, before the tick's position is sent.
         if portal.close_screen {
@@ -5690,6 +5823,19 @@ impl Game {
                             let last = &mut w.player.first_person.last_kinetic_hit;
                             if last.is_none_or(|time| w.game_time.saturating_sub(time) > 10) {
                                 *last = Some(w.game_time);
+                                // `KineticWeapon.makeLocalHitSound`.
+                                let p = &w.player;
+                                let hit = &p.active_item().c.spear_hit_sound;
+                                if let Some(event) = hit.as_ref().and_then(|s| s.event()) {
+                                    let at = crate::sound::SoundAt::Entity {
+                                        id: p.entity_id,
+                                        position: p.position,
+                                    };
+                                    self.sounds.use_sound(crate::sound::UseSound {
+                                        at,
+                                        ..crate::sound::UseSound::player(p.position, event)
+                                    });
+                                }
                             }
                         }
                         ENTITY_EVENT_USE_ITEM_COMPLETE => {
@@ -5792,6 +5938,11 @@ impl Game {
                     if let Some(physics) = &self.physics {
                         w.entities.set_worn(entity_id, &slots, &physics.items);
                     }
+                }
+            }
+            play::Clientbound::SetEntityLink { entity_id, holder } => {
+                if let Some(w) = &mut self.world {
+                    w.entities.set_leash(entity_id, holder);
                 }
             }
             play::Clientbound::SetSimulationDistance { distance } => {
@@ -6295,6 +6446,7 @@ mod tests {
     mod bundle_use;
     mod clicks;
     mod debug_keys;
+    mod entity_use;
     mod music;
     mod options;
     mod outline;
@@ -8891,6 +9043,84 @@ mod tests {
         assert_eq!(ticks_frozen(&r), 1);
     }
 
+    /// The player burns from the tick it is in fire or lava, not once the server says so
+    /// (`BaseFireBlock.fireIgnite` on the client), also in creative; water, a full cauldron
+    /// and rain put it out, and only what puts out last counts.
+    #[test]
+    fn the_player_burns_at_once_in_what_sets_it_alight() {
+        use ruthenium_data::v26_3::registries::Block;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let mut f = r.frame(50);
+        for _ in 0..80 {
+            f = r.frame(50);
+        }
+        assert!(f.player.on_ground);
+        let feet = f.player.position.map(|c| c.floor() as i32);
+        let head = [feet[0], feet[1] + 1, feet[2]];
+        let mut burns = |blocks: [Block; 2], ticks: usize| {
+            for (pos, block) in [feet, head].into_iter().zip(blocks) {
+                let state = block.default_state().id();
+                r.packet(play::Clientbound::BlockUpdate { pos, state });
+            }
+            for _ in 1..ticks {
+                r.frame(50);
+            }
+            let f = r.frame(50);
+            let p = &r.game.world.as_ref().unwrap().player;
+            assert_eq!(p.data.flags & crate::player::flag::ON_FIRE, 0);
+            assert_eq!(p.shown_flags() & 1 != 0, p.is_on_fire());
+            assert_eq!(f.player.first_person.on_fire, p.is_on_fire());
+            p.is_on_fire()
+        };
+        assert!(!burns([Block::Air, Block::Air], 1));
+        assert!(burns([Block::Fire, Block::Air], 1));
+        assert!(burns([Block::Fire, Block::Air], 30));
+        assert!(!burns([Block::Air, Block::Air], 1));
+        assert!(burns([Block::SoulFire, Block::Air], 1));
+        assert!(burns([Block::Lava, Block::Air], 1));
+        assert!(!burns([Block::Water, Block::Air], 1));
+        assert!(!burns([Block::PowderSnow, Block::Air], 1));
+        assert!(!burns([Block::Fire, Block::Water], 1));
+        assert!(burns([Block::LavaCauldron, Block::Air], 1));
+        assert!(!burns([Block::WaterCauldron, Block::Fire], 1));
+        assert!(burns([Block::Cauldron, Block::Fire], 1));
+        assert!(!burns([Block::Air, Block::Air], 3));
+        // One of no burning time never does.
+        let burning = |r: &mut Rig, time| {
+            let p = &mut r.game.world.as_mut().unwrap().player;
+            p.attributes.burning_time.base = time;
+        };
+        r.packet(play::Clientbound::BlockUpdate {
+            pos: feet,
+            state: Block::Fire.default_state().id(),
+        });
+        let lit = |r: &mut Rig| {
+            r.frame(50);
+            r.game.world.as_ref().unwrap().player.is_on_fire()
+        };
+        assert!(lit(&mut r));
+        burning(&mut r, 0.0);
+        assert!(!lit(&mut r));
+        burning(&mut r, 1.0);
+        for (game_type, burns) in [(1, true), (3, false), (0, true)] {
+            let p = &mut r.game.world.as_mut().unwrap().player;
+            p.set_game_type(game_type);
+            p.spectator = game_type == play::SPECTATOR;
+            assert_eq!(lit(&mut r), burns, "game type {game_type}");
+        }
+        // Rain puts it out (`isInRain`).
+        let mut rain = |rain| {
+            let w = r.game.world.as_mut().unwrap();
+            (w.level.weather.possible, w.level.weather.rain) = (true, rain);
+            lit(&mut r)
+        };
+        assert!(!rain(1.0));
+        assert!(rain(0.0));
+    }
+
     /// A spyglass narrows the view only from the eyes
     /// (`AbstractClientPlayer.getFieldOfViewModifier`'s `firstPerson`).
     #[test]
@@ -8932,6 +9162,88 @@ mod tests {
             "{}",
             f.player.fov.now
         );
+    }
+
+    /// What the player uses is heard by it at once, for the server sends those sounds to
+    /// the others only: a spyglass, a goat horn (by the instruments the server listed),
+    /// and wax, whose particles come with it.
+    #[test]
+    fn the_players_own_uses_are_heard_and_seen() {
+        use ruthenium_data::v26_3::registries::DataComponentType as Kind;
+        use ruthenium_protocol::item::{Component, ComponentPatch, Holder, ItemStack};
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.game.configured.registries.push((
+            "minecraft:instrument".into(),
+            vec![
+                entry("minecraft:admire_goat_horn", None),
+                entry("minecraft:call_goat_horn", None),
+            ],
+        ));
+        r.game.configure_enchantments();
+        let give = |r: &mut Rig, name: &str, added| {
+            r.packet(play::Clientbound::SetPlayerInventory {
+                slot: 0,
+                item: ItemStack {
+                    item: ruthenium_data::v26_3::registries::Item::from_name(name)
+                        .unwrap()
+                        .id() as i32,
+                    count: 1,
+                    patch: ComponentPatch {
+                        added,
+                        ..Default::default()
+                    },
+                },
+            });
+        };
+        let click = |r: &mut Rig, use_down| {
+            r.game.sounds.local_played.clear();
+            r.frame_with(
+                50,
+                FrameInput {
+                    use_down,
+                    use_clicks: u32::from(use_down),
+                    ..FrameInput::default()
+                },
+            );
+            let mut played = std::mem::take(&mut r.game.sounds.local_played);
+            played.retain(|e| e.starts_with("minecraft:item."));
+            played
+        };
+        give(&mut r, "minecraft:spyglass", Vec::new());
+        assert_eq!(click(&mut r, true), ["minecraft:item.spyglass.use"]);
+        assert_eq!(click(&mut r, false), ["minecraft:item.spyglass.stop_using"]);
+        for _ in 0..5 {
+            click(&mut r, false);
+        }
+        let call = Component::Instrument(Holder::Id(1));
+        give(
+            &mut r,
+            "minecraft:goat_horn",
+            vec![(Kind::Instrument.id() as i32, call)],
+        );
+        assert_eq!(click(&mut r, true), ["minecraft:item.goat_horn.sound.5"]);
+        let p = &r.game.world.as_ref().unwrap().player;
+        assert!(p.is_using_item());
+        assert!(p.cooldowns.is_on_cooldown(p.hand(Hand::Main)));
+        for _ in 0..5 {
+            click(&mut r, false);
+        }
+        // Copper where the player looks, two blocks to the south.
+        r.packet(play::Clientbound::BlockUpdate {
+            pos: [8, 1, 10],
+            state: crate::block::state::default_of("minecraft:copper_block"),
+        });
+        give(&mut r, "minecraft:honeycomb", Vec::new());
+        let seen = |r: &Rig| {
+            let c = r.game.particles.engine.counts();
+            c.0 + c.1
+        };
+        let before = seen(&r);
+        assert_eq!(click(&mut r, true), ["minecraft:item.honeycomb.wax_on"]);
+        assert!(seen(&r) > before);
     }
 
     /// `PlayerState::sight` is the player's effects as the frame has them, and a

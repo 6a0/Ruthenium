@@ -16,6 +16,8 @@ use crate::inventory::Hand;
 use crate::place::PlaceContext;
 use crate::player::LocalPlayer;
 use crate::shape::Axis;
+use crate::sound::using::{Moving, set_sound};
+use crate::sound::{Pitch, UseSound};
 
 /// The (class, behaviour) pairs this group answers for; every pair the export lists
 /// must be in some group's list (see [`super`]'s coverage test).
@@ -386,26 +388,27 @@ pub(super) fn use_without_item(
         // shut (`UPDATE_CLIENTS | UPDATE_IMMEDIATE`; the other half follows through
         // its shape update). Iron doors pass.
         Class::DoorBlock if opens_by_hand(w, u.state, "DoorBlock.type") => {
-            w.set_block(
-                u.pos,
-                state::cycle(u.state, "open"),
-                flags::CLIENTS | flags::IMMEDIATE,
-            );
+            let new = state::cycle(u.state, "open");
+            w.set_block(u.pos, new, flags::CLIENTS | flags::IMMEDIATE);
+            let open = state::get_bool(new, "open");
+            moved_sound(w, u, "DoorBlock.type", Moving::Door { open });
             Outcome::Success
         }
         // `TrapDoorBlock.useWithoutItem`: the same for trapdoors, with
         // `UPDATE_CLIENTS` only.
         Class::TrapDoorBlock if opens_by_hand(w, u.state, "TrapDoorBlock.type") => {
-            w.set_block(u.pos, state::cycle(u.state, "open"), flags::CLIENTS);
+            let new = state::cycle(u.state, "open");
+            w.set_block(u.pos, new, flags::CLIENTS);
+            let open = state::get_bool(new, "open");
+            moved_sound(w, u, "TrapDoorBlock.type", Moving::Trapdoor { open });
             Outcome::Success
         }
         Class::DoorBlock | Class::TrapDoorBlock => Outcome::Pass,
         Class::FenceGateBlock => {
-            w.set_block(
-                u.pos,
-                gate_toggled(p, u.state),
-                flags::CLIENTS | flags::IMMEDIATE,
-            );
+            let new = gate_toggled(p, u.state);
+            w.set_block(u.pos, new, flags::CLIENTS | flags::IMMEDIATE);
+            let open = state::get_bool(new, "open");
+            moved_sound(w, u, "FenceGateBlock.type", Moving::FenceGate { open });
             Outcome::Success
         }
         // `FenceBlock.useWithoutItem` ties the player's leashed mobs to the fence on
@@ -554,6 +557,15 @@ fn is_snow(w: &World<'_>, above: u32) -> bool {
 fn base_block(w: &World<'_>, s: u32, field: &str, fallback: &str) -> u32 {
     let name = w.blocks.kind(s).field(field).unwrap_or(fallback);
     state::default_of(name)
+}
+
+/// The sound of a door, trapdoor or gate the player moved, by its set (in the
+/// constructor setting `field`).
+fn moved_sound(w: &mut World<'_>, u: &Use<'_>, field: &str, what: Moving) {
+    let set = w.blocks.kind(u.state).record_part(field, "name");
+    let event = set_sound(set.unwrap_or("oak"), what);
+    w.use_sounds
+        .push(UseSound::block(u.pos, event).pitch(Pitch::Range(0.9, 0.1)));
 }
 
 /// Whether the block's `BlockSetType` (in the constructor setting `field`) lets

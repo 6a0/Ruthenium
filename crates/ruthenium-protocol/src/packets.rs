@@ -1671,6 +1671,12 @@ pub mod play {
             vehicle: i32,
             passengers: Vec<i32>,
         },
+        /// `ClientboundSetEntityLinkPacket`: who holds an entity's leash (0: no one any
+        /// more).
+        SetEntityLink {
+            entity_id: i32,
+            holder: i32,
+        },
         /// `ClientboundSetPlayerTeamPacket`: method 0 adds the team, 1 removes it, 2
         /// changes it, 3 adds players (names, or UUIDs for other entities), 4 removes
         /// them.
@@ -2449,6 +2455,10 @@ pub mod play {
                         complete,
                     }
                 }
+                C::SetEntityLink => Clientbound::SetEntityLink {
+                    entity_id: r.i32()?,
+                    holder: r.i32()?,
+                },
                 C::SetPassengers => {
                     let vehicle = r.varint()?;
                     let n = r.count(usize::MAX)?;
@@ -3247,6 +3257,16 @@ pub mod play {
                 }
                 None => o.push(0),
             }
+        })
+    }
+
+    /// `ServerboundSetCommandMinecartPacket`: a command block minecart's command, and
+    /// whether it keeps its last output.
+    pub fn set_command_minecart(entity: i32, command: &str, track_output: bool) -> Vec<u8> {
+        wire::packet(pl::Serverbound::SetCommandMinecart.id(), |o| {
+            wire::write_varint(o, entity);
+            wire::write_string(o, command);
+            o.push(u8::from(track_output));
         })
     }
 
@@ -4593,6 +4613,19 @@ mod tests {
         let id = pl::Serverbound::PlayerAbilities.id() as u8;
         assert_eq!(play::player_abilities(true), [id, 2]);
         assert_eq!(play::player_abilities(false), [id, 0]);
+    }
+
+    /// The leashed entity and its holder, as plain ints.
+    #[test]
+    fn play_reads_leashes() {
+        let b = [0, 0, 1, 2, 0, 0, 0, 7];
+        assert_eq!(
+            play::Clientbound::decode(pl::Clientbound::SetEntityLink.id(), &b).unwrap(),
+            play::Clientbound::SetEntityLink {
+                entity_id: 258,
+                holder: 7,
+            }
+        );
     }
 
     #[test]

@@ -30,10 +30,12 @@ pub(super) enum AnimFamily {
     },
     Villager,
     Witch,
-    Illager {
-        spells: bool,
-    },
+    Illager(Illager),
     Quadruped,
+    Creeper,
+    Goat,
+    Hoglin,
+    Ravager,
     Equine,
     Wolf,
     Feline,
@@ -45,6 +47,7 @@ pub(super) enum AnimFamily {
     Blaze,
     Ghast,
     Silverfish,
+    Endermite,
     Phantom,
     Shulker,
     Bee,
@@ -53,6 +56,9 @@ pub(super) enum AnimFamily {
     Chicken,
     Vex,
     Fish,
+    Salmon,
+    Tadpole,
+    Pufferfish,
     Frog,
     Warden,
     Camel,
@@ -72,6 +78,15 @@ pub(super) enum AnimFamily {
     Parrot,
     Turtle,
     Wither,
+}
+
+/// Whose arms an illager holds how (`AbstractIllager.getArmPose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Illager {
+    Pillager,
+    Vindicator,
+    Evoker,
+    Illusioner,
 }
 
 /// Dynamic render-time scale override (`LivingEntityRenderer.scale`). Static scales are
@@ -94,7 +109,10 @@ pub(super) struct MobSpec {
     pub adult_texture: &'static str,
     pub baby_texture: Option<&'static str>,
     pub shadow_radius: f32,
+    /// `LivingEntity.getAgeScale` of a young one.
     pub baby_age_scale: f32,
+    /// What its shadow is made smaller by besides (`getShadowRadius`).
+    pub baby_shadow: f32,
     pub flip_degrees: f32,
     pub fullbright: bool,
     /// Uses `RenderTypes::entityCutoutCull` (back-face culling enabled) for the adult model.
@@ -122,6 +140,7 @@ const fn mob(
         baby_texture,
         shadow_radius,
         baby_age_scale: 0.5,
+        baby_shadow: 1.0,
         flip_degrees: 90.0,
         fullbright: false,
         cull_back: false,
@@ -337,7 +356,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
     ),
     // --- Villager / illager / witch ---
     MobSpec {
-        baby_age_scale: 0.25,
+        baby_shadow: 0.5,
         ..mob(
             "minecraft:villager",
             "minecraft:villager#main",
@@ -373,7 +392,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "illager/pillager",
         None,
         0.5,
-        AnimFamily::Illager { spells: false },
+        AnimFamily::Illager(Illager::Pillager),
     ),
     mob(
         "minecraft:vindicator",
@@ -382,7 +401,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "illager/vindicator",
         None,
         0.5,
-        AnimFamily::Illager { spells: false },
+        AnimFamily::Illager(Illager::Vindicator),
     ),
     mob(
         "minecraft:evoker",
@@ -391,7 +410,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "illager/evoker",
         None,
         0.5,
-        AnimFamily::Illager { spells: true },
+        AnimFamily::Illager(Illager::Evoker),
     ),
     mob(
         "minecraft:illusioner",
@@ -400,7 +419,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "illager/illusioner",
         None,
         0.5,
-        AnimFamily::Illager { spells: true },
+        AnimFamily::Illager(Illager::Illusioner),
     ),
     mob(
         "minecraft:vex",
@@ -421,7 +440,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
             "creeper/creeper",
             None,
             0.5,
-            AnimFamily::Quadruped,
+            AnimFamily::Creeper,
         )
     },
     mob(
@@ -487,7 +506,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
             "goat/goat",
             Some("goat/goat_baby"),
             0.7,
-            AnimFamily::Quadruped,
+            AnimFamily::Goat,
         )
     },
     mob(
@@ -506,7 +525,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "hoglin/hoglin",
         Some("hoglin/hoglin_baby"),
         0.7,
-        AnimFamily::Quadruped,
+        AnimFamily::Hoglin,
     ),
     mob(
         "minecraft:zoglin",
@@ -515,7 +534,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "hoglin/zoglin",
         Some("hoglin/zoglin_baby"),
         0.7,
-        AnimFamily::Quadruped,
+        AnimFamily::Hoglin,
     ),
     mob(
         "minecraft:ravager",
@@ -524,7 +543,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "illager/ravager",
         None,
         1.1,
-        AnimFamily::Quadruped,
+        AnimFamily::Ravager,
     ),
     // --- Companions, birds, mounts ---
     mob(
@@ -554,18 +573,15 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         0.4,
         AnimFamily::Feline,
     ),
-    MobSpec {
-        baby_age_scale: 0.6,
-        ..mob(
-            "minecraft:fox",
-            "minecraft:fox#main",
-            Some("minecraft:fox_baby#main"),
-            "fox/fox",
-            Some("fox/fox_baby"),
-            0.4,
-            AnimFamily::Fox,
-        )
-    },
+    mob(
+        "minecraft:fox",
+        "minecraft:fox#main",
+        Some("minecraft:fox_baby#main"),
+        "fox/fox",
+        Some("fox/fox_baby"),
+        0.4,
+        AnimFamily::Fox,
+    ),
     mob(
         "minecraft:chicken",
         "minecraft:chicken#main",
@@ -575,66 +591,51 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         0.3,
         AnimFamily::Chicken,
     ),
-    MobSpec {
-        baby_age_scale: 0.7,
-        ..mob(
-            "minecraft:horse",
-            "minecraft:horse#main",
-            Some("minecraft:horse_baby#main"),
-            "horse/horse_white",
-            Some("horse/horse_white_baby"),
-            0.75,
-            AnimFamily::Equine,
-        )
-    },
-    MobSpec {
-        baby_age_scale: 0.7,
-        ..mob(
-            "minecraft:donkey",
-            "minecraft:donkey#main",
-            Some("minecraft:donkey_baby#main"),
-            "horse/donkey",
-            Some("horse/donkey_baby"),
-            0.75,
-            AnimFamily::Equine,
-        )
-    },
-    MobSpec {
-        baby_age_scale: 0.7,
-        ..mob(
-            "minecraft:mule",
-            "minecraft:mule#main",
-            Some("minecraft:mule_baby#main"),
-            "horse/mule",
-            Some("horse/mule_baby"),
-            0.75,
-            AnimFamily::Equine,
-        )
-    },
-    MobSpec {
-        baby_age_scale: 0.7,
-        ..mob(
-            "minecraft:skeleton_horse",
-            "minecraft:skeleton_horse#main",
-            Some("minecraft:skeleton_horse_baby#main"),
-            "horse/horse_skeleton",
-            Some("horse/horse_skeleton_baby"),
-            0.75,
-            AnimFamily::Equine,
-        )
-    },
-    MobSpec {
-        baby_age_scale: 0.7,
-        ..mob(
-            "minecraft:zombie_horse",
-            "minecraft:zombie_horse#main",
-            Some("minecraft:zombie_horse_baby#main"),
-            "horse/horse_zombie",
-            Some("horse/horse_zombie_baby"),
-            0.75,
-            AnimFamily::Equine,
-        )
-    },
+    mob(
+        "minecraft:horse",
+        "minecraft:horse#main",
+        Some("minecraft:horse_baby#main"),
+        "horse/horse_white",
+        Some("horse/horse_white_baby"),
+        0.75,
+        AnimFamily::Equine,
+    ),
+    mob(
+        "minecraft:donkey",
+        "minecraft:donkey#main",
+        Some("minecraft:donkey_baby#main"),
+        "horse/donkey",
+        Some("horse/donkey_baby"),
+        0.75,
+        AnimFamily::Equine,
+    ),
+    mob(
+        "minecraft:mule",
+        "minecraft:mule#main",
+        Some("minecraft:mule_baby#main"),
+        "horse/mule",
+        Some("horse/mule_baby"),
+        0.75,
+        AnimFamily::Equine,
+    ),
+    mob(
+        "minecraft:skeleton_horse",
+        "minecraft:skeleton_horse#main",
+        Some("minecraft:skeleton_horse_baby#main"),
+        "horse/horse_skeleton",
+        Some("horse/horse_skeleton_baby"),
+        0.75,
+        AnimFamily::Equine,
+    ),
+    mob(
+        "minecraft:zombie_horse",
+        "minecraft:zombie_horse#main",
+        Some("minecraft:zombie_horse_baby#main"),
+        "horse/horse_zombie",
+        Some("horse/horse_zombie_baby"),
+        0.75,
+        AnimFamily::Equine,
+    ),
     MobSpec {
         baby_age_scale: 0.6,
         ..mob(
@@ -790,7 +791,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
             "endermite/endermite",
             None,
             0.3,
-            AnimFamily::Silverfish,
+            AnimFamily::Endermite,
         )
     },
     MobSpec {
@@ -824,7 +825,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         AnimFamily::Bee,
     ),
     MobSpec {
-        baby_age_scale: 0.25,
+        baby_shadow: 0.5,
         ..mob(
             "minecraft:strider",
             "minecraft:strider#main",
@@ -1019,7 +1020,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "fish/pufferfish",
         None,
         0.1,
-        AnimFamily::Fish,
+        AnimFamily::Pufferfish,
     ),
     mob(
         "minecraft:rabbit",
@@ -1037,7 +1038,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "fish/salmon",
         None,
         0.4,
-        AnimFamily::Fish,
+        AnimFamily::Salmon,
     ),
     mob(
         "minecraft:sniffer",
@@ -1055,7 +1056,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "tadpole/tadpole",
         None,
         0.14,
-        AnimFamily::Fish,
+        AnimFamily::Tadpole,
     ),
     mob(
         "minecraft:tropical_fish",
@@ -1068,7 +1069,8 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
     ),
     // `BabyTurtleModel`: `RenderTypes::entityCutoutCull` (zero-thickness baby legs).
     MobSpec {
-        baby_age_scale: 0.249,
+        baby_age_scale: 0.3,
+        baby_shadow: 0.83,
         baby_cull_back: true,
         ..mob(
             "minecraft:turtle",
@@ -1452,11 +1454,18 @@ fn shulker_attach_transform(at: Affine, attach_face: u8) -> Affine {
 pub(super) struct HumanoidPose {
     r_arm: [f32; 3],
     l_arm: [f32; 3],
-    r_leg_x: f32,
-    l_leg_x: f32,
+    r_leg: [f32; 3],
+    l_leg: [f32; 3],
     body_y: f32,
-    ear_swing: f32,
+    /// The right ear's and the left's.
+    ear_swing: [f32; 2],
 }
+
+/// How the right leg and the left are turned on a mount (`isPassenger`).
+const RIDING_LEGS: ([f32; 3], [f32; 3]) = (
+    [-1.413_716_7, PI / 10.0, 0.078_539_82],
+    [-1.413_716_7, -PI / 10.0, -0.078_539_82],
+);
 
 impl HumanoidPose {
     fn compute(
@@ -1483,15 +1492,26 @@ impl HumanoidPose {
         let mut r_arm_y = 0.0;
         let mut l_arm_y = 0.0;
         let mut body_y = 0.0;
+        if s.riding {
+            r_arm_x -= PI / 5.0;
+            l_arm_x -= PI / 5.0;
+        }
 
         if zombie_arms {
-            let f = mth::sin(f64::from(s.swing * PI));
+            // (A young one that holds something lets its arms hang.)
+            let raised = !s.baby || !s.holding_item;
+            let sign = if raised { 1.0 } else { -1.0 };
+            let f = mth::sin(f64::from(s.swing * PI)) * sign;
             let g = mth::sin(f64::from((1.0 - (1.0 - s.swing).powi(2)) * PI));
-            let base = -PI / if s.aggressive { 1.5 } else { 2.25 };
+            let base = match (raised, s.aggressive) {
+                (false, _) => 0.0,
+                (true, true) => -PI / 1.5,
+                (true, false) => -PI / 2.25,
+            };
             r_arm_z = 0.0;
             l_arm_z = 0.0;
-            r_arm_y = -(0.1 - f * 0.6);
-            l_arm_y = 0.1 - f * 0.6;
+            r_arm_y = -(0.1 - f * 0.6) * sign;
+            l_arm_y = (0.1 - f * 0.6) * sign;
             r_arm_x = base + f * 1.2 - g * 0.4;
             l_arm_x = base + f * 1.2 - g * 0.4;
             let bob_z = mth::cos(f64::from(s.age * 0.09)) * 0.05 + 0.05;
@@ -1567,15 +1587,22 @@ impl HumanoidPose {
             }
         }
         let ear_swing = if piglin_ears {
-            mth::cos(f64::from(s.age * 0.1 + s.walk_pos * 0.5)) * (0.08 + s.walk_speed * 0.4)
+            let often = s.age * 0.1 + s.walk_pos * 0.5;
+            let far = 0.08 + s.walk_speed * 0.4;
+            [often, often * 1.2].map(|t| mth::cos(f64::from(t)) * far)
         } else {
-            0.0
+            [0.0; 2]
+        };
+        let (r_leg, l_leg) = if s.riding {
+            RIDING_LEGS
+        } else {
+            ([r_leg_x, 0.005, 0.005], [l_leg_x, -0.005, -0.005])
         };
         Self {
             r_arm: [r_arm_x, r_arm_y, r_arm_z],
             l_arm: [l_arm_x, l_arm_y, l_arm_z],
-            r_leg_x,
-            l_leg_x,
+            r_leg,
+            l_leg,
             body_y,
             ear_swing,
         }
@@ -1602,15 +1629,266 @@ pub(super) struct AnimState<'a> {
     pub(super) holding_bow: bool,
     pub(super) holding_crossbow: bool,
     pub(super) holding_item: bool,
+    pub(super) holding_off: bool,
     pub(super) holding_either: bool,
     pub(super) baby: bool,
     pub(super) age_scale: f32,
+    /// The entity's id: witches' noses twitch by it.
+    pub(super) id: i32,
+    pub(super) riding: bool,
+    pub(super) ridden: bool,
+    pub(super) in_water: bool,
     pub(super) health_ratio: f32,
     pub(super) partial: f32,
     pub(super) extra: &'a MobExtra,
     pub(super) axolotl_pose: Option<AdultAxolotlPose>,
     pub(super) dragon_pose: Option<DragonPose>,
     pub(super) humanoid_pose: Option<HumanoidPose>,
+}
+
+fn has_chest(extra: &MobExtra) -> bool {
+    matches!(
+        extra,
+        MobExtra::Chested {
+            has_chest: true,
+            ..
+        }
+    )
+}
+
+/// A head that looks where the mob looks.
+fn pose_head(s: &AnimState<'_>, name: &str, m: &mut Moved) {
+    if name == "head" {
+        m.rotation[0] = s.head_pitch;
+        m.rotation[1] = s.head_yaw;
+    }
+}
+
+/// `QuadrupedModel`'s legs, swinging `far`.
+fn pose_quadruped_legs(s: &AnimState<'_>, far: f32, name: &str, m: &mut Moved) {
+    match name {
+        "right_hind_leg" | "left_front_leg" => m.rotation[0] = s.walk_cos0 * far * s.walk_speed,
+        "left_hind_leg" | "right_front_leg" => m.rotation[0] = s.walk_cos1 * far * s.walk_speed,
+        _ => {}
+    }
+}
+
+/// `IllagerModel.setupAnim`.
+fn pose_illager(who: Illager, s: &AnimState<'_>, name: &str, m: &mut Moved) -> bool {
+    enum Arms {
+        Crossed,
+        Neutral,
+        Attacking,
+        Casting,
+        Bow,
+        Crossbow,
+    }
+    let casting = matches!(s.extra, MobExtra::Illager { spellcasting: true });
+    let arms = match who {
+        Illager::Pillager if s.holding_crossbow => Arms::Crossbow,
+        Illager::Pillager if s.aggressive => Arms::Attacking,
+        Illager::Pillager => Arms::Neutral,
+        Illager::Vindicator if s.aggressive => Arms::Attacking,
+        Illager::Evoker | Illager::Illusioner if casting => Arms::Casting,
+        Illager::Illusioner if s.aggressive => Arms::Bow,
+        _ => Arms::Crossed,
+    };
+    let crossed = matches!(arms, Arms::Crossed);
+    let right = match name {
+        "hat" => return who == Illager::Illusioner,
+        "arms" => return crossed,
+        "right_arm" | "left_arm" if crossed => return false,
+        "right_leg" | "left_leg" => {
+            let right = name == "right_leg";
+            let (r, l) = if s.riding {
+                RIDING_LEGS
+            } else {
+                let far = 1.4 * s.walk_speed * 0.5;
+                ([s.walk_cos0 * far, 0.0, 0.0], [s.walk_cos1 * far, 0.0, 0.0])
+            };
+            m.rotation = if right { r } else { l };
+            return true;
+        }
+        "right_arm" => true,
+        "left_arm" => false,
+        _ => {
+            pose_head(s, name, m);
+            return true;
+        }
+    };
+    let side = if right { 1.0 } else { -1.0 };
+    let walk = if right { s.walk_cos1 } else { s.walk_cos0 };
+    let hanging = if s.riding {
+        -PI / 5.0
+    } else {
+        walk * 2.0 * s.walk_speed * 0.5
+    };
+    let bob_x = mth::sin(f64::from(s.age * 0.067)) * 0.05 * side;
+    let bob_z = (mth::cos(f64::from(s.age * 0.09)) * 0.05 + 0.05) * side;
+    let f = mth::sin(f64::from(s.swing * PI));
+    let g = mth::sin(f64::from((1.0 - (1.0 - s.swing).powi(2)) * PI));
+    m.rotation = match arms {
+        Arms::Crossed | Arms::Neutral => [hanging, 0.0, 0.0],
+        // `animateZombieArms`.
+        Arms::Attacking if !s.holding_item => [
+            -PI / 1.5 + f * 1.2 - g * 0.4 + bob_x,
+            -side * (0.1 - f * 0.6),
+            bob_z,
+        ],
+        // `swingWeaponDown`.
+        Arms::Attacking => {
+            let x = if right != s.left_handed {
+                -1.884_955_8 + mth::cos(f64::from(s.age * 0.09)) * 0.15 + f * 2.2 - g * 0.4
+            } else {
+                mth::cos(f64::from(s.age * 0.19)) * 0.5 + f * 1.2 - g * 0.4
+            };
+            [x + bob_x, side * PI / 20.0, bob_z]
+        }
+        Arms::Casting => [
+            mth::cos(f64::from(s.age * 0.6662)) * 0.25,
+            0.0,
+            side * 2.356_194_5,
+        ],
+        Arms::Bow if right => [-FRAC_PI_2 + s.head_pitch, -0.1 + s.head_yaw, 0.0],
+        Arms::Bow => [-0.942_477_9 + s.head_pitch, s.head_yaw - 0.4, FRAC_PI_2],
+        Arms::Crossbow if right => [-FRAC_PI_2 + s.head_pitch + 0.1, -0.3 + s.head_yaw, 0.0],
+        Arms::Crossbow => [-1.5 + s.head_pitch, 0.6 + s.head_yaw, 0.0],
+    };
+    true
+}
+
+/// `AdultFelineModel.setupAnim` and `BabyFelineModel.setupAnim`, but for a cat lying down.
+fn pose_feline(s: &AnimState<'_>, name: &str, m: &mut Moved) {
+    let (sitting, crouching, sprinting) = match *s.extra {
+        MobExtra::Cat {
+            sitting,
+            crouching,
+            sprinting,
+            ..
+        } => (sitting, crouching, sprinting),
+        MobExtra::Ocelot {
+            crouching,
+            sprinting,
+        } => (false, crouching, sprinting),
+        _ => (false, false, false),
+    };
+    let sprinting = sprinting && !crouching;
+    let a = s.age_scale;
+    pose_head(s, name, m);
+    if name == "body" && !s.baby {
+        m.rotation[0] = FRAC_PI_2;
+    }
+    if crouching {
+        m.position[1] += a * match name {
+            "body" | "tail1" => 1.0,
+            "head" => 2.0,
+            "tail2" => -4.0,
+            _ => 0.0,
+        };
+    }
+    if crouching || sprinting {
+        match name {
+            "tail1" => m.rotation[0] = FRAC_PI_2,
+            "tail2" => {
+                if sprinting {
+                    // As high as the first half of a grown one's (a young one has no second).
+                    m.position[1] = 15.0;
+                }
+                m.position[2] += 2.0 * a;
+            }
+            _ => {}
+        }
+    }
+    if !sitting {
+        let step = |phase: f32| mth::cos(f64::from(s.walk_pos * 0.6662 + phase)) * s.walk_speed;
+        // Its legs go in pairs as it runs, a little after each other.
+        let after = if sprinting { 0.3 } else { PI };
+        match name {
+            "left_hind_leg" => m.rotation[0] = step(0.0),
+            "right_hind_leg" => m.rotation[0] = step(after),
+            "left_front_leg" if sprinting => m.rotation[0] = step(PI + 0.3),
+            "right_front_leg" if sprinting => m.rotation[0] = step(PI),
+            "left_front_leg" => m.rotation[0] = step(PI),
+            "right_front_leg" => m.rotation[0] = step(0.0),
+            "tail2" => {
+                let far = match (crouching, sprinting) {
+                    (true, _) => 0.471_238_94,
+                    (_, true) => PI / 10.0,
+                    _ => FRAC_PI_4,
+                };
+                m.rotation[0] = 1.727_876_1 + far * mth::cos(f64::from(s.walk_pos)) * s.walk_speed;
+            }
+            _ => {}
+        }
+        return;
+    }
+    let (up, back, turned) = match (s.baby, name) {
+        (false, "body") => (-4.0 * a, 5.0 * a, FRAC_PI_4),
+        (false, "head") => (-3.3 * a, a, m.rotation[0]),
+        (false, "tail1") => (8.0 * a, -2.0 * a, 1.727_876_1),
+        (false, "tail2") => (2.0 * a, -0.8 * a, 2.670_354),
+        (false, "left_front_leg" | "right_front_leg") => (2.0 * a, -2.0 * a, -PI / 20.0),
+        (false, "left_hind_leg" | "right_hind_leg") => (3.0 * a, -4.0 * a, -FRAC_PI_2),
+        (true, "body") => (1.25, 0.0, m.rotation[0] - 25.0 * DEGREES),
+        (true, "head") => (0.0, 0.75, m.rotation[0]),
+        (true, "tail1") => (4.0, -0.9, m.rotation[0] + 0.545_415_4),
+        (true, "left_hind_leg" | "right_hind_leg") => (0.0, -0.9, m.rotation[0]),
+        _ => return,
+    };
+    m.position[1] += up;
+    m.position[2] += back;
+    m.rotation[0] = turned;
+}
+
+/// `AdultStriderModel` and `BabyStriderModel`.
+fn pose_strider(s: &AnimState<'_>, name: &str, m: &mut Moved) {
+    let speed = s.walk_speed.min(0.25);
+    let pos = s.walk_pos * 1.5;
+    let sin = |t: f32| mth::sin(f64::from(t));
+    let cos = |t: f32| mth::cos(f64::from(t));
+    let (body, legs, high) = if s.baby {
+        (17.25, 20.0, 1.0)
+    } else {
+        (2.0, 8.0, 2.0)
+    };
+    let flow = cos(pos + PI) * speed;
+    // The first bristle, the second and the third, from the front or the top.
+    let bristle = |n: usize| match n {
+        0 => flow * 0.6 + 0.1 * sin(s.age * 0.4),
+        1 => flow * 1.2 + 0.1 * sin(s.age * 0.2),
+        _ => flow * 1.3 + 0.05 * sin(s.age * -0.4),
+    };
+    match name {
+        "body" => {
+            let (x, y) = if s.ridden {
+                (0.0, 0.0)
+            } else {
+                (s.head_pitch, s.head_yaw)
+            };
+            m.rotation = [x, y, 0.1 * sin(pos) * 4.0 * speed];
+            m.position[1] = body - high * cos(pos) * 2.0 * speed;
+        }
+        "left_leg" | "right_leg" => {
+            let (at, other) = if name == "left_leg" {
+                (0.0, PI)
+            } else {
+                (PI, 0.0)
+            };
+            m.rotation[0] = sin(pos * 0.5 + at) * 2.0 * speed;
+            m.rotation[2] = 10.0 * DEGREES * cos(pos * 0.5 + at) * speed;
+            m.position[1] = legs + 2.0 * sin(pos * 0.5 + other) * 2.0 * speed;
+        }
+        "right_top_bristle" => m.rotation[2] = -50.0 * DEGREES + bristle(0),
+        "right_middle_bristle" => m.rotation[2] = -65.0 * DEGREES + bristle(1),
+        "right_bottom_bristle" => m.rotation[2] = -70.0 * DEGREES + bristle(2),
+        "left_top_bristle" => m.rotation[2] = 50.0 * DEGREES + bristle(0),
+        "left_middle_bristle" => m.rotation[2] = 65.0 * DEGREES + bristle(1),
+        "left_bottom_bristle" => m.rotation[2] = 70.0 * DEGREES + bristle(2),
+        "bristle2" => m.rotation[0] += bristle(0),
+        "bristle1" => m.rotation[0] += bristle(1),
+        "bristle0" => m.rotation[0] += bristle(2),
+        _ => {}
+    }
 }
 
 /// Poses one part of a mob model for its animation family; returns `false` to hide the part.
@@ -1647,13 +1925,15 @@ pub(super) fn pose_part(
                 "body" => m.rotation[1] = hp.body_y,
                 "right_arm" => m.rotation = hp.r_arm,
                 "left_arm" => m.rotation = hp.l_arm,
-                "right_leg" => m.rotation = [hp.r_leg_x, 0.005, 0.005],
-                "left_leg" => m.rotation = [hp.l_leg_x, -0.005, -0.005],
-                "left_ear" if piglin_ears => {
-                    m.rotation[2] = -FRAC_PI_6 - hp.ear_swing;
-                }
-                "right_ear" if piglin_ears => {
-                    m.rotation[2] = FRAC_PI_6 + hp.ear_swing;
+                "right_leg" => m.rotation = hp.r_leg,
+                "left_leg" => m.rotation = hp.l_leg,
+                "right_ear" | "left_ear" if piglin_ears => {
+                    let rest = if s.baby { 5.0 * DEGREES } else { FRAC_PI_6 };
+                    m.rotation[2] = if name == "right_ear" {
+                        rest + hp.ear_swing[0]
+                    } else {
+                        -rest - hp.ear_swing[1]
+                    };
                 }
                 _ => {}
             }
@@ -1682,13 +1962,12 @@ pub(super) fn pose_part(
                     m.rotation[1] = s.head_yaw;
                 }
                 "nose" => {
+                    let t = s.age * (0.01 * (s.id % 10) as f32);
+                    m.rotation[0] = mth::sin(f64::from(t)) * 4.5 * DEGREES;
+                    m.rotation[2] = mth::cos(f64::from(t)) * 2.5 * DEGREES;
                     if s.holding_item {
                         m.position = [0.0, 1.0, -1.5];
                         m.rotation[0] = -0.9;
-                    } else {
-                        let t = s.age * 0.01;
-                        m.rotation[0] = mth::sin(f64::from(t)) * 4.5 * DEGREES;
-                        m.rotation[2] = mth::cos(f64::from(t)) * 2.5 * DEGREES;
                     }
                 }
                 "right_leg" => {
@@ -1701,99 +1980,100 @@ pub(super) fn pose_part(
             }
             true
         }
-        AnimFamily::Illager { spells } => {
-            let casting = spells && matches!(s.extra, MobExtra::Illager { spellcasting: true });
-            let active = casting || s.aggressive || s.holding_crossbow;
-            match name {
-                "arms" => return !active,
-                "right_arm" | "left_arm" if !active => return false,
-                "head" => {
-                    m.rotation[0] = s.head_pitch;
-                    m.rotation[1] = s.head_yaw;
-                }
-                "right_leg" => {
-                    m.rotation[0] = s.walk_cos0 * 1.4 * s.walk_speed * 0.5;
-                }
-                "left_leg" => {
-                    m.rotation[0] = s.walk_cos1 * 1.4 * s.walk_speed * 0.5;
-                }
-                "right_arm" => {
-                    if casting {
-                        m.rotation[0] = mth::cos(f64::from(s.age * 0.6662)) * 0.25;
-                        m.rotation[2] = 2.356_194_5;
-                    } else if s.holding_crossbow {
-                        m.rotation[1] = -0.3 + s.head_yaw;
-                        m.rotation[0] = -FRAC_PI_2 + s.head_pitch + 0.1;
-                    } else {
-                        m.rotation[0] = -1.884_955_6 + mth::sin(f64::from(s.swing * PI)) * 1.2
-                            - mth::sin(f64::from((1.0 - (1.0 - s.swing).powi(2)) * PI)) * 0.4;
-                    }
-                }
-                "left_arm" => {
-                    if casting {
-                        m.rotation[0] = mth::cos(f64::from(s.age * 0.6662)) * 0.25;
-                        m.rotation[2] = -2.356_194_5;
-                    } else if s.holding_crossbow {
-                        m.rotation[1] = 0.6 + s.head_yaw;
-                        m.rotation[0] = -1.5 + s.head_pitch;
-                    } else {
-                        m.rotation[0] = s.walk_cos0 * 2.0 * s.walk_speed * 0.5;
-                    }
-                }
-                _ => {}
-            }
-            true
-        }
+        AnimFamily::Illager(who) => pose_illager(who, s, name, m),
         AnimFamily::Quadruped => {
             if matches!(name, "left_chest" | "right_chest") {
-                return matches!(
-                    s.extra,
-                    MobExtra::Chested {
-                        has_chest: true,
-                        ..
-                    }
-                );
+                return has_chest(s.extra);
             }
+            pose_head(s, name, m);
+            pose_quadruped_legs(s, 1.4, name, m);
+            true
+        }
+        // (`CreeperModel` has its legs' names crossed.)
+        AnimFamily::Creeper => {
+            pose_head(s, name, m);
+            let legs = AnimState {
+                walk_cos0: s.walk_cos1,
+                walk_cos1: s.walk_cos0,
+                ..*s
+            };
+            pose_quadruped_legs(&legs, 1.4, name, m);
+            true
+        }
+        AnimFamily::Goat => {
+            pose_head(s, name, m);
+            if s.baby && name == "head" {
+                m.rotation[0] = PI / 8.0;
+            }
+            pose_quadruped_legs(s, 1.4, name, m);
+            true
+        }
+        AnimFamily::Ravager => {
+            pose_head(s, name, m);
+            if name == "mouth" {
+                m.rotation[0] = PI * 0.01;
+            }
+            pose_quadruped_legs(s, 0.4, name, m);
+            true
+        }
+        AnimFamily::Hoglin => {
+            let ears = s.walk_speed * mth::sin(f64::from(s.walk_pos));
+            let leg = |phase: f32| mth::cos(f64::from(s.walk_pos + phase)) * 1.2 * s.walk_speed;
             match name {
                 "head" => {
-                    m.rotation[0] = s.head_pitch;
+                    m.rotation[0] = 0.872_664_63;
                     m.rotation[1] = s.head_yaw;
                 }
-                "right_hind_leg" | "left_front_leg" => {
-                    m.rotation[0] = s.walk_cos0 * 1.4 * s.walk_speed;
-                }
-                "left_hind_leg" | "right_front_leg" => {
-                    m.rotation[0] = s.walk_cos1 * 1.4 * s.walk_speed;
-                }
+                "right_ear" => m.rotation[2] = -40.0 * DEGREES - ears,
+                "left_ear" => m.rotation[2] = 40.0 * DEGREES + ears,
+                "right_front_leg" | "left_hind_leg" => m.rotation[0] = leg(0.0),
+                "left_front_leg" | "right_hind_leg" => m.rotation[0] = leg(PI),
                 _ => {}
             }
             true
         }
         AnimFamily::Equine => {
             if matches!(name, "left_chest" | "right_chest") {
-                return matches!(
-                    s.extra,
-                    MobExtra::Chested {
-                        has_chest: true,
-                        ..
-                    }
-                );
+                return has_chest(s.extra);
             }
-            let yaw = s.head_yaw.clamp(-20.0 * DEGREES, 20.0 * DEGREES);
-            let front = s.walk_cos1 * 0.8 * s.walk_speed;
-            let hind = s.walk_cos0 * 0.5 * s.walk_speed;
+            let young_donkey = s.baby && matches!(s.extra, MobExtra::Chested { .. });
+            let slower = if s.in_water { 0.2 } else { 1.0 };
+            let step = mth::cos(f64::from(slower * s.walk_pos * 0.6662 + PI)) * s.walk_speed;
             match name {
+                // (`BabyDonkeyModel` holds its head still.)
                 "head_parts" => {
-                    m.rotation[0] += s.head_pitch;
-                    m.rotation[1] = yaw;
+                    m.rotation[0] = if young_donkey {
+                        0.0
+                    } else {
+                        let nod = if s.walk_speed > 0.2 {
+                            mth::cos(f64::from(s.walk_pos * 0.8)) * 0.15 * s.walk_speed
+                        } else {
+                            0.0
+                        };
+                        FRAC_PI_6 + s.head_pitch + nod
+                    };
+                    m.rotation[1] = s.head_yaw.clamp(-20.0 * DEGREES, 20.0 * DEGREES);
                 }
-                "left_front_leg" => m.rotation[0] = front,
-                "right_front_leg" => m.rotation[0] = -front,
-                "left_hind_leg" => m.rotation[0] = hind,
-                "right_hind_leg" => m.rotation[0] = -hind,
+                "left_front_leg" => m.rotation[0] = step * 0.8,
+                "right_front_leg" => {
+                    m.rotation[0] = -step * 0.8;
+                    // Put where the left one is, which a young donkey's is not quite.
+                    if young_donkey {
+                        m.position[2] = -5.3;
+                    }
+                }
+                "left_hind_leg" => m.rotation[0] = -step * 0.5,
+                "right_hind_leg" => m.rotation[0] = step * 0.5,
                 "tail" => {
-                    m.rotation[0] = FRAC_PI_6 + s.walk_speed * 0.75;
-                    m.rotation[2] = mth::sin(f64::from(s.age * 0.1)) * 0.08;
+                    let rest = match (s.baby, young_donkey) {
+                        (false, _) => 0.0,
+                        (true, false) => -FRAC_PI_2,
+                        (true, true) => -FRAC_PI_4,
+                    };
+                    m.rotation[0] = rest + FRAC_PI_6 + s.walk_speed * 0.75;
+                    m.rotation[1] = 0.0;
+                    m.position[1] += s.walk_speed * s.age_scale;
+                    m.position[2] += s.walk_speed * 2.0 * s.age_scale;
                 }
                 _ => {}
             }
@@ -1809,34 +2089,7 @@ pub(super) fn pose_part(
                 } => (*sitting, *tame, *angry),
                 _ => (false, false, false),
             };
-            let age_scale = if s.baby { 0.5 } else { 1.0 };
-            let a = s.walk_cos0 * 1.4 * s.walk_speed;
-            let b = s.walk_cos1 * 1.4 * s.walk_speed;
             match name {
-                "head" => {
-                    m.rotation[0] = s.head_pitch;
-                    m.rotation[1] = s.head_yaw;
-                }
-                "body" if sitting => {
-                    m.position[1] += 4.0 * age_scale;
-                    m.position[2] -= 2.0 * age_scale;
-                    m.rotation[0] = FRAC_PI_4;
-                }
-                "upper_body" if sitting => {
-                    m.rotation[0] = 1.256_637_1;
-                }
-                "right_hind_leg" => {
-                    m.rotation[0] = if sitting { 3.0 * FRAC_PI_2 } else { a };
-                }
-                "left_hind_leg" => {
-                    m.rotation[0] = if sitting { 3.0 * FRAC_PI_2 } else { b };
-                }
-                "right_front_leg" => {
-                    m.rotation[0] = if sitting { 5.811_947 } else { b };
-                }
-                "left_front_leg" => {
-                    m.rotation[0] = if sitting { 5.811_947 } else { a };
-                }
                 "tail" => {
                     m.rotation[0] = if angry {
                         1.539_380_4
@@ -1845,37 +2098,56 @@ pub(super) fn pose_part(
                     } else {
                         0.628_318_55
                     };
-                    if !angry {
-                        m.rotation[1] = a;
-                    }
+                    m.rotation[1] = if angry {
+                        0.0
+                    } else {
+                        s.walk_cos0 * 1.4 * s.walk_speed
+                    };
+                }
+                _ => pose_head(s, name, m),
+            }
+            if !sitting {
+                pose_quadruped_legs(s, 1.4, name, m);
+                return true;
+            }
+            // `setSittingPose`.
+            let a = s.age_scale;
+            match name {
+                "body" => {
+                    m.position[1] += 4.0 * a;
+                    m.position[2] -= 2.0 * a;
+                    m.rotation[0] = if s.baby { -FRAC_PI_4 } else { FRAC_PI_4 };
+                }
+                "upper_body" => {
+                    m.position[1] += 2.0;
+                    m.rotation[0] = 1.256_637_1;
+                    m.rotation[1] = 0.0;
+                }
+                "tail" => {
+                    m.position[1] += 9.0 * a;
+                    m.position[2] -= 2.0 * a;
+                }
+                "right_hind_leg" | "left_hind_leg" => {
+                    m.position[1] += 6.7 * a;
+                    m.position[2] -= 5.0 * a;
+                    m.rotation[0] = 3.0 * FRAC_PI_2;
+                }
+                "right_front_leg" | "left_front_leg" => {
+                    let out = if name == "right_front_leg" {
+                        0.01
+                    } else {
+                        -0.01
+                    };
+                    m.position[0] += out * a;
+                    m.position[1] += a;
+                    m.rotation[0] = 5.811_947;
                 }
                 _ => {}
             }
             true
         }
         AnimFamily::Feline => {
-            let sitting = matches!(s.extra, MobExtra::Cat { sitting: true, .. });
-            let a = s.walk_cos0 * s.walk_speed;
-            let b = s.walk_cos1 * s.walk_speed;
-            match name {
-                "head" => {
-                    m.rotation[0] = s.head_pitch;
-                    m.rotation[1] = s.head_yaw;
-                }
-                "body" if sitting => m.rotation[0] = FRAC_PI_4,
-                "right_hind_leg" | "left_front_leg" => {
-                    m.rotation[0] = if sitting { -FRAC_PI_2 * 0.5 } else { a };
-                }
-                "left_hind_leg" | "right_front_leg" => {
-                    m.rotation[0] = if sitting { -FRAC_PI_2 * 0.5 } else { b };
-                }
-                "tail1" => m.rotation[0] = 0.9 + mth::sin(f64::from(s.age * 0.1)) * 0.1,
-                "tail2" => {
-                    m.rotation[0] =
-                        1.727_876 + FRAC_PI_4 * mth::cos(f64::from(s.walk_pos)) * s.walk_speed
-                }
-                _ => {}
-            }
+            pose_feline(s, name, m);
             true
         }
         AnimFamily::Spider => {
@@ -2019,7 +2291,13 @@ pub(super) fn pose_part(
             }
             true
         }
-        AnimFamily::Silverfish => {
+        AnimFamily::Silverfish | AnimFamily::Endermite => {
+            // An endermite's wriggles are smaller.
+            let (turn, slide) = if family == AnimFamily::Endermite {
+                (0.01, 0.1)
+            } else {
+                (0.05, 0.2)
+            };
             let idx = if let Some(r) = name.strip_prefix("segment") {
                 r.parse::<usize>().ok()
             } else {
@@ -2033,8 +2311,8 @@ pub(super) fn pose_part(
             if let Some(i) = idx {
                 let d = (i as f32 - 2.0).abs();
                 let phase = s.age * 0.9 + i as f32 * 0.15 * PI;
-                m.rotation[1] = mth::cos(f64::from(phase)) * PI * 0.05 * (1.0 + d);
-                m.position[0] += mth::sin(f64::from(phase)) * PI * 0.2 * d;
+                m.rotation[1] = mth::cos(f64::from(phase)) * PI * turn * (1.0 + d);
+                m.position[0] += mth::sin(f64::from(phase)) * PI * slide * d;
             }
             true
         }
@@ -2080,64 +2358,78 @@ pub(super) fn pose_part(
             true
         }
         AnimFamily::Bee => {
+            let (stinger, angry, landed) = match s.extra {
+                MobExtra::Bee {
+                    has_stinger,
+                    angry,
+                    landed,
+                    ..
+                } => (*has_stinger, *angry, *landed),
+                _ => (true, false, false),
+            };
             if name == "stinger" {
-                return matches!(
-                    s.extra,
-                    MobExtra::Bee {
-                        has_stinger: true,
-                        ..
-                    }
-                );
+                return stinger;
+            }
+            if landed {
+                return true;
             }
             let buzz = mth::cos(f64::from(s.age * 120.321_13 * DEGREES)) * PI * 0.15;
             match name {
-                "right_wing" => m.rotation[2] = buzz,
-                "left_wing" => m.rotation[2] = -buzz,
-                "bone" => m.position[1] += mth::cos(f64::from(s.age * 0.18)) * 0.9,
+                "right_wing" => (m.rotation[1], m.rotation[2]) = (0.0, buzz),
+                "left_wing" => (m.rotation[1], m.rotation[2]) = (0.0, -buzz),
                 "front_legs" | "middle_legs" | "back_legs" => m.rotation[0] = FRAC_PI_4,
+                _ => {}
+            }
+            if angry {
+                return true;
+            }
+            // `bobUpAndDown`.
+            let bob = mth::cos(f64::from(s.age * 0.18));
+            match name {
+                "bone" => {
+                    m.rotation[0] = 0.1 + bob * PI * 0.025;
+                    m.position[1] -= bob * 0.9;
+                }
+                "front_legs" => m.rotation[0] = -bob * PI * 0.1 + PI / 8.0,
+                "back_legs" => m.rotation[0] = -bob * PI * 0.05 + FRAC_PI_4,
+                "left_antenna" | "right_antenna" => m.rotation[0] = bob * PI * 0.03,
                 _ => {}
             }
             true
         }
         AnimFamily::Strider => {
-            let speed = s.walk_speed.min(0.25);
-            match name {
-                "body" => {
-                    m.rotation[2] = 0.1 * mth::sin(f64::from(s.walk_pos * 1.5)) * 4.0 * speed;
-                }
-                "left_leg" => {
-                    m.rotation[0] = mth::sin(f64::from(s.walk_pos * 0.75)) * 2.0 * speed;
-                    m.rotation[2] = 10.0 * DEGREES * mth::cos(f64::from(s.walk_pos * 0.75)) * speed;
-                }
-                "right_leg" => {
-                    m.rotation[0] = mth::sin(f64::from(s.walk_pos * 0.75 + PI)) * 2.0 * speed;
-                    m.rotation[2] =
-                        10.0 * DEGREES * mth::cos(f64::from(s.walk_pos * 0.75 + PI)) * speed;
-                }
-                _ => {}
-            }
+            pose_strider(s, name, m);
             true
         }
         AnimFamily::Squid => {
-            if name.starts_with("tentacle") {
-                m.rotation[0] = 0.3 + 0.25 * mth::sin(f64::from(s.age * 0.15));
+            if name.starts_with("tentacle")
+                && let MobExtra::Squid { tentacles, .. } = s.extra
+            {
+                m.rotation[0] = mth::lerp(s.partial, tentacles.0, tentacles.1);
             }
             true
         }
         AnimFamily::Chicken => {
-            match name {
-                "head" | "beak" | "red_thing" => {
-                    m.rotation[0] = s.head_pitch;
-                    m.rotation[1] = s.head_yaw;
+            let beat = match s.extra {
+                MobExtra::Chicken {
+                    flap, flap_speed, ..
+                } => {
+                    let at = mth::lerp(s.partial, flap.0, flap.1);
+                    (mth::sin(f64::from(at)) + 1.0)
+                        * mth::lerp(s.partial, flap_speed.0, flap_speed.1)
                 }
+                _ => 0.0,
+            };
+            match name {
+                "head" if !s.baby => pose_head(s, name, m),
                 "right_leg" => {
                     m.rotation[0] = s.walk_cos0 * 1.4 * s.walk_speed;
                 }
                 "left_leg" => {
                     m.rotation[0] = s.walk_cos1 * 1.4 * s.walk_speed;
                 }
-                "right_wing" => m.rotation[2] = (mth::sin(f64::from(s.age * 0.3)) + 1.0) * 0.15,
-                "left_wing" => m.rotation[2] = -(mth::sin(f64::from(s.age * 0.3)) + 1.0) * 0.15,
+                "right_wing" => m.rotation[2] = beat,
+                "left_wing" => m.rotation[2] = -beat,
                 _ => {}
             }
             true
@@ -2162,14 +2454,59 @@ pub(super) fn pose_part(
                     m.rotation[1] = -wing_y;
                     m.rotation[2] = 0.471_238_88;
                 }
-                "right_arm" if charging => m.rotation[0] = -2.0,
+                "right_arm" | "left_arm" => {
+                    let side = if name == "right_arm" { 1.0 } else { -1.0 };
+                    let bob = mth::cos(f64::from(s.age * 5.5 * DEGREES)) * 0.1;
+                    m.rotation[2] = side * (PI / 5.0 + bob);
+                    let holds = if s.left_handed == (name == "left_arm") {
+                        s.holding_item
+                    } else {
+                        s.holding_off
+                    };
+                    let empty = !s.holding_item && !s.holding_off;
+                    if charging && (empty || holds) {
+                        m.rotation = [
+                            if empty {
+                                -70.0 * DEGREES
+                            } else {
+                                210.0 * DEGREES
+                            },
+                            side * 15.0 * DEGREES,
+                            side * (-0.471_238_88 - bob),
+                        ];
+                    }
+                }
                 _ => {}
             }
             true
         }
         AnimFamily::Fish => {
-            if matches!(name, "tail_fin" | "back_fin" | "tail") {
-                m.rotation[1] = -0.45 * mth::sin(f64::from(0.6 * s.age));
+            if matches!(name, "tail_fin" | "tail") {
+                let far = if s.in_water { 0.45 } else { 1.5 * 0.45 };
+                m.rotation[1] = -far * mth::sin(f64::from(0.6 * s.age));
+            }
+            true
+        }
+        AnimFamily::Salmon => {
+            if name == "body_back" {
+                let (far, often) = if s.in_water { (1.0, 1.0) } else { (1.3, 1.7) };
+                m.rotation[1] = -far * 0.25 * mth::sin(f64::from(often * 0.6 * s.age));
+            }
+            true
+        }
+        AnimFamily::Tadpole => {
+            if name == "tail" {
+                let far = if s.in_water { 0.25 } else { 1.5 * 0.25 };
+                m.rotation[1] = -far * mth::sin(f64::from(0.3 * s.age));
+            }
+            true
+        }
+        AnimFamily::Pufferfish => {
+            let beat = -0.2 + 0.4 * mth::sin(f64::from(s.age * 0.2));
+            match name {
+                "right_blue_fin" | "right_fin" => m.rotation[2] = beat,
+                "left_blue_fin" | "left_fin" => m.rotation[2] = -beat,
+                _ => {}
             }
             true
         }
@@ -2264,7 +2601,11 @@ fn mob_shadow(spec: &MobSpec, mob: &MobRecord, baby: bool) -> Option<(f32, f32)>
         MobExtra::CubeMob { size, .. } => (*size).max(1) as f32 * 0.25 * mob.scale,
         MobExtra::Pufferfish { puff } => (0.1 + 0.1 * *puff as f32) * mob.scale,
         _ => {
-            let age_scale = if baby { spec.baby_age_scale } else { 1.0 };
+            let age_scale = if baby {
+                spec.baby_age_scale * spec.baby_shadow
+            } else {
+                1.0
+            };
             spec.shadow_radius * mob.scale * age_scale
         }
     };
@@ -2589,9 +2930,15 @@ impl BlockEntityRenderer {
         }
 
         // Walk animation (`WalkAnimationState`).
-        let walk_speed = mth::lerp(motion, mob.walk_speed.0, mob.walk_speed.1).clamp(0.0, 1.0);
         let pos_scale = if e.baby { 3.0 } else { 1.0 };
-        let walk_pos = (mob.walk_position - mob.walk_speed.1 * (1.0 - motion)) * pos_scale;
+        let (walk_pos, walk_speed) = if e.vehicle.is_some() || mob.death_time > 0 {
+            (0.0, 0.0)
+        } else {
+            (
+                (mob.walk_position - mob.walk_speed.1 * (1.0 - motion)) * pos_scale,
+                mth::lerp(motion, mob.walk_speed.0, mob.walk_speed.1).clamp(0.0, 1.0),
+            )
+        };
 
         // `LivingEntityRenderer.submit` + `setupRotations` (or `EnderDragonRenderer.submit`).
         let mut at = Affine::IDENTITY.translate(origin);
@@ -2616,13 +2963,22 @@ impl BlockEntityRenderer {
                 .scale([-1.0, -1.0, 1.0])
                 .translate([0.0, -1.501, 0.0]);
         } else {
-            if let MobExtra::Shulker { attach_face, .. } = mob.extra {
+            if let MobExtra::Squid { tilt, roll, .. } = mob.extra {
+                // `SquidRenderer.setupRotations`, instead of what follows for others.
+                let (up, down) = if e.baby { (0.25, -0.6) } else { (0.5, -1.2) };
+                at = at
+                    .translate([0.0, up, 0.0])
+                    .rotate_y((180.0 - body_rot) * DEGREES)
+                    .rotate_x(mth::lerp(partial, tilt.0, tilt.1) * DEGREES)
+                    .rotate_y(mth::lerp(partial, roll.0, roll.1) * DEGREES)
+                    .translate([0.0, down, 0.0]);
+            } else if let MobExtra::Shulker { attach_face, .. } = mob.extra {
                 at = shulker_attach_transform(at, attach_face);
                 at = at.rotate_y((180.0 - (body_rot + 180.0)) * DEGREES);
             } else {
                 at = at.rotate_y((180.0 - body_rot) * DEGREES);
             }
-            if mob.death_time > 0 {
+            if mob.death_time > 0 && spec.family != AnimFamily::Squid {
                 let dt = mob.death_time as f32 + partial;
                 let fall = (((dt - 1.0) / 20.0 * 1.6).max(0.0).sqrt()).min(1.0);
                 at = at.rotate_z(fall * spec.flip_degrees * DEGREES);
@@ -2787,9 +3143,14 @@ impl BlockEntityRenderer {
             holding_bow,
             holding_crossbow,
             holding_item: !main.is_empty(),
+            holding_off: !mob.held[1].is_empty(),
             holding_either,
             baby: e.baby,
             age_scale,
+            id: e.id,
+            riding: e.vehicle.is_some(),
+            ridden: mob.ridden,
+            in_water: mob.in_water,
             health_ratio: mob.health_ratio,
             partial,
             extra: &mob.extra,
@@ -3626,7 +3987,7 @@ impl BlockEntityRenderer {
                 atlases,
                 textures,
             );
-        } else if matches!(spec.family, AnimFamily::Illager { .. } | AnimFamily::Vex) {
+        } else if matches!(spec.family, AnimFamily::Illager(_) | AnimFamily::Vex) {
             if !mob.worn[0].is_empty()
                 && let Some(head_t) =
                     self.models
@@ -4130,6 +4491,20 @@ impl BlockEntityRenderer {
     }
 }
 
+/// A file exported from the imported game in `RUTHENIUM_GAME_DIR` (`<data>/game`), for tests;
+/// said and skipped without it.
+#[cfg(test)]
+pub(super) fn exported(name: &str) -> Option<Vec<u8>> {
+    let Some(dir) = std::env::var_os("RUTHENIUM_GAME_DIR") else {
+        eprintln!("RUTHENIUM_GAME_DIR not set; skipped");
+        return None;
+    };
+    let path = std::path::PathBuf::from(dir)
+        .join("versions/26.3/exports")
+        .join(name);
+    Some(std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -4181,9 +4556,14 @@ mod tests {
             holding_bow: true,
             holding_crossbow: false,
             holding_item: true,
+            holding_off: false,
             holding_either: true,
             baby: false,
             age_scale: 1.0,
+            id: 0,
+            riding: false,
+            ridden: false,
+            in_water: false,
             health_ratio: 0.5,
             partial: 0.5,
             extra: &extra,
@@ -4235,15 +4615,12 @@ mod tests {
         assert!((tri_wave(0.0, 10.0) - 1.0).abs() < 1e-5);
     }
 
-    /// When a prepared 26.3 export (`cache/prepare-test/game`) or reference resource tree
-    /// is present in the workspace, verify every single mob layer name and PNG path.
+    /// Where there is an imported game (`RUTHENIUM_GAME_DIR`) or the reference resource
+    /// tree, verify every single mob layer name and PNG path.
     #[test]
     fn mob_layers_and_textures_match_prepared_26_3_assets_when_present() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let layers_path =
-            root.join("cache/prepare-test/game/versions/26.3/exports/model_layers.bin");
-        if layers_path.exists() {
-            let bytes = std::fs::read(&layers_path).unwrap();
+        if let Some(bytes) = exported("model_layers.bin") {
             let layers = ruthenium_prepare::exporters::read_model_layers(&bytes).unwrap();
             let set = ModelSet::new(&layers).unwrap();
             for s in MOB_SPECS {
@@ -4365,6 +4742,8 @@ mod tests {
             body_item: Default::default(),
             elytra: Default::default(),
             vehicle_body: None,
+            in_water: false,
+            ridden: false,
             extra: MobExtra::None,
         }
     }
@@ -4461,9 +4840,14 @@ mod tests {
             holding_bow: true,
             holding_crossbow: false,
             holding_item: true,
+            holding_off: false,
             holding_either: true,
             baby: false,
             age_scale: 1.0,
+            id: 0,
+            riding: false,
+            ridden: false,
+            in_water: false,
             health_ratio: 1.0,
             partial: 0.0,
             extra: &MobExtra::None,

@@ -84,7 +84,7 @@ To profile, build with `--features ruthenium/tracy` and connect the [Tracy](http
 
 ## macOS
 
-`cargo xtask bundle`, after `cargo xtask exporters` and `cargo xtask licences`, builds `target/bundle/Ruthenium.app` with a pinned MoltenVK inside (downloaded once into `cache/`, checked by SHA-256), so the app needs no Vulkan SDK. It is signed ad hoc: there is no Developer ID build yet.
+`cargo xtask bundle`, after `cargo xtask exporters` and `cargo xtask licences`, builds `target/bundle/Ruthenium.app` with a pinned MoltenVK inside (downloaded once into `cache/`, checked by SHA-256), so the app needs no Vulkan SDK. It is signed ad hoc; `--sign "Developer ID Application: …"` signs it with that identity and the hardened runtime instead. Releases carry a universal build for Apple silicon and Intel ([releasing.md](releasing.md)).
 
 ## Before you push
 

@@ -19,17 +19,19 @@
 //! arrives): what entities do when used (beyond armor stands taking the click), the
 //! world border, riding.
 
-use ruthenium_data::v26_3::registries::EntityType;
+use ruthenium_audio::SoundSource;
 use ruthenium_protocol::packets::play;
 
 use crate::blocks::{BlockTags, Blocks};
+use crate::entity::click::{Click, ClickState, Lookup};
 use crate::entity::{Entities, PlayerInfos, Touched};
 use crate::inventory::{Hand, Inventory};
-use crate::item::{Class, Stack};
+use crate::item::{Class, Items, Stack};
 use crate::mining;
 use crate::pick::{self, BlockHit, Direction, FluidMode, HitResult};
 use crate::player::{Env, LocalPlayer};
 use crate::predict::Predictions;
+use crate::sound::{PlayerSound, SoundAt, UseSound};
 use crate::world::Level;
 
 /// The local outcome of an interaction, including who starts its swing.
@@ -165,31 +167,50 @@ pub struct World<'a> {
     pub set_log: Option<Vec<crate::block::level::SetCall>>,
     /// The block sounds the actions made, for the session to play.
     pub sounds: Vec<crate::sound::BlockSound>,
+    /// The other sounds they made that the client plays itself, for the session too.
+    pub use_sounds: Vec<UseSound>,
+    /// The level events they made for the player (`level.levelEvent(player, ...)`: the
+    /// server sends them to the others only), with no data: wax and scrape particles.
+    pub level_events: Vec<(i32, [i32; 3])>,
     /// The dimension's environment (water doesn't evaporate without it).
     pub environment: Option<&'a crate::environment::Environment>,
-    /// What clicks changed of the mounts clicked, for the caller to put back
-    /// ([`World::take_mount_changes`]).
-    mount_changes: MountChanges,
+    /// The player's UUID, as its animals name their owner.
+    pub uuid: u128,
+    /// What clicks changed of the entities clicked, for the caller to put back
+    /// ([`World::take_click_changes`]).
+    click_changes: ClickChanges,
     /// `LocalPlayer.openItemGui`: a writable book was used this tick in this hand, so
     /// the client opens `BookEditScreen` (`WritableBookItem.java:17`,
     /// `LocalPlayer.java:673-678`).
     pub open_book_edit: Option<Hand>,
+    /// `LocalPlayer.openMinecartCommandBlock`: a command block minecart was clicked
+    /// this tick, so the client opens its screen.
+    pub open_command_cart: Option<i32>,
 }
 
-/// What clicks on mounts changed of them on the client (their health, chest, age lock,
-/// saddle and body slots), to be put back once the click's world is done with.
+/// What clicks changed of the entities clicked on the client (their health, equipment,
+/// leash...), to be put back once the click's world is done with.
 #[derive(Debug, Default)]
 #[must_use]
-pub struct MountChanges(Vec<(i32, crate::vehicle::MountState)>);
+pub struct ClickChanges(Vec<(i32, ClickState)>);
 
-impl MountChanges {
-    /// Puts the changes back on the mounts.
-    pub fn apply(self, entities: &mut Entities) {
+impl ClickChanges {
+    /// Puts the changes back on the entities. Those that left the level with the click
+    /// (scooped up in a bucket) are taken out, and returned.
+    pub fn apply(self, entities: &mut Entities) -> Vec<i32> {
+        let mut gone = Vec::new();
         for (id, s) in self.0 {
-            if let Some(e) = entities.get_mut(id) {
-                e.set_mount_state(s);
+            if s.freed {
+                entities.free_leashed_to(id);
+            }
+            if s.discarded {
+                entities.remove(id);
+                gone.push(id);
+            } else if let Some(e) = entities.get_mut(id) {
+                e.set_click_state(s);
             }
         }
+        gone
     }
 }
 
@@ -220,15 +241,19 @@ impl<'a> World<'a> {
             recipe_sets: None,
             set_log: None,
             sounds: Vec::new(),
+            use_sounds: Vec::new(),
+            level_events: Vec::new(),
             environment: None,
-            mount_changes: MountChanges::default(),
+            uuid: 0,
+            click_changes: ClickChanges::default(),
             open_book_edit: None,
+            open_command_cart: None,
         }
     }
 
-    /// What clicks changed of the mounts, to put back on the entities.
-    pub fn take_mount_changes(&mut self) -> MountChanges {
-        std::mem::take(&mut self.mount_changes)
+    /// What clicks changed of the entities, to put back on them.
+    pub fn take_click_changes(&mut self) -> ClickChanges {
+        std::mem::take(&mut self.click_changes)
     }
 
     /// The dimension's environment.
@@ -258,6 +283,12 @@ impl<'a> World<'a> {
     /// The block transformers.
     pub fn with_transformers(mut self, t: &'a crate::use_on::Transformers) -> World<'a> {
         self.transformers = Some(t);
+        self
+    }
+
+    /// The player's UUID.
+    pub fn with_uuid(mut self, uuid: u128) -> World<'a> {
+        self.uuid = uuid;
         self
     }
 
@@ -471,6 +502,10 @@ impl GameMode {
             ));
             p.on_attack();
             p.swing(Hand::Main, held.c.attack_swing());
+            // `PiercingWeapon.makeSound`.
+            if let Some(event) = held.c.jab_sound.as_ref().and_then(|s| s.event()) {
+                w.use_sounds.push(UseSound::player(p.position, event));
+            }
             return true;
         }
         match *hit {
@@ -876,45 +911,37 @@ impl GameMode {
         let Touched::Entity(e) = target else {
             return Outcome::Pass;
         };
-        // A mount's click: vanilla's, with what it changed of the mount kept for the
-        // next click and put back on it after (a click before this one in the same tick
-        // may have changed it already).
-        if let Some(mount) = e.info.mount {
-            let changes = &mut w.mount_changes.0;
-            let mut state = match changes.iter().position(|(i, _)| *i == id) {
-                Some(at) => changes.remove(at).1,
-                None => crate::vehicle::MountState::of(e),
-            };
-            let outcome = crate::vehicle::Click {
-                e,
-                mount,
-                s: &mut state,
-                p,
-                hand,
-                look: crate::vehicle::Lookup {
-                    items: w.items,
-                    item_tags: w.item_tags,
-                },
-            }
-            .run();
-            if state != crate::vehicle::MountState::of(e) {
-                w.mount_changes.0.push((id, state));
-            }
-            return outcome;
+        // What it changed of the entity is kept for the next click and put back on it
+        // after (a click before this one in the same tick may have changed it already).
+        let changes = &mut w.click_changes.0;
+        let mut state = match changes.iter().position(|(i, _)| *i == id) {
+            Some(at) => changes.remove(at).1,
+            None => ClickState::of(e),
+        };
+        let outcome = Click {
+            e,
+            kind: e.info.click,
+            s: &mut state,
+            p,
+            hand,
+            look: Lookup {
+                items: w.items,
+                item_tags: w.item_tags,
+                blocks: Some(w.blocks),
+                entities,
+                uuid: w.uuid,
+                thundering: w.level.weather.is_thundering(),
+            },
+            sounds: &mut w.use_sounds,
         }
-        // `Entity.interact`: an armor stand answers on the server's side; the other
-        // entities' own interactions (trading, breeding, leashes...) and items'
-        // `interactLivingEntity` aren't ported and count as passing.
-        let entity_type = e.entity_type;
-        let name = u32::try_from(entity_type)
-            .ok()
-            .and_then(EntityType::from_id)
-            .map_or("", EntityType::name);
-        let held = p.hand(hand);
-        if name == "minecraft:armor_stand" && held.c.name != "minecraft:name_tag" {
-            return Outcome::Consume;
+        .run();
+        if state != ClickState::of(e) {
+            w.click_changes.0.push((id, state));
         }
-        Outcome::Pass
+        if e.command_cart.is_some() && outcome == Outcome::Success {
+            w.open_command_cart = Some(id);
+        }
+        outcome
     }
 
     /// `MultiPlayerGameMode.useItemOn` with `performUseItemOn`.
@@ -1080,7 +1107,8 @@ fn stack_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> Outcome {
 /// block or an entity in reach (a block item placed, an animal fed), a bucket's, a
 /// boat's or a bottle's ray, an ender eye at a portal frame, a riptide trident's water
 /// or rain.
-pub fn saturation_main_hand_takes_use(p: &LocalPlayer) -> bool {
+/// (`items` knows who may wear an item; without it, anyone.)
+pub fn saturation_main_hand_takes_use(p: &LocalPlayer, items: Option<&Items>) -> bool {
     let stack = p.hand(Hand::Main);
     if stack.is_empty() || p.game_type() == play::SPECTATOR || p.cooldowns.is_on_cooldown(stack) {
         return false;
@@ -1095,8 +1123,7 @@ pub fn saturation_main_hand_takes_use(p: &LocalPlayer) -> bool {
             if let Some(e) = stack.c.equippable
                 && e.swappable
             {
-                let worn = p.inventory.get(p.inventory.slot_of(e.slot));
-                return !stack.same_item_same_components(worn);
+                return equipment_swap(p, items, stack, e.slot) == Outcome::Success;
             }
             stack.c.blocks_attacks || stack.c.spear.is_some()
         }
@@ -1131,7 +1158,7 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
     let ok = (Outcome::Success, None);
     let consume = (Outcome::Consume, None);
     match stack.c.class {
-        Class::Plain => plain_use(p, hand, &stack),
+        Class::Plain => plain_use(p, w.items, hand, &stack),
         Class::Bow => {
             if !infinite && projectile(&p.inventory, &stack).is_none() {
                 return (Outcome::Fail, None);
@@ -1173,14 +1200,28 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
             ok
         }
         Class::Spyglass => {
+            w.use_sounds
+                .push(UseSound::player(p.position, "minecraft:item.spyglass.use"));
             p.start_using_item(hand);
             consume
         }
         Class::Instrument => {
-            if stack.c.instrument.is_none() {
+            let Some(instrument) = &stack.c.instrument else {
                 return (Outcome::Fail, None);
-            }
+            };
             p.start_using_item(hand);
+            // `InstrumentItem.play`: it goes with the player.
+            if let Some((event, volume)) = w.items.and_then(|i| i.instrument_sound(instrument)) {
+                w.use_sounds.push(UseSound {
+                    volume,
+                    source: SoundSource::Records,
+                    at: SoundAt::Entity {
+                        id: p.entity_id,
+                        position: p.position,
+                    },
+                    ..UseSound::player(p.position, event)
+                });
+            }
             if stack.c.use_duration > 0 {
                 p.cooldowns
                     .add(&stack.cooldown_group(), stack.c.use_duration);
@@ -1234,7 +1275,8 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
             (crate::place::block_item_use_on_as_placed(w, p, ctx), None)
         }
         Class::Bucket => (crate::bucket::use_bucket(p, w, hand, &stack), None),
-        Class::Boat | Class::SpawnEgg | Class::Bottle => {
+        Class::Bottle => (fill_bottle(p, w, hand), None),
+        Class::Boat | Class::SpawnEgg => {
             let fluid = match stack.c.class {
                 Class::Boat => FluidMode::Any,
                 _ => FluidMode::SourceOnly,
@@ -1242,13 +1284,6 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
             let hit = pov_hit(p, w, fluid);
             if hit.miss {
                 (Outcome::Pass, None)
-            } else if stack.c.class == Class::Bottle {
-                let state = w.level.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-                if w.blocks.fluid(state).fluid.is_water() {
-                    ok
-                } else {
-                    (Outcome::Pass, None)
-                }
             } else {
                 // Placing boats and mobs isn't predicted.
                 ok
@@ -1257,11 +1292,27 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
     }
 }
 
+/// `BottleItem.use`: a glass bottle at a water source becomes a water bottle. (The
+/// dragon's breath is the server's: the client doesn't know whose a cloud is.)
+fn fill_bottle(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> Outcome {
+    let hit = pov_hit(p, w, FluidMode::SourceOnly);
+    if hit.miss || !w.blocks.fluid(w.get(hit.pos)).fluid.is_water() {
+        return Outcome::Pass;
+    }
+    w.use_sounds.push(
+        UseSound::player(p.position, "minecraft:item.bottle.fill").source(SoundSource::Neutral),
+    );
+    if let Some(items) = w.items {
+        crate::use_on::filled_result(p, hand, items.water_bottle(), true);
+    }
+    Outcome::Success
+}
+
 /// `Item.use` itself (not an override), as `BlockItem.useOn` falls back on it for
 /// a block item that is also eaten.
-pub fn plain_item_use(p: &mut LocalPlayer, hand: Hand) -> Outcome {
+pub fn plain_item_use(p: &mut LocalPlayer, items: Option<&Items>, hand: Hand) -> Outcome {
     let stack = p.hand(hand).clone();
-    let (result, transformed) = plain_use(p, hand, &stack);
+    let (result, transformed) = plain_use(p, items, hand, &stack);
     if let Some(t) = transformed {
         p.inventory.set_hand(hand, t);
     }
@@ -1270,7 +1321,12 @@ pub fn plain_item_use(p: &mut LocalPlayer, hand: Hand) -> Outcome {
 
 /// `Item.use` itself: a consumable, an equippable that swaps, a blocking item or a
 /// kinetic weapon.
-fn plain_use(p: &mut LocalPlayer, hand: Hand, stack: &Stack) -> (Outcome, Option<Stack>) {
+fn plain_use(
+    p: &mut LocalPlayer,
+    items: Option<&Items>,
+    hand: Hand,
+    stack: &Stack,
+) -> (Outcome, Option<Stack>) {
     if let Some(c) = &stack.c.consumable {
         // `Consumable.startConsuming`.
         let can = stack.c.food.is_none_or(|f| p.can_eat(f.can_always_eat));
@@ -1293,16 +1349,46 @@ fn plain_use(p: &mut LocalPlayer, hand: Hand, stack: &Stack) -> (Outcome, Option
     if let Some(e) = stack.c.equippable
         && e.swappable
     {
-        return swap_with_equipment_slot(p, hand, e.slot);
+        return match equipment_swap(p, items, stack, e.slot) {
+            Outcome::Success => swap_with_equipment_slot(p, hand, e.slot),
+            refused => (refused, None),
+        };
     }
     if stack.c.blocks_attacks || stack.c.spear.is_some() {
         p.start_using_item(hand);
+        // `KineticWeapon.makeSound` (a blocking item is only raised).
+        if !stack.c.blocks_attacks
+            && let Some(event) = stack.c.spear_sound.as_ref().and_then(|s| s.event())
+        {
+            p.sound(PlayerSound::Use(UseSound::player(p.position, event)));
+        }
         return (Outcome::Consume, None);
     }
     (Outcome::Pass, None)
 }
 
-/// `Equippable.swapWithEquipmentSlot` (the curse of binding isn't read).
+/// Whether `Equippable.swapWithEquipmentSlot` puts `stack` in `slot`: passed over if a
+/// player may not wear it, refused where what is worn is bound (but in creative) or is
+/// the same.
+fn equipment_swap(
+    p: &LocalPlayer,
+    items: Option<&Items>,
+    stack: &Stack,
+    slot: crate::item::EquipmentSlot,
+) -> Outcome {
+    let player = ruthenium_data::v26_3::registries::EntityType::Player as i32;
+    if !items.is_none_or(|i| i.can_be_equipped_by(stack, player)) {
+        return Outcome::Pass;
+    }
+    let worn = p.inventory.get(p.inventory.slot_of(slot));
+    let bound = !worn.is_empty() && worn.c.prevent_armor_change;
+    if bound && p.game_type() != play::CREATIVE || stack.same_item_same_components(worn) {
+        return Outcome::Fail;
+    }
+    Outcome::Success
+}
+
+/// `Equippable.swapWithEquipmentSlot`, once [`equipment_swap`] has allowed it.
 fn swap_with_equipment_slot(
     p: &mut LocalPlayer,
     hand: Hand,
@@ -1312,9 +1398,6 @@ fn swap_with_equipment_slot(
     let index = p.inventory.slot_of(slot);
     let in_slot = p.inventory.get(index).clone();
     let in_hand = p.hand(hand).clone();
-    if in_hand.same_item_same_components(&in_slot) {
-        return (Outcome::Fail, None);
-    }
     // `copyAndClear`: a copy, and the original emptied.
     if in_hand.count <= 1 {
         let to_hand = if in_slot.is_empty() {
@@ -1336,7 +1419,9 @@ fn swap_with_equipment_slot(
         p.inventory.hand_mut(hand).shrink(1);
     }
     p.inventory.set(index, to_equipment);
-    let _ = p.inventory.add(in_slot.copy());
+    // (One that doesn't fit is dropped, which is the server's to show.)
+    let infinite = p.infinite_materials();
+    p.inventory.add_stack(&mut in_slot.copy(), infinite);
     (Outcome::Success, Some(p.hand(hand).clone()))
 }
 
@@ -1434,12 +1519,12 @@ mod tests {
             return;
         };
         f.player.food = 20;
-        assert!(!takes(&f.player), "nothing held");
+        assert!(!takes(&f.player, Some(f.items())), "nothing held");
         // A bow with nothing to shoot, then with arrows in the other hand.
         f.hold(Hand::Main, "minecraft:bow", 1);
-        assert!(!takes(&f.player));
+        assert!(!takes(&f.player, Some(f.items())));
         f.hold(Hand::Off, "minecraft:arrow", 5);
-        assert!(takes(&f.player));
+        assert!(takes(&f.player, Some(f.items())));
         f.hold(Hand::Off, "minecraft:bread", 5);
         for (item, uses) in [
             ("minecraft:shield", true),
@@ -1455,22 +1540,106 @@ mod tests {
             ("minecraft:wheat_seeds", false),
         ] {
             f.hold(Hand::Main, item, 1);
-            assert_eq!(takes(&f.player), uses, "{item}");
+            assert_eq!(takes(&f.player, Some(f.items())), uses, "{item}");
         }
+        // Not a player's to wear.
+        f.hold(Hand::Main, "minecraft:saddle", 1);
+        assert!(!takes(&f.player, Some(f.items())));
         f.player.food = 10;
         f.hold(Hand::Main, "minecraft:apple", 1);
-        assert!(takes(&f.player));
+        assert!(takes(&f.player, Some(f.items())));
         // A helmet goes on, unless the same one is worn.
         f.hold(Hand::Main, "minecraft:iron_helmet", 1);
-        assert!(takes(&f.player));
+        assert!(takes(&f.player, Some(f.items())));
         let head = f.player.inventory.slot_of(crate::item::EquipmentSlot::Head);
         let worn = f.stack("minecraft:iron_helmet", 1);
         f.player.inventory.set(head, worn);
-        assert!(!takes(&f.player));
+        assert!(!takes(&f.player, Some(f.items())));
         // A spectator uses nothing.
         f.hold(Hand::Main, "minecraft:shield", 1);
         f.player.set_game_type(play::SPECTATOR);
-        assert!(!takes(&f.player));
+        assert!(!takes(&f.player, Some(f.items())));
+    }
+
+    /// How many of an item the player holds in all.
+    fn count_of(f: &Fixture, name: &str) -> i32 {
+        (0..crate::inventory::SIZE)
+            .map(|i| f.player.inventory.get(i))
+            .filter(|s| s.c.name == name)
+            .map(|s| s.count)
+            .sum()
+    }
+
+    /// One of a stack drunk: what it leaves is the server's to hand out
+    /// (`handleExtraItemsCreatedOnUse` does nothing on the client). The last of them
+    /// leaves it in the hand.
+    #[test]
+    fn a_stack_used_leaves_no_remainder_the_server_did_not_give() {
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        f.hold(Hand::Main, "minecraft:honey_bottle", 2);
+        let bottles = f.stack("minecraft:glass_bottle", 5);
+        f.player.inventory.set(20, bottles);
+        let drink = |f: &mut Fixture| {
+            let before = f.player.hand(Hand::Main).copy();
+            f.player.inventory.hand_mut(Hand::Main).consume(1, false);
+            f.player.after_use(Hand::Main, &before);
+        };
+        drink(&mut f);
+        assert_eq!(count_of(&f, "minecraft:honey_bottle"), 1);
+        assert_eq!(count_of(&f, "minecraft:glass_bottle"), 5);
+        drink(&mut f);
+        assert_eq!(f.player.hand(Hand::Main).c.name, "minecraft:glass_bottle");
+        assert_eq!(count_of(&f, "minecraft:glass_bottle"), 6);
+    }
+
+    /// `Equippable.swapWithEquipmentSlot`: what a player may not wear is passed over, a
+    /// worn item that is bound stays (but in creative), and nothing moves.
+    #[test]
+    fn only_what_a_player_may_wear_goes_on_and_bound_armour_stays() {
+        use super::{Outcome, stack_use};
+        use crate::item::EquipmentSlot;
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        for name in [
+            "minecraft:saddle",
+            "minecraft:diamond_horse_armor",
+            "minecraft:white_carpet",
+        ] {
+            f.hold(Hand::Main, name, 1);
+            let before = f.player.inventory.clone();
+            let mut p = std::mem::take(&mut f.player);
+            let mut w = f.world();
+            let result = stack_use(&mut p, &mut w, Hand::Main);
+            drop(w);
+            f.player = p;
+            assert_eq!(result, Outcome::Pass, "{name}");
+            assert_eq!(f.player.inventory, before, "{name}");
+        }
+        let head = f.player.inventory.slot_of(EquipmentSlot::Head);
+        let mut bound = f.stack("minecraft:iron_helmet", 1);
+        std::sync::Arc::make_mut(&mut bound.c).prevent_armor_change = true;
+        let wear = |f: &mut Fixture| {
+            let mut p = std::mem::take(&mut f.player);
+            let mut w = f.world();
+            let result = stack_use(&mut p, &mut w, Hand::Main);
+            drop(w);
+            f.player = p;
+            result
+        };
+        f.player.inventory.set(head, bound);
+        f.hold(Hand::Main, "minecraft:diamond_helmet", 1);
+        assert_eq!(wear(&mut f), Outcome::Fail);
+        assert_eq!(f.player.inventory.get(head).c.name, "minecraft:iron_helmet");
+        assert_eq!(f.player.hand(Hand::Main).c.name, "minecraft:diamond_helmet");
+        f.player.set_game_type(play::CREATIVE);
+        assert_eq!(wear(&mut f), Outcome::Success);
+        assert_eq!(
+            f.player.inventory.get(head).c.name,
+            "minecraft:diamond_helmet"
+        );
     }
 
     /// Hitting a dragon's part sends the attack for the part, by its own id; the part

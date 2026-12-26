@@ -1022,6 +1022,7 @@ mod tests {
             avatar: None,
             name: None,
             outline: None,
+            leash: None,
         });
         f.camera_entity = Some(5);
         assert_eq!(camera_partial_tick(&f, now), 1.0);

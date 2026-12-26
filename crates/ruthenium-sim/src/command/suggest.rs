@@ -1,6 +1,5 @@
-//! `CommandSuggestions` as the chat screen uses it (`ChatScreen.init`: not commands
-//! only, shown from the first character, one line before the selected one kept
-//! when scrolling, ten lines, anchored to the bottom, never hidden by Tab): what is
+//! `CommandSuggestions` as the chat screen and a command block's use it (their
+//! numbers are the [`Rules`]): what is
 //! typed is parsed as it changes (`updateCommandInfo`), the suggestions at the caret
 //! are worked out (asking the server where a node says so), the usage or the parse
 //! error is put above the edit box when there are none (`updateUsageInfo`), and the
@@ -23,10 +22,42 @@ use super::suggestion::{self, Builder, Suggestion, Suggestions};
 const COMMANDS_NOT_ALLOWED: &str = "chat_screen.commands_not_allowed";
 const MESSAGES_NOT_ALLOWED: &str = "chat_screen.messages_not_allowed";
 
-/// `suggestionLineLimit`.
-pub const LINES: usize = 10;
-/// `lineStartOffset`.
-const LINE_START_OFFSET: usize = 1;
+/// What a screen makes its `CommandSuggestions` with, but for how they are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rules {
+    /// `commandsOnly`: the text is a command without a slash too.
+    pub commands_only: bool,
+    /// `lineStartOffset`: lines kept after the selected one when scrolling down.
+    pub line_start_offset: usize,
+    /// `suggestionLineLimit`.
+    pub lines: usize,
+    /// `allowHiding`: with no list up, Tab goes on to the next widget.
+    pub hides: bool,
+}
+
+impl Rules {
+    /// `ChatScreen.init`.
+    pub const CHAT: Rules = Rules {
+        commands_only: false,
+        line_start_offset: 1,
+        lines: 10,
+        hides: false,
+    };
+    /// `AbstractCommandBlockEditScreen.init`.
+    pub const COMMAND_BLOCK: Rules = Rules {
+        commands_only: true,
+        line_start_offset: 0,
+        lines: 7,
+        hides: true,
+    };
+}
+
+impl Default for Rules {
+    fn default() -> Rules {
+        Rules::CHAT
+    }
+}
+
 /// `LINE_HEIGHT`.
 pub const LINE_HEIGHT: i32 = 12;
 
@@ -102,6 +133,7 @@ enum Pending {
 /// `SuggestionsList`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SuggestionsList {
+    rules: Rules,
     pub list: Vec<Suggestion>,
     /// Where the suggestions' range starts (the list is drawn from there).
     pub range_start: usize,
@@ -131,6 +163,7 @@ impl ListRect {
 /// See the module docs.
 #[derive(Debug, Clone, Default)]
 pub struct CommandSuggestions {
+    rules: Rules,
     parse: Option<ParseResults>,
     parse_is_command: bool,
     parse_is_message: bool,
@@ -190,6 +223,18 @@ impl CommandSuggestions {
         CommandSuggestions::default()
     }
 
+    /// The suggestions of a screen with these rules.
+    pub fn with(rules: Rules) -> CommandSuggestions {
+        CommandSuggestions {
+            rules,
+            ..CommandSuggestions::default()
+        }
+    }
+
+    pub fn rules(&self) -> Rules {
+        self.rules
+    }
+
     /// `setAllowSuggestions`.
     pub fn set_allow(&mut self, allow: bool) {
         self.allow_suggestions = allow;
@@ -242,10 +287,12 @@ impl CommandSuggestions {
         self.usage.clear();
         let slash = chars.first() == Some(&'/');
         let cursor = input.cursor().min(chars.len());
-        if slash {
+        if slash || self.rules.commands_only {
+            // (Past the slash; `parseStart` is there too.)
+            let start = usize::from(slash);
             let dispatcher = Dispatcher::new(ctx.tree, ctx.source);
             if self.parse.is_none() {
-                let parse = dispatcher.parse(&command, 1);
+                let parse = dispatcher.parse(&command, start);
                 self.parse_is_command = true;
                 self.parse_is_message = parse
                     .visit_arguments(ctx.tree, false)
@@ -253,7 +300,7 @@ impl CommandSuggestions {
                     .any(|a| a.message);
                 self.parse = Some(parse);
             }
-            if cursor >= 1 && (self.list.is_none() || !self.keep_suggestions) {
+            if cursor >= start && (self.list.is_none() || !self.keep_suggestions) {
                 let Some(parse) = &self.parse else { return };
                 let completion = dispatcher.completion(parse, cursor);
                 let asks = completion.asks();
@@ -404,6 +451,7 @@ impl CommandSuggestions {
         }
         let sorted = self.sorted(s, input);
         let mut list = SuggestionsList {
+            rules: self.rules,
             list: sorted,
             range_start: s.start,
             original: input.value(),
@@ -477,7 +525,7 @@ impl CommandSuggestions {
             }
         }
         // (The chat's suggestions are never hidden, so Tab shows them.)
-        if key != Key::Tab {
+        if key != Key::Tab || self.rules.hides {
             return (false, false);
         }
         self.show(input);
@@ -511,7 +559,7 @@ impl CommandSuggestions {
             return false;
         }
         let scroll = notches.clamp(-1.0, 1.0);
-        let max = list.list.len().saturating_sub(LINES) as i32;
+        let max = list.list.len().saturating_sub(self.rules.lines) as i32;
         list.offset = ((list.offset as f64 - scroll) as i32).clamp(0, max) as usize;
         true
     }
@@ -556,7 +604,7 @@ impl CommandSuggestions {
         if moved {
             list.last_mouse = mouse;
         }
-        let shown = list.list.len().min(LINES);
+        let shown = list.list.len().min(self.rules.lines);
         let mut hovered = false;
         for i in 0..shown {
             let top = rect.y + LINE_HEIGHT * i as i32;
@@ -675,13 +723,18 @@ impl SuggestionsList {
         let index = (self.current as i32 + direction).rem_euclid(n.max(1));
         self.select(index as usize, input);
         let first = self.offset;
-        let last = self.offset + LINES - 1;
-        let max = self.list.len().saturating_sub(LINES);
+        let Rules {
+            lines,
+            line_start_offset,
+            ..
+        } = self.rules;
+        let last = self.offset + lines - 1;
+        let max = self.list.len().saturating_sub(lines);
         if self.current < first {
             self.offset = self.current.min(max);
         } else if self.current > last {
-            self.offset = (self.current + LINE_START_OFFSET)
-                .saturating_sub(LINES)
+            self.offset = (self.current + line_start_offset)
+                .saturating_sub(lines)
                 .min(max);
         }
     }
@@ -696,6 +749,8 @@ impl SuggestionsList {
 mod tests {
     use super::super::golden_tests::{Field, source, tree};
     use super::*;
+
+    const LINES: usize = Rules::CHAT.lines;
 
     struct World {
         tree: CommandTree,
@@ -782,6 +837,43 @@ mod tests {
             cs.key(Key::Escape, false, &mut f, &mut w.ctx()),
             (false, false)
         );
+    }
+
+    /// A command block's: a command with or without its slash, seven lines, and Tab left
+    /// to the screen while no list is up.
+    #[test]
+    fn a_command_blocks_text_is_a_command_without_a_slash() {
+        let mut w = World::new(true);
+        let mut ask = |text: &str| {
+            let mut cs = CommandSuggestions::with(Rules::COMMAND_BLOCK);
+            cs.set_allow(true);
+            let mut f = field(text);
+            cs.update(&mut f, &mut w.ctx());
+            (cs, f)
+        };
+        let (bare, _) = ask("ti");
+        let (slashed, _) = ask("/ti");
+        assert_eq!(texts(&bare), ["tick", "time", "title"]);
+        assert_eq!(texts(&bare), texts(&slashed));
+        let start = |cs: &CommandSuggestions| cs.list().unwrap().range_start;
+        assert_eq!((start(&bare), start(&slashed)), (0, 1));
+        assert_eq!(bare.colours(), Some(vec![(0, 2, UNPARSED_COLOUR)]));
+        // Nothing typed: every command, seven lines of them.
+        let (mut all, mut f) = ask("");
+        let n = all.list().unwrap().list.len();
+        assert!(n > 10, "{n}");
+        let mut world = World::new(true);
+        for _ in 0..8 {
+            all.key(Key::Down, false, &mut f, &mut world.ctx());
+        }
+        // (With none kept after it, the line selected is one under the last shown, as
+        // in the game.)
+        let l = all.list().unwrap();
+        assert_eq!((l.current, l.offset), (8, 1));
+        // Escape hides the list; Tab then is the screen's.
+        let mut key = |k| all.key(k, false, &mut f, &mut world.ctx()).0;
+        assert!(key(Key::Escape));
+        assert!(!key(Key::Tab) && !key(Key::Escape));
     }
 
     #[test]

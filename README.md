@@ -45,7 +45,7 @@ Ruthenium is a client of its own for ordinary Minecraft servers (currently versi
 
 Not there yet:
 
-- **A macOS download.** macOS runs from source only, until its builds are signed.
+- **A signed macOS app.** Releases after 0.0.3 have a macOS build, which macOS asks you to allow once.
 - **The whole game.** The less common screens, mobs and blocks are still being filled in.
 - **Other versions.** Only 26.3 servers.
 
@@ -55,7 +55,7 @@ Ruthenium only joins servers. It has no singleplayer.
 
 You need:
 
-- Windows or Linux on x86-64 (macOS works from source), and a GPU whose driver has Vulkan 1.3, or 1.2 with dynamic rendering and synchronization2 (NVIDIA's Kepler cards, whose last driver is 470, don't);
+- Windows or Linux on x86-64, or macOS 11 or newer (releases after 0.0.3, or from source), and on Windows and Linux a GPU whose driver has Vulkan 1.3, or 1.2 with dynamic rendering and synchronization2 (NVIDIA's Kepler cards, whose last driver is 470, don't);
 - a Microsoft account that owns Minecraft: Java Edition.
 
 [Download the latest release](https://github.com/6a0/Ruthenium/releases/latest) and open it: its page says how on each system. It installs itself for your user and keeps itself up to date.

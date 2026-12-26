@@ -790,6 +790,20 @@ pub struct EntityRecord {
     pub name: Option<crate::scoreboard::NameRecord>,
     /// The colour of its Glowing outline (`0xRRGGBB`), if it has one.
     pub outline: Option<u32>,
+    /// The leash someone has it on.
+    pub leash: Option<Box<crate::entity::leash::LeashRecord>>,
+}
+
+impl EntityRecord {
+    /// Whether there is anything of it to draw: itself, its name, or the flames on it
+    /// (which are drawn on what has no looks of its own as well).
+    pub fn is_drawn(&self) -> bool {
+        self.look.is_some()
+            || self.mob.is_some()
+            || self.avatar.is_some()
+            || self.name.is_some()
+            || self.flags & crate::entity::look::shared::ON_FIRE != 0
+    }
 }
 
 /// The local player as drawing and the HUD need it.
@@ -1644,6 +1658,7 @@ mod tests {
             avatar: None,
             name: None,
             outline: None,
+            leash: None,
         }
     }
 

@@ -29,8 +29,12 @@ pub mod living;
 #[rustfmt::skip]
 mod living_golden;
 pub mod ticking;
+pub mod using;
+#[cfg(test)]
+mod using_tests;
 
 pub use living::ItemSound;
+pub use using::{SoundAt, UseSound};
 
 /// A block's `SoundType`, its events kept for the whole run (there are a few hundred).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -141,6 +145,8 @@ pub enum PlayerSound {
     /// A bundle in use threw a stack out: `playRemoveOneSound` (`LocalPlayer.playSound`,
     /// volume 0.8, pitch `0.8 + nextFloat * 0.4` from the level's random).
     BundleRemoveOne { at: [f64; 3] },
+    /// An item's own (a spear's thrust, a spyglass put down, a brush's strokes).
+    Use(UseSound),
     /// And `playDropContentsSound`: only its pitch is drawn from the level's random; the
     /// client plays it for nobody (`except` is null), the server's packet brings it.
     BundleDropContents,
@@ -157,9 +163,9 @@ pub fn block_params(sound: BlockSound, t: &SoundType) -> (&'static str, f32, f32
     }
 }
 
-/// How a level event's pitch is drawn from the level's random.
-#[derive(Debug, Clone, Copy)]
-enum Pitch {
+/// How a sound's pitch is drawn from the level's random.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pitch {
     Fixed(f32),
     /// `base + (nextFloat - nextFloat) * spread`.
     Spread(f32, f32),
@@ -949,6 +955,7 @@ impl GameSounds {
             PlayerSound::BundleDropContents => {
                 self.next_float();
             }
+            PlayerSound::Use(s) => self.use_sound(s),
             PlayerSound::PortalTrigger => {
                 let pitch = self.next_float() * 0.4 + 0.8;
                 let seed = self.seed();

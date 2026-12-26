@@ -510,6 +510,9 @@ pub struct Settings {
     pub skin: SkinOptions,
     /// Servers may name the player in their status (`allowServerListing`).
     pub allow_server_listing: bool,
+    /// The server list looks for games on the local network. Off at first on Windows and
+    /// macOS, where the system asks the player as soon as a program does.
+    pub look_for_lan: bool,
     /// How the chat is drawn: its opacities, size, spacing, width and heights.
     pub chat: ChatOptions,
     /// The colours picked last in Ruthenium Options' colour picker, newest first (at
@@ -853,6 +856,7 @@ impl Default for Settings {
             discrete_scroll: false,
             skin: SkinOptions::default(),
             allow_server_listing: true,
+            look_for_lan: !cfg!(any(windows, target_os = "macos")),
             chat: ChatOptions::default(),
             recent_colours: Vec::new(),
             hud_profile: ruthenium_mods::profile::DEFAULT_STEM.into(),
@@ -1748,6 +1752,7 @@ impl Settings {
             discrete_scroll: flag(controls, "discrete_scroll", d.discrete_scroll),
             skin,
             allow_server_listing: flag(multiplayer, "allow_server_listing", d.allow_server_listing),
+            look_for_lan: flag(multiplayer, "look_for_lan", d.look_for_lan),
             chat: {
                 let unit = |key, default: f64| {
                     float(chat, key)
@@ -2743,6 +2748,8 @@ impl Settings {
              last_server = {last_server}\n\
              # The server may name you in its status (Allow Server Listings).\n\
              allow_server_listing = {allow_listing}\n\
+             # The server list looks for games on your local network (Look for LAN Games).\n\
+             look_for_lan = {look_for_lan}\n\
              \n\
              [controls]\n\
              # Vanilla's mouseSensitivity (0 to 1; 0.5 is vanilla's 100%), exactly: the\n\
@@ -2854,6 +2861,7 @@ impl Settings {
             self.only_show_secure_chat,
             self.keys_toml(),
             allow_listing = self.allow_server_listing,
+            look_for_lan = self.look_for_lan,
             more_controls = self.controls_toml(),
             more_game = self.game_toml(),
             chat_look = self.chat_toml(),
@@ -3922,6 +3930,7 @@ mod tests {
                 left_handed: true,
             },
             allow_server_listing: false,
+            look_for_lan: cfg!(any(windows, target_os = "macos")),
             chat: ChatOptions {
                 colours: false,
                 background_everywhere: true,

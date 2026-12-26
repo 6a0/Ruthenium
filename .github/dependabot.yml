@@ -27,3 +27,10 @@ updates:
     ignore:
       # Pinned to a commit of its repository, for extensions no release has yet.
       - dependency-name: ash
+      # Held back until something else moves: docs/dependencies.md, "Held back".
+      - dependency-name: ureq
+        versions: ['>=3.6']
+      - dependency-name: nalgebra
+        versions: ['>=0.35']
+      - dependency-name: tracy-client
+        versions: ['>=0.19']

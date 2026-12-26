@@ -384,6 +384,13 @@ fn chest_partner_direction(chest: u32) -> Direction {
     }
 }
 
+/// The other half of the double chest `chest` at `pos` (`ChestBlock.getConnectedBlockPos`;
+/// none of a single one).
+pub(crate) fn other_chest_half(chest: u32, pos: Pos) -> Option<Pos> {
+    let double = matches!(state::get(chest, "type"), Some("left" | "right"));
+    double.then(|| chest_partner_direction(chest).step(pos))
+}
+
 /// Spectators see the outline of a portal or a block that supplies a menu at this position.
 pub(crate) fn spectator_outline(
     blocks: &crate::blocks::Blocks,
@@ -830,9 +837,9 @@ fn flower_pot_take(w: &mut World<'_>, p: &mut LocalPlayer, u: &Use<'_>) -> Outco
         .map(|b| w.blocks.kinds().of_block(b).item)
         .and_then(Item::from_id);
     if let Some(item) = item {
-        let stack = w.new_stack(item.name(), 1);
+        let mut stack = w.new_stack(item.name(), 1);
         // A full inventory drops it: the server's item entity follows.
-        let _ = p.inventory.add(stack);
+        p.inventory.add_stack(&mut stack, p.infinite_materials());
     }
     w.set_block_and_update(u.pos, state::default_of("minecraft:flower_pot"));
     Outcome::Success
@@ -1267,6 +1274,14 @@ mod tests {
         f.click_face([0, -60, 0], Direction::Up);
         assert_eq!(f.get([0, -60, 0]), "minecraft:flower_pot");
         assert_eq!(f.player.hand(Hand::Main).c.name, "minecraft:dandelion");
+        // (Onto the stack of it there is, not beside it.)
+        f.set([0, -60, 0], "minecraft:potted_dandelion");
+        f.hold(Hand::Main, "minecraft:air", 0);
+        let some = f.stack("minecraft:dandelion", 7);
+        f.player.inventory.set(20, some);
+        f.click_face([0, -60, 0], Direction::Up);
+        assert_eq!(f.player.inventory.get(20).count, 8);
+        assert!(f.player.hand(Hand::Main).is_empty());
         let w = f.world();
         let azalea = state::block_named("minecraft:azalea").unwrap();
         let pot = pot_holding(&w, azalea).unwrap();

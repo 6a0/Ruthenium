@@ -33,6 +33,16 @@ cargo audit --deny unsound   # what the workflow runs
 
 It fails for a known vulnerability and for unsound code. Crates nobody maintains any more are only listed. If a finding can't be mended and doesn't concern Ruthenium, ignore it by its ID in `.cargo/audit.toml`, with the reason.
 
+### Held back
+
+`.github/dependabot.yml` leaves these versions out. Take the line there away with the reason.
+
+| Crate | Stays at | Until |
+|---|---|---|
+| `ureq` | 3.5 | we choose the TLS provider ourselves: 3.6's `rustls` feature takes `aws-lc-rs` in `ring`'s place, a second C library to build on every system |
+| `nalgebra` | 0.34 | `fdsm` uses 0.35: its types are what we hand over |
+| `tracy-client` | 0.18 | `profiling` uses 0.19: both must be one client, and the Tracy that reads it has to match |
+
 ## Dependabot
 
 `.github/dependabot.yml` asks for one pull request a month for the actions, which brings `actions.lock` along, and one for the crates' minor and patch versions; a crate's major version comes on its own. Versions younger than a week wait. `ash` is left out: it is pinned to a commit in `Cargo.toml`.

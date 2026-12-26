@@ -342,7 +342,7 @@ name = "ruthenium-assets"
 version = "0.0.3"
 dependencies = [
  "memmap2",
- "miniz_oxide 0.8.9",
+ "miniz_oxide 0.9.1",
  "png",
  "rayon",
  "regex",
@@ -372,7 +372,7 @@ name = "ruthenium-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "miniz_oxide 0.8.9",
+ "miniz_oxide 0.9.1",
  "ruthenium-assets",
  "ruthenium-audio",
  "ruthenium-javamath",

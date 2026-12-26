@@ -47,7 +47,10 @@ use crate::scoreboard::{NameRecord, NameText, Scoreboard, team_name};
 use crate::shape::Aabb;
 use crate::vehicle::{Body, Controller, RideKind};
 
+pub(crate) mod click;
+pub use click::CommandCart;
 mod fishing_hook;
+pub mod leash;
 pub mod lightning;
 pub mod look;
 pub mod mob;
@@ -193,6 +196,29 @@ pub enum Pickable {
     Arrow { redirectable: bool },
 }
 
+/// When a type is on fire (`Entity.isOnFire` on the client).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Burns {
+    /// As the shared flag says.
+    ByFlag,
+    /// `EntityType.fireImmune`, and those whose `isOnFire` says no.
+    Never,
+    /// `Blaze.isOnFire`: while it is about to shoot (`DATA_FLAGS_ID`).
+    Charged(Option<u8>),
+}
+
+impl Burns {
+    fn of(d: &EntityTypeData) -> Burns {
+        match d.key.strip_prefix("minecraft:").unwrap_or_default() {
+            "blaze" => Burns::Charged(d.field("Blaze.DATA_FLAGS_ID")),
+            "area_effect_cloud" | "ender_dragon" | "end_crystal" | "ghast" | "magma_cube"
+            | "shulker" | "shulker_bullet" | "strider" | "tnt" | "vex" | "warden" | "wither"
+            | "wither_skeleton" | "wither_skull" | "zoglin" | "zombified_piglin" => Burns::Never,
+            _ => Burns::ByFlag,
+        }
+    }
+}
+
 /// `#minecraft:redirectable_projectile` as vanilla's data pack has it. Servers can
 /// change entity tags, but the client reads only this one for picking, so it is not
 /// taken from the tags packet.
@@ -296,8 +322,11 @@ pub struct TypeInfo {
     attached_to_field: Option<u8>,
     /// `blocksBuilding`: whether it stops blocks being placed where it is.
     pub blocks_building: BlocksBuilding,
-    /// The default size's eye height.
+    /// The default size's eye height, and a young one's if its size says so.
     pub(crate) eye_height: f32,
+    baby_eyes: Option<f32>,
+    /// Where a leash is tied to it.
+    tie: leash::Tie,
     /// Where its passengers sit (the n-th at the n-th point, the last for more),
     /// unrotated.
     pub(crate) passenger_points: Vec<[f64; 3]>,
@@ -344,8 +373,9 @@ pub struct TypeInfo {
     /// `AbstractChestedHorse.DATA_ID_CHEST` and `AgeableMob.AGE_LOCKED`.
     chest_field: Option<u8>,
     age_locked_field: Option<u8>,
-    /// What clicking it does, for the mounts whose clicks the client works out.
-    pub(crate) mount: Option<crate::vehicle::Mount>,
+    /// What it is to a click, and the synched data only clicks read.
+    pub(crate) click: click::Kind,
+    click_fields: click::Fields,
     /// An avatar's own fields.
     avatar_fields: AvatarFields,
     /// A living mob's own fields.
@@ -357,6 +387,7 @@ pub struct TypeInfo {
     description_field: Option<u8>,
     /// How one that is neither an avatar nor a mob is drawn.
     look: Option<look::Kind>,
+    burns: Burns,
     /// A thing that lies or falls about, which the client moves as the server does.
     pub(crate) loose: Option<crate::vehicle::Loose>,
     /// `Entity.DATA_SHARED_FLAGS_ID`.
@@ -565,6 +596,8 @@ impl EntityTypes {
                     BlocksBuilding::No
                 },
                 eye_height: d.eye_height,
+                baby_eyes: leash::baby_eyes(&d.key),
+                tie: leash::Tie::of(d),
                 passenger_points: if d.passenger_points.is_empty() {
                     vec![[0.0, f64::from(d.height), 0.0]]
                 } else {
@@ -648,8 +681,12 @@ impl EntityTypes {
                 mob_fields: mob::MobFields::of(d),
                 tame_flags_field: d.field("TamableAnimal.DATA_FLAGS_ID"),
                 chest_field: d.field("AbstractChestedHorse.DATA_ID_CHEST"),
-                age_locked_field: d.field("AgeableMob.AGE_LOCKED"),
-                mount: crate::vehicle::Mount::of(|class| d.is(class)),
+                age_locked_field: d
+                    .field("AgeableMob.AGE_LOCKED")
+                    .or_else(|| d.field("Tadpole.AGE_LOCKED")),
+                burns: Burns::of(d),
+                click: click::Kind::of(d),
+                click_fields: click::Fields::of(d),
                 custom_name_field: d.field("Entity.DATA_CUSTOM_NAME"),
                 custom_name_visible_field: d.field("Entity.DATA_CUSTOM_NAME_VISIBLE"),
                 description_field: d.field("Mannequin.DATA_DESCRIPTION"),
@@ -906,7 +943,7 @@ pub struct Entity {
     pub shared_flags: u8,
     /// What one that is neither an avatar nor a mob looks like.
     pub look: Option<look::Look>,
-    /// A living entity's health (1 until the server says otherwise).
+    /// A living entity's health (its type's most until the server says otherwise).
     pub health: f32,
     /// A slime's or magma cube's size.
     pub cube_size: i32,
@@ -989,6 +1026,12 @@ pub struct Entity {
     pub(crate) age_lock_timer: i32,
     /// The sitting bit in the tameable animal flags.
     pub(crate) sitting: bool,
+    /// What only a click asks of it.
+    pub(crate) facts: click::Facts,
+    /// A command block minecart's command.
+    pub(crate) command_cart: Option<Box<click::CommandCart>>,
+    /// `Blaze.isCharged`.
+    charged: bool,
     /// How a player or mannequin holds itself.
     pub(crate) avatar: Option<Box<Avatar>>,
     /// How a living mob holds itself, wears equipment and animates.
@@ -1161,6 +1204,9 @@ impl Entity {
             age_locked: false,
             age_lock_timer: 0,
             sitting: false,
+            facts: click::Facts::of(info.click),
+            command_cart: click::CommandCart::of(info.click),
+            charged: false,
             avatar: None,
             mob: None,
             naming: info.avatar.then(|| {
@@ -1215,14 +1261,19 @@ impl Entity {
             let rot = (e.y_rot, e.x_rot);
             Box::new(Avatar::new(info.player, skin, rot, head, p.movement))
         });
+        let max_health = info
+            .default_attributes
+            .iter()
+            .find_map(|(k, v)| (k == "minecraft:max_health").then_some(*v as f32))
+            .unwrap_or(20.0);
+        // `LivingEntity`'s constructor. (A server that says nothing of it, as with many
+        // NPCs, means a healthy one.)
+        if info.living {
+            e.health = max_health;
+        }
         e.mob = (info.living && !info.avatar && info.key != "minecraft:armor_stand").then(|| {
             let head = mth::unpack_degrees(p.y_head_rot);
             let rot = (e.y_rot, e.x_rot);
-            let max_health = info
-                .default_attributes
-                .iter()
-                .find_map(|(k, v)| (k == "minecraft:max_health").then_some(*v as f32))
-                .unwrap_or(20.0);
             let mut m = mob::MobSim::new(
                 &info.key,
                 rot,
@@ -1241,6 +1292,22 @@ impl Entity {
         e
     }
 
+    /// The shared flags as drawing takes them: burning is `isOnFire`, which some have
+    /// their own idea of.
+    pub fn shown_flags(&self) -> u8 {
+        let burning = match self.info.burns {
+            Burns::ByFlag => return self.shared_flags,
+            Burns::Never => false,
+            Burns::Charged(_) => self.charged,
+        };
+        let others = self.shared_flags & !look::shared::ON_FIRE;
+        if burning {
+            others | look::shared::ON_FIRE
+        } else {
+            others
+        }
+    }
+
     /// `getSoundSource` (Rabbit.java:341 for the evil one).
     pub fn sound_source(&self) -> ruthenium_audio::SoundSource {
         if self.evil_rabbit {
@@ -1254,12 +1321,26 @@ impl Entity {
         &self.info
     }
 
-    /// `getEyeHeight`: an avatar's by its pose and scale, another's its type's.
+    /// `getEyeHeight`: an avatar's by its pose and scale, another's its type's, as high
+    /// in its box as in the type's.
     pub(crate) fn eye_height(&self) -> f32 {
-        if self.avatar.is_none() {
-            return self.info.eye_height;
-        }
         let scale = self.scale.value() as f32;
+        if self.avatar.is_none() {
+            let t = &self.info;
+            return if t.living && self.pose == pose::SLEEPING {
+                0.2
+            } else if t.ride == RideKind::Camel && self.pose == pose::SITTING {
+                (if self.baby { 0.41 } else { 0.845 }) * scale
+            } else if self.baby
+                && let Some(eyes) = t.baby_eyes
+            {
+                eyes * scale
+            } else if t.size.height > 0.0 {
+                t.eye_height * self.size.height / t.size.height
+            } else {
+                t.eye_height
+            };
+        }
         match self.pose {
             pose::SLEEPING => 0.2,
             pose::FALL_FLYING | pose::SWIMMING | pose::SPIN_ATTACK => 0.4 * scale,
@@ -1611,6 +1692,13 @@ impl Entity {
             self.sync_hanging_pos();
             return;
         }
+        let p = if matches!(self.look, Some(look::Look::LeashKnot)) {
+            // `LeashFenceKnotEntity.recalculateBoundingBox`: about the fence's post.
+            let [x, y, z] = p.map(f64::floor);
+            [x + 0.5, y + 0.375, z + 0.5]
+        } else {
+            p
+        };
         self.position = p;
         self.bounding_box = self.size.bounding_box(p);
         if self.info.wind_charge {
@@ -1850,6 +1938,15 @@ impl Entity {
         }
         if let Some(m) = &mut self.mob {
             m.set_data(&t.mob_fields, field, value, game_time, self.tick_count);
+        }
+        self.facts.set_data(&t.click_fields, field, value);
+        if let Some(c) = &mut self.command_cart {
+            c.set_data(&t.click_fields, field, value);
+        }
+        if t.burns == Burns::Charged(Some(field))
+            && let DataValue::Byte(b) = value
+        {
+            self.charged = b & 1 != 0;
         }
         if t.living
             && Some(field) == types.health_field
@@ -2441,6 +2538,11 @@ impl Entities {
         self.entities.is_empty()
     }
 
+    /// The level's time as of the last tick.
+    pub(crate) fn game_time(&self) -> i64 {
+        self.game_time
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Entity> {
         self.entities.values()
     }
@@ -3007,6 +3109,24 @@ impl Entities {
                         || name.is_some() && !matches!(e.info.ride, RideKind::HappyGhast)
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// `handleEntityLinkPacket`: `holder` has the entity's leash (0: no one).
+    pub fn set_leash(&mut self, id: i32, holder: i32) {
+        if let Some(e) = self.entities.get_mut(&id)
+            && e.info.click.leashable(e)
+        {
+            e.facts.set_leash(holder);
+        }
+    }
+
+    /// `dropAllLeashConnections`: those tied to it are loose.
+    pub(crate) fn free_leashed_to(&mut self, id: i32) {
+        for e in self.entities.values_mut() {
+            if e.facts.leash() == id {
+                e.facts.set_leash(0);
             }
         }
     }
@@ -4197,6 +4317,10 @@ impl Entities {
                 ),
                 None => return,
             };
+        let first = (self.entities.get(&id)).and_then(|e| e.passengers.first().copied());
+        let carries_mob = first
+            .and_then(|p| self.entities.get(&p))
+            .is_some_and(|p| p.mob.is_some());
         let Some(e) = self.entities.get_mut(&id) else {
             return;
         };
@@ -4229,6 +4353,8 @@ impl Entities {
             shared_flags: e.shared_flags,
             health: e.health,
             passenger: riding,
+            carries: first.is_some(),
+            carries_mob,
             simulated: away.is_some_and(|d| d <= simulation_distance),
             suffocating: e.suffocating,
             tame: e.tame,
@@ -5445,6 +5571,12 @@ mod tests {
         e.set_equipment(9, &[(play::EQUIPMENT_SADDLE, saddle())]);
         e.sync_riding(&mut player);
         assert!(e.controlled_by_local(9));
+        // Standing, all of it turns with the player at once (`tickRidden`).
+        e.chunk_loaded(0, 0);
+        player.y_rot = 40.0;
+        tick(&mut e, &Teams::default(), &mut player);
+        let mob = e.get(9).unwrap().mob.as_ref().unwrap();
+        assert_eq!((mob.body_rot, mob.head_rot), (40.0, 40.0));
     }
 
     #[test]

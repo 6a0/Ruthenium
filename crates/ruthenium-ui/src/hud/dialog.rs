@@ -25,10 +25,10 @@ mod layout_golden;
 pub(in crate::hud) mod multiline;
 mod widgets;
 
-pub(in crate::hud) use widgets::DialogSprites;
 pub use widgets::{
     DialogItem, DialogScreen, DrawContext, Outcome, ScreenKind, UiEvent, UiKey, scancode,
 };
+pub(in crate::hud) use widgets::{DialogSprites, scroll_to};
 
 use ruthenium_sim::item::Stack;
 

@@ -754,6 +754,7 @@ const GRID_ROW: usize = 1;
 const GRID_SIZE_ROW: usize = 2;
 const SPACE_ROW: usize = 3;
 const UPDATE_ROW: usize = 4;
+const LAN_ROW: usize = 5;
 
 /// A key's name as short as a key of the Keystrokes module has room for: mouse buttons
 /// by their letters, a name of several words by its initials (`Left Shift`: `LS`,
@@ -1307,6 +1308,16 @@ impl Menu {
                         tooltip: None,
                     }],
                 },
+                SectionSpec {
+                    title: "Multiplayer".into(),
+                    settings: vec![SettingSpec {
+                        label: "Look for LAN Games".into(),
+                        detail: "Show games open to your local network in the server list".into(),
+                        control: ControlSpec::Switch,
+                        value: usize::from(self.settings.settings.look_for_lan),
+                        tooltip: None,
+                    }],
+                },
             ],
             footer: vec![
                 format!(
@@ -1525,6 +1536,10 @@ impl Menu {
                 self.settings.settings.update_on_restart = value != 0;
                 self.settings.save();
             }
+            HubEvent::Setting(SettingsEvent::Changed {
+                setting: LAN_ROW,
+                value,
+            }) => self.look_for_lan(value != 0),
             HubEvent::Setting(_) | HubEvent::Turned => {}
             HubEvent::Done => self.close_hub(),
             HubEvent::ModulePressed { module, setting } => self.mod_text_open(module, setting),
@@ -4749,7 +4764,7 @@ mod tests {
         // The Settings tab's HUD section has HUD Editor, Grid and Grid Size matching the
         // HUD editor panel's rows, then the modules' Space Style.
         let spec = m.hub_spec();
-        assert_eq!(spec.settings.len(), 2);
+        assert_eq!(spec.settings.len(), 3);
         assert_eq!(spec.settings[0].title, "HUD");
         let rows = &spec.settings[0].settings;
         assert_eq!(rows.len(), 4);
@@ -4847,6 +4862,22 @@ mod tests {
         let saved = std::fs::read_to_string(&settings_path).unwrap();
         let parsed = crate::settings::Settings::parse(&saved).unwrap();
         assert!(!parsed.update_on_restart && !parsed.mods_space);
+        // So is Look for LAN Games.
+        assert_eq!(spec.settings[2].settings[0].label, "Look for LAN Games");
+        // (It is below the others: scrolled to, and back.)
+        let looks = m.settings.settings.look_for_lan;
+        let wheel = |m: &mut Menu, notches: f32| {
+            let hub = m.mods.hub.as_mut().unwrap();
+            hub.wheel(notches, 0.0, false);
+            hub.update(5.0);
+        };
+        wheel(&mut m, -50.0);
+        let lan_row = m.mods.hub.as_ref().unwrap().settings().row_rect(LAN_ROW);
+        click_hub(&mut m, lan_row);
+        wheel(&mut m, 50.0);
+        let saved = std::fs::read_to_string(&settings_path).unwrap();
+        let parsed = crate::settings::Settings::parse(&saved).unwrap();
+        assert_eq!(parsed.look_for_lan, !looks);
         // A module's own Space Style off keeps it in the game's look with the switch on.
         click_hub(&mut m, space_row);
         assert!(m.settings.settings.mods_space && rounded(&m));

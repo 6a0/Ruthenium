@@ -350,6 +350,8 @@ pub struct Attributes {
     /// How far a detached camera stands from the entity's eyes
     /// ([`crate::perspective::camera_distance`]).
     pub camera_distance: Attribute,
+    /// How long it burns once lit, of the usual time.
+    pub burning_time: Attribute,
 }
 
 impl Default for Attributes {
@@ -379,6 +381,7 @@ impl Default for Attributes {
             fall_damage_multiplier: Attribute::new(1.0, 0.0, 100.0),
             // (Attributes.java:36.)
             camera_distance: Attribute::new(4.0, 0.0, 32.0),
+            burning_time: Attribute::new(1.0, 0.0, 1024.0),
         }
     }
 }
@@ -410,6 +413,7 @@ impl Attributes {
             "minecraft:safe_fall_distance" => &mut self.safe_fall_distance,
             "minecraft:fall_damage_multiplier" => &mut self.fall_damage_multiplier,
             "minecraft:camera_distance" => &mut self.camera_distance,
+            "minecraft:burning_time" => &mut self.burning_time,
             _ => return None,
         })
     }
@@ -441,6 +445,7 @@ impl Attributes {
             &mut a.safe_fall_distance,
             &mut a.fall_damage_multiplier,
             &mut a.camera_distance,
+            &mut a.burning_time,
         ] {
             attribute.modifiers.clear();
         }
@@ -852,6 +857,9 @@ pub struct LocalPlayer {
     /// the tick began).
     in_powder_snow: bool,
     was_in_powder_snow: bool,
+    /// `remainingFireTicks` over 0: this tick's blocks set the player alight. The server
+    /// says so (the shared flag) a second later, and stops saying it later.
+    lit: bool,
     /// Something of `#minecraft:freeze_immune_wearables` is worn (`LivingEntity.canFreeze`
     /// reads the armour slots): the session says before each tick, from the server's
     /// item tags.
@@ -1069,6 +1077,7 @@ impl LocalPlayer {
             piston_deltas_game_time: 0,
             in_powder_snow: false,
             was_in_powder_snow: false,
+            lit: false,
             freeze_immune_wearer: false,
             auto_spin_attack_ticks: 0,
             auto_spin_attack_dmg: 0.0,
@@ -1370,6 +1379,16 @@ impl LocalPlayer {
         self.is_dead_or_dying() || self.is_sleeping()
     }
 
+    /// `Entity.isOnFire`: the server says so, or the player is in what sets it alight.
+    pub fn is_on_fire(&self) -> bool {
+        self.lit || self.data.flags & flag::ON_FIRE != 0
+    }
+
+    /// The shared flags as drawing takes them.
+    pub fn shown_flags(&self) -> u8 {
+        self.data.flags | if self.lit { flag::ON_FIRE } else { 0 }
+    }
+
     /// `Entity.isInRain`: rain falls where the player's feet are or at the top of its
     /// box.
     pub fn is_in_rain(&self, env: &Env<'_>) -> bool {
@@ -1586,18 +1605,20 @@ impl LocalPlayer {
             self.use_item = held;
             self.release_using(env);
             if self.use_item.c.use_on_release() {
-                self.updating_using_item(env.others.as_ref().and_then(|o| o.items));
+                self.updating_using_item(env);
             }
         }
         self.stop_using_item();
     }
 
     /// `Item.releaseUsing` for the item in use, as the client runs it: only a riptide
-    /// trident (`TridentItem.releaseUsing`) does anything here. Held 10 ticks or more,
+    /// trident (`TridentItem.releaseUsing`) does anything here, but for the sound of a
+    /// spyglass put down. Held 10 ticks or more,
     /// in water or rain, not riding and not about to break, it
     /// pushes the player along the look by its spin strength and starts a 20-tick spin,
     /// lifting a player on the ground by 1.2 first.
     fn release_using(&mut self, env: &Env<'_>) {
+        self.spyglass_put_down();
         let item = &self.use_item;
         if item.c.class != crate::item::Class::Trident
             || item.c.use_duration - self.use_remaining < 10
@@ -1635,8 +1656,9 @@ impl LocalPlayer {
 
     /// `LivingEntity.updatingUsingItem`: the use goes on while the hand holds the same
     /// item, else it stops. The client never finishes it itself. `ItemStack.onUseTick`
-    /// runs first: a consumable's sounds, then the item's own (a bundle's throws).
-    fn updating_using_item(&mut self, items: Option<&crate::item::Items>) {
+    /// runs first: a consumable's sounds, then the item's own (a bundle's throws, a
+    /// brush's strokes).
+    fn updating_using_item(&mut self, env: &Env<'_>) {
         if !self.started_using {
             return;
         }
@@ -1644,7 +1666,11 @@ impl LocalPlayer {
         if held.same_item(&self.use_item) {
             self.use_item = held.clone();
             self.use_tick_sounds();
-            self.bundle_use_tick(items);
+            self.bundle_use_tick(env.others.as_ref().and_then(|o| o.items));
+            self.brush_use_tick(env);
+            if !self.started_using {
+                return;
+            }
             self.use_remaining -= 1;
         } else {
             self.stop_using_item();
@@ -1674,6 +1700,7 @@ impl LocalPlayer {
     fn finish_using_item(&mut self, hand: Hand) {
         let infinite = self.infinite_materials();
         let before = self.hand(hand).clone();
+        self.spyglass_put_down();
         if let Some(c) = &before.c.consumable {
             self.consumed(c, &before);
             if let Some(food) = before.c.food {
@@ -1689,13 +1716,10 @@ impl LocalPlayer {
     pub fn after_use(&mut self, hand: Hand, before: &Stack) {
         if let Some(remainder) = before.c.remainder.clone() {
             let used = self.hand(hand);
-            if !self.infinite_materials() && used.count < before.count {
-                let made = remainder.copy();
-                if used.is_empty() {
-                    self.inventory.set_hand(hand, made);
-                } else if !self.inventory.add(made) {
-                    // Dropped: the server's inventory update follows.
-                }
+            // (Of a stack with some left it is the server's to hand out:
+            // `handleExtraItemsCreatedOnUse` does nothing on the client.)
+            if !self.infinite_materials() && used.count < before.count && used.is_empty() {
+                self.inventory.set_hand(hand, remainder.copy());
             }
         }
         if let Some(cd) = &before.c.use_cooldown {
@@ -2084,7 +2108,7 @@ impl LocalPlayer {
         self.base_tick(env);
         // LivingEntity.tick: a player taken out of the level this tick (dying) doesn't
         // move any more.
-        self.updating_using_item(env.others.as_ref().and_then(|o| o.items));
+        self.updating_using_item(env);
         if !self.removed {
             self.ai_step(env, keys);
         }
@@ -2164,7 +2188,7 @@ impl LocalPlayer {
         }
         out.parts = parts;
         out.left_handed = left_handed;
-        out.on_fire = self.data.flags & flag::ON_FIRE != 0;
+        out.on_fire = self.is_on_fire();
         out.invisible = self.data.flags & flag::INVISIBLE != 0;
         out.fall_flying = self.fall_flying();
         out.spin_attack = self.is_auto_spin_attack();
@@ -2333,6 +2357,8 @@ impl LocalPlayer {
         self.first_person.tick_swing();
         self.was_in_powder_snow = self.in_powder_snow;
         self.in_powder_snow = false;
+        // `clearFire`: the client's own idea of it lasts a tick.
+        self.lit = false;
         self.update_fluid_interaction(env);
         self.update_swimming(env);
         if self.in_lava() {
@@ -2876,18 +2902,26 @@ impl LocalPlayer {
             }
         }
         self.check_inside_blocks(env, movements);
+        self.lit = self.lit && !self.is_in_rain(env);
     }
 
     /// `Entity.checkInsideBlocks`: walks each move through the blocks, axis by axis
     /// for a move that asked for one (at most 16 steps a move, then where it ended),
-    /// each block's effect at most once a tick. Only the effects that move the
-    /// player are ported (fire, freezing damage and the rest are the server's), and
-    /// powder snow's freezing as far as `isInPowderSnow` and the ticks frozen, which
-    /// the client counts up too until the server's next word (the powder snow overlay
-    /// and the frozen hearts read them).
+    /// each block's effect at most once a tick. Ported are the effects that move the
+    /// player, and what the client knows of itself before the server's next word: powder
+    /// snow's freezing as far as `isInPowderSnow` and the ticks frozen (the powder snow
+    /// overlay and the frozen hearts read them), and whether the player burns. All damage
+    /// is the server's.
     fn check_inside_blocks(&mut self, env: &Env<'_>, movements: &[Movement]) {
-        // InsideBlockEffectType.FREEZE, applied once the walk is done (if alive).
-        if check_inside_blocks(self, env, movements) && self.health > 0.0 {
+        // The `InsideBlockEffectType`s, applied once the walk is done (if alive).
+        let met = check_inside_blocks(self, env, movements);
+        if self.health <= 0.0 {
+            return;
+        }
+        if let Some(lit) = met.lit {
+            self.lit = lit && self.attributes.burning_time.value() > 0.0;
+        }
+        if met.froze {
             self.in_powder_snow = true;
             // `canFreeze` (LivingEntity.java:3972): not a spectator, nothing worn that
             // keeps the cold out; then one more tick, at most `getTicksRequiredToFreeze`.
@@ -3559,7 +3593,7 @@ impl LocalPlayer {
     }
 
     /// Keeps a sound for the session (bounded: nothing takes them in tests).
-    fn sound(&mut self, s: crate::sound::PlayerSound) {
+    pub(crate) fn sound(&mut self, s: crate::sound::PlayerSound) {
         if self.sounds.len() < MAX_SOUNDS {
             self.sounds.push(s);
         }
@@ -4193,18 +4227,55 @@ pub(crate) trait InsideMover {
     );
 }
 
+/// What a walk through the blocks did besides moving the entity
+/// (`InsideBlockEffectApplier.StepBasedCollector`).
+#[derive(Debug, Default)]
+pub(crate) struct Met {
+    /// Powder snow froze it (`FREEZE`).
+    pub froze: bool,
+    /// The last word on whether it burns: set alight (`FIRE_IGNITE`, `LAVA_IGNITE`) or
+    /// put out (`EXTINGUISH`).
+    pub lit: Option<bool>,
+    /// The step the walk is at, and what its blocks do.
+    step: i32,
+    lights: bool,
+    douses: bool,
+}
+
+impl Met {
+    /// `advanceStep`.
+    fn at_step(&mut self, step: i32) {
+        if self.step != step {
+            self.step = step;
+            self.end_step();
+        }
+    }
+
+    /// `flushStep`: within a step what puts out comes after what sets alight.
+    fn end_step(&mut self) {
+        if std::mem::take(&mut self.lights) {
+            self.lit = Some(true);
+        }
+        if std::mem::take(&mut self.douses) {
+            self.lit = Some(false);
+        }
+    }
+}
+
 /// `Entity.checkInsideBlocks`: walks each move through the blocks, axis by axis for
 /// a move that asked for one (at most 16 steps a move, then where it ended), each
 /// block's effect at most once a tick. Only the effects that move an entity are ported
-/// (fire, freezing damage and the rest are the server's), and powder snow's freezing
-/// only as far as whether it froze (returned).
+/// (damage and the rest are the server's), and those of [`Met`], returned.
 pub(crate) fn check_inside_blocks<M: InsideMover>(
     m: &mut M,
     env: &Env<'_>,
     movements: &[Movement],
-) -> bool {
+) -> Met {
     let mut visited = std::collections::HashSet::new();
-    let mut froze = false;
+    let mut met = Met {
+        step: -1,
+        ..Met::default()
+    };
     for mv in movements {
         let delta = sub(mv.to, mv.from);
         let mut steps = 16;
@@ -4215,18 +4286,19 @@ pub(crate) fn check_inside_blocks<M: InsideMover>(
                     if delta[axis] != 0.0 {
                         let mut to = pos;
                         to[axis] += delta[axis];
-                        steps -= check_inside(m, env, pos, to, &mut visited, &mut froze, steps);
+                        steps -= check_inside(m, env, pos, to, &mut visited, &mut met, steps);
                         pos = to;
                     }
                 }
             }
-            _ => steps -= check_inside(m, env, mv.from, mv.to, &mut visited, &mut froze, 16),
+            _ => steps -= check_inside(m, env, mv.from, mv.to, &mut visited, &mut met, 16),
         }
         if steps <= 0 {
-            check_inside(m, env, mv.to, mv.to, &mut visited, &mut froze, 1);
+            check_inside(m, env, mv.to, mv.to, &mut visited, &mut met, 1);
         }
     }
-    froze
+    met.end_step();
+    met
 }
 
 /// One leg of [`check_inside_blocks`]: the steps it took.
@@ -4236,7 +4308,7 @@ fn check_inside<M: InsideMover>(
     from: [f64; 3],
     to: [f64; 3],
     visited: &mut std::collections::HashSet<[i32; 3]>,
-    froze: &mut bool,
+    met: &mut Met,
     max_steps: i32,
 ) -> i32 {
     let target = m.inside_box(to).inflate([-9.999999747378752E-6; 3]);
@@ -4248,37 +4320,72 @@ fn check_inside<M: InsideMover>(
         }
         last = step;
         let state = env.state(pos);
-        let Some(kind) = inside_kind(env, state) else {
+        if env.blocks.is_air(state) {
             return true;
+        }
+        let kind = inside_kind(env, state);
+        let touches = |boxes: &[Aabb]| {
+            crate::inside::collided_along_vector(&m.inside_box(from), sub(to, from), boxes)
         };
-        // getEntityInsideCollisionShape: the whole block, but for powder snow the shape
-        // the entity collides with, if any.
-        let inside_block = kind != Inside::PowderSnow
-            || match env.blocks.collision_for(state, pos, Some(m.inside_who())) {
-                Some(p) if !p.shape.is_block() => {
-                    let shape = Aabb {
-                        min: [p.pos[0], p.pos[1], p.pos[2]],
-                        max: [
-                            p.pos[0] + 1.0,
-                            p.pos[1] + 0.8999999761581421,
-                            p.pos[2] + 1.0,
-                        ],
-                    };
-                    crate::inside::collided_along_vector(
-                        &m.inside_box(from),
-                        sub(to, from),
-                        &[shape],
-                    )
+        // getEntityInsideCollisionShape: the whole block, but for a full cauldron its own
+        // shape and what is in it, and for powder snow the shape the entity collides
+        // with, if any.
+        let full_to = cauldron_content(env, state);
+        let inside_block = if let Some(top) = full_to {
+            let at = pos.map(f64::from);
+            let shape = env.blocks.collision(state, pos);
+            let mut boxes = shape.map_or_else(Vec::new, |p| p.shape.aabbs());
+            boxes.push(Aabb {
+                min: [0.125, 0.25, 0.125],
+                max: [0.875, top, 0.875],
+            });
+            touches(&boxes.iter().map(|b| b.moved(at)).collect::<Vec<_>>())
+        } else {
+            kind != Some(Inside::PowderSnow)
+                || match env.blocks.collision_for(state, pos, Some(m.inside_who())) {
+                    Some(p) if !p.shape.is_block() => {
+                        let shape = Aabb {
+                            min: [p.pos[0], p.pos[1], p.pos[2]],
+                            max: [
+                                p.pos[0] + 1.0,
+                                p.pos[1] + 0.8999999761581421,
+                                p.pos[2] + 1.0,
+                            ],
+                        };
+                        touches(&[shape])
+                    }
+                    _ => true,
                 }
-                _ => true,
-            };
-        if inside_block && visited.insert(pos) {
-            let cell = Aabb {
-                min: pos.map(f64::from),
-                max: pos.map(|c| f64::from(c) + 1.0),
-            };
-            let precise = moved_far || target.intersects(&cell);
-            m.entity_inside(env, pos, state, kind, precise, froze);
+        };
+        let fluid = env.fluid(pos);
+        let inside_fluid = !fluid.is_empty() && {
+            let [x, y, z] = pos.map(f64::from);
+            let top = f64::from(pos[1] as f32 + env.fluid_height(pos, fluid));
+            touches(&[Aabb {
+                min: [x, y, z],
+                max: [x + 1.0, top, z + 1.0],
+            }])
+        };
+        if !(inside_block || inside_fluid) || !visited.insert(pos) {
+            return true;
+        }
+        met.at_step(step);
+        if inside_block {
+            let is = |class| env.blocks.is_class(state, class);
+            met.lights |= is(Class::BaseFireBlock) || is(Class::LavaCauldronBlock);
+            met.douses |= is(Class::LayeredCauldronBlock) || is(Class::PowderSnowBlock);
+            if let Some(kind) = kind {
+                let cell = Aabb {
+                    min: pos.map(f64::from),
+                    max: pos.map(|c| f64::from(c) + 1.0),
+                };
+                let precise = moved_far || target.intersects(&cell);
+                m.entity_inside(env, pos, state, kind, precise, &mut met.froze);
+            }
+        }
+        if inside_fluid {
+            met.lights |= fluid.fluid.is_lava();
+            met.douses |= fluid.fluid.is_water();
         }
         true
     });
@@ -4356,6 +4463,19 @@ pub(crate) fn calculate_absolute(
         d(moving[2], change_delta[2], DELTA_Z),
     ];
     (new_position, new_delta, new_y, new_x)
+}
+
+/// How high a cauldron with something in it is full (`getContentHeight`, and a lava
+/// cauldron's 15 sixteenths).
+fn cauldron_content(env: &Env<'_>, state: u32) -> Option<f64> {
+    if env.blocks.is_class(state, Class::LavaCauldronBlock) {
+        Some(0.9375)
+    } else if env.blocks.is_class(state, Class::LayeredCauldronBlock) {
+        let level = BlockState::from_id(state)?.value("level")?;
+        Some((6.0 + level.parse::<f64>().ok()? * 3.0) / 16.0)
+    } else {
+        None
+    }
 }
 
 /// The entity shapes, then the block shapes (`collideBoundingBox`'s order).
@@ -4603,6 +4723,31 @@ mod tests {
         jump: false,
         ..JUMP
     };
+
+    /// Within a step what puts out has the last word, whichever block came first; of two
+    /// steps the later one (`StepBasedCollector`).
+    #[test]
+    fn the_last_step_says_whether_it_burns() {
+        let after = |steps: &[(i32, bool, bool)]| {
+            let mut met = Met {
+                step: -1,
+                ..Met::default()
+            };
+            for &(step, lights, douses) in steps {
+                met.at_step(step);
+                met.lights |= lights;
+                met.douses |= douses;
+            }
+            met.end_step();
+            met.lit
+        };
+        assert_eq!(after(&[]), None);
+        assert_eq!(after(&[(0, false, false)]), None);
+        assert_eq!(after(&[(0, true, false)]), Some(true));
+        assert_eq!(after(&[(0, false, true), (0, true, false)]), Some(false));
+        assert_eq!(after(&[(0, false, true), (1, true, false)]), Some(true));
+        assert_eq!(after(&[(0, true, false), (1, false, true)]), Some(false));
+    }
 
     /// `applyMovementEmissionAndPlaySound`: a step each time 0.6 of the distance walked
     /// passes the next whole number, on the block underfoot; none sneaking on the

@@ -20,6 +20,8 @@ use crate::item::Stack;
 use crate::place::PlaceContext;
 use crate::player::LocalPlayer;
 use crate::shape::Axis;
+use crate::sound::UseSound;
+use ruthenium_audio::SoundSource;
 
 /// The (class, behaviour) pairs this group answers for; every pair the export lists
 /// must be in some group's list (see [`super`]'s coverage test).
@@ -1058,44 +1060,20 @@ fn beehive_use(w: &mut World<'_>, p: &mut LocalPlayer, stack: &Stack, u: &Use<'_
     if !full || stack.c.name != "minecraft:glass_bottle" {
         return Outcome::TryEmptyHand;
     }
-    let honey = w.new_stack("minecraft:honey_bottle", 1);
+    let mut honey = w.new_stack("minecraft:honey_bottle", 1);
     let held = p.inventory.hand_mut(u.hand);
     held.shrink(1);
+    w.use_sounds.push(
+        UseSound::player(p.position, "minecraft:item.bottle.fill").source(SoundSource::Blocks),
+    );
     if held.is_empty() {
         p.inventory.set_hand(u.hand, honey);
     } else {
-        add_to_inventory(p, honey);
+        // (A full inventory drops it, which is the server's to show.)
+        p.inventory.add_stack(&mut honey, p.infinite_materials());
     }
     w.set_block_and_update(u.pos, state::set_int(u.state, "honey_level", 0));
     Outcome::Success
-}
-
-/// `Inventory.add` of one stackable item: onto the first stack of it with room
-/// (the selected slot, then the off hand, then the main slots in order), else the
-/// first empty main slot. A full inventory drops it, which this client leaves to the
-/// server (the item isn't shown dropping).
-fn add_to_inventory(p: &mut LocalPlayer, stack: Stack) {
-    let inv = &mut p.inventory;
-    let selected = inv.slot_of(crate::item::EquipmentSlot::MainHand);
-    let has_room = |s: &Stack| {
-        !s.is_empty()
-            && s.same_item_same_components(&stack)
-            && s.c.max_stack_size() > 1
-            && s.count < s.c.max_stack_size().min(99)
-    };
-    let slot = [selected, crate::inventory::SLOT_OFFHAND]
-        .into_iter()
-        .chain(0..36)
-        .find(|&i| has_room(inv.get(i)))
-        .or_else(|| (0..36).find(|&i| inv.get(i).is_empty()));
-    let Some(slot) = slot else {
-        return;
-    };
-    if inv.get(slot).is_empty() {
-        inv.set(slot, stack);
-    } else if let Some(s) = inv.get_mut(slot) {
-        s.count += stack.count;
-    }
 }
 
 /// `CampfireBlock.useItemOn` on the client: food the campfire cooks is taken (the

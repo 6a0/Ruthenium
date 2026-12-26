@@ -17,6 +17,7 @@ mod camera_overlays_golden;
 mod chat_hits;
 #[cfg(test)]
 mod chat_hits_golden;
+pub mod command;
 mod container;
 mod crosshair;
 pub mod debug_screen;

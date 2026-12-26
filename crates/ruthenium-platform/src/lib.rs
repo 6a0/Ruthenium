@@ -56,6 +56,13 @@ pub fn lower_thread_priority() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 5);
     }
+    #[cfg(target_os = "macos")]
+    // The class a thread is started with (`QOS_CLASS_DEFAULT`, sys/qos.h), a few steps
+    // down in it: below the game's thread and the others that stay as they were started.
+    // SAFETY: the call is about the calling thread alone.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, -5);
+    }
     #[cfg(windows)]
     {
         /// `THREAD_PRIORITY_BELOW_NORMAL`.

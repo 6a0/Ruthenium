@@ -302,8 +302,8 @@ pub struct KineticCondition {
     pub min_relative_speed: f32,
 }
 
-/// A charged weapon (`KineticWeapon`, the spear); its sounds are skipped.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A charged weapon (`KineticWeapon`, the spear).
+#[derive(Debug, Clone, PartialEq)]
 pub struct KineticWeapon {
     pub contact_cooldown_ticks: i32,
     pub delay_ticks: i32,
@@ -312,6 +312,8 @@ pub struct KineticWeapon {
     pub damage_conditions: Option<KineticCondition>,
     pub forward_movement: f32,
     pub damage_multiplier: f32,
+    pub sound: Option<SoundEventRef>,
+    pub hit_sound: Option<SoundEventRef>,
 }
 
 /// A component's value: the typed ones the client uses, and the raw bytes of the rest.
@@ -382,10 +384,11 @@ pub enum Component {
         block_delay_seconds: f32,
         disable_cooldown_scale: f32,
     },
-    /// Its sounds are skipped.
     PiercingWeapon {
         deals_knockback: bool,
         dismounts: bool,
+        sound: Option<SoundEventRef>,
+        hit_sound: Option<SoundEventRef>,
     },
     KineticWeapon(KineticWeapon),
     AttackAnimation(SwingAnimation),
@@ -549,15 +552,12 @@ fn read_component(r: &mut Reader<'_>, kind: i32, depth: u32) -> Result<Component
             opt(r, sound)?;
             c
         }
-        Kind::PiercingWeapon => {
-            let c = Component::PiercingWeapon {
-                deals_knockback: r.bool()?,
-                dismounts: r.bool()?,
-            };
-            opt(r, sound)?;
-            opt(r, sound)?;
-            c
-        }
+        Kind::PiercingWeapon => Component::PiercingWeapon {
+            deals_knockback: r.bool()?,
+            dismounts: r.bool()?,
+            sound: opt(r, read_sound_event)?,
+            hit_sound: opt(r, read_sound_event)?,
+        },
         Kind::KineticWeapon => {
             let condition = |r: &mut Reader<'_>| {
                 opt(r, |r| {
@@ -568,7 +568,7 @@ fn read_component(r: &mut Reader<'_>, kind: i32, depth: u32) -> Result<Component
                     })
                 })
             };
-            let w = KineticWeapon {
+            Component::KineticWeapon(KineticWeapon {
                 contact_cooldown_ticks: r.varint()?,
                 delay_ticks: r.varint()?,
                 dismount_conditions: condition(r)?,
@@ -576,10 +576,9 @@ fn read_component(r: &mut Reader<'_>, kind: i32, depth: u32) -> Result<Component
                 damage_conditions: condition(r)?,
                 forward_movement: r.f32()?,
                 damage_multiplier: r.f32()?,
-            };
-            opt(r, sound)?;
-            opt(r, sound)?;
-            Component::KineticWeapon(w)
+                sound: opt(r, read_sound_event)?,
+                hit_sound: opt(r, read_sound_event)?,
+            })
         }
         Kind::Tool => Component::Tool {
             rules: list(r, usize::MAX, |r| {
@@ -933,11 +932,13 @@ fn write_into(c: &Component, o: &mut Vec<u8>) -> Result<(), &'static str> {
         Component::PiercingWeapon {
             deals_knockback,
             dismounts,
+            sound,
+            hit_sound,
         } => {
             write_bool(o, *deals_knockback);
             write_bool(o, *dismounts);
-            write_bool(o, false);
-            write_bool(o, false);
+            write_opt(o, sound, write_sound_event);
+            write_opt(o, hit_sound, write_sound_event);
         }
         Component::KineticWeapon(w) => {
             write_varint(o, w.contact_cooldown_ticks);
@@ -955,8 +956,8 @@ fn write_into(c: &Component, o: &mut Vec<u8>) -> Result<(), &'static str> {
             }
             write_f32(o, w.forward_movement);
             write_f32(o, w.damage_multiplier);
-            write_bool(o, false);
-            write_bool(o, false);
+            write_opt(o, &w.sound, write_sound_event);
+            write_opt(o, &w.hit_sound, write_sound_event);
         }
         Component::AttackAnimation(s) | Component::InteractAnimation(s) => {
             write_varint(o, s.kind);

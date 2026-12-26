@@ -220,20 +220,25 @@ impl Setup {
     /// One click with the main hand; what it changed is put back on the mount.
     fn click(&mut self, id: i32) -> Outcome {
         let e = self.entities.get(id).unwrap();
-        let mut state = MountState::of(e);
+        let mut state = ClickState::of(e);
         let outcome = Click {
             e,
-            mount: e.info.mount.unwrap(),
+            kind: e.info.click,
             s: &mut state,
             p: &mut self.p,
             hand: Hand::Main,
             look: Lookup {
                 items: Some(&self.items),
                 item_tags: Some(&self.tags),
+                blocks: None,
+                entities: &self.entities,
+                uuid: 0,
+                thundering: false,
             },
+            sounds: &mut Vec::new(),
         }
         .run();
-        self.entities.get_mut(id).unwrap().set_mount_state(state);
+        self.entities.get_mut(id).unwrap().set_click_state(state);
         outcome
     }
 
@@ -455,11 +460,11 @@ fn a_saddled_pig_is_fed_rather_than_ridden() {
     let saddle = s
         .items
         .new_stack(Item::from_name("minecraft:saddle").unwrap().id() as i32, 1);
-    let state = MountState {
+    let state = ClickState {
         saddle,
-        ..MountState::of(s.entities.get(7).unwrap())
+        ..ClickState::of(s.entities.get(7).unwrap())
     };
-    s.entities.get_mut(7).unwrap().set_mount_state(state);
+    s.entities.get_mut(7).unwrap().set_click_state(state);
     // Saddled, with nothing in hand: ridden.
     s.p.inventory.set_hand(Hand::Main, Stack::empty());
     assert_eq!(s.click(7), Outcome::Success);

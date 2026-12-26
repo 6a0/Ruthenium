@@ -77,6 +77,8 @@ pub(crate) enum Kind {
     /// `LlamaSpitRenderer` and `ShulkerBulletRenderer`: turned as the entity is.
     LlamaSpit,
     ShulkerBullet,
+    /// `LeashKnotRenderer`.
+    LeashKnot,
     /// `ArmorStandRenderer`: its flags, and how its six parts are turned ([`Stand::poses`]).
     ArmorStand {
         flags: Option<u8>,
@@ -371,7 +373,6 @@ pub struct DisplayState {
     /// Interpolation state machine (`Display.java:98-182`).
     pub interp_start_tick: i64,
     pub interp_duration: i32,
-    pub last_progress: f32,
     pub has_state: bool,
     pub dirty_start: bool,
     pub dirty_duration: bool,
@@ -417,7 +418,6 @@ impl DisplayState {
             glow_color: -1,
             interp_start_tick: i64::from(i32::MIN),
             interp_duration: 0,
-            last_progress: 0.0,
             has_state: false,
             dirty_start: false,
             dirty_duration: false,
@@ -436,6 +436,10 @@ impl DisplayState {
 
     /// `Display.tick` interpolation commit (`Display.java:155-182`).
     pub fn tick(&mut self, tick_count: i32) {
+        // How far the change before has got, by its own start and duration
+        // (`lastProgress`, which is of the last frame drawn): what is shown now is where
+        // the next one starts.
+        let p = self.progress(tick_count, 0.0);
         if self.dirty_start {
             self.dirty_start = false;
             self.interp_start_tick = i64::from(tick_count) + i64::from(self.raw_start_delta);
@@ -448,8 +452,6 @@ impl DisplayState {
             self.dirty_state = false;
             let interpolate = self.interp_duration != 0;
             if interpolate && self.has_state {
-                let p = self.progress(tick_count, 0.0);
-                self.last_progress = p;
                 self.prev_xform = self.prev_xform.slerp(&self.cur_xform, p);
                 self.prev_shadow_radius =
                     mth::lerp(p, self.prev_shadow_radius, self.cur_shadow_radius);
@@ -624,6 +626,7 @@ impl Kind {
             "wind_charge" | "breeze_wind_charge" => Some(Kind::WindCharge),
             "llama_spit" => Some(Kind::LlamaSpit),
             "shulker_bullet" => Some(Kind::ShulkerBullet),
+            "leash_knot" => Some(Kind::LeashKnot),
             "armor_stand" => Some(Kind::ArmorStand {
                 flags: d.field("ArmorStand.DATA_CLIENT_FLAGS"),
                 poses: [
@@ -769,6 +772,8 @@ pub enum Look {
     /// its age).
     LlamaSpit,
     ShulkerBullet,
+    /// The knot of the leashes on a fence.
+    LeashKnot,
     /// An armour stand. (Shared, not copied, each time a frame takes it.)
     ArmorStand(Arc<Stand>),
     /// A fishing bobber: its casting player's entity id, the entity it hooked, and
@@ -862,6 +867,7 @@ impl Look {
             Kind::WindCharge => Look::WindCharge,
             Kind::LlamaSpit => Look::LlamaSpit,
             Kind::ShulkerBullet => Look::ShulkerBullet,
+            Kind::LeashKnot => Look::LeashKnot,
             Kind::ArmorStand { .. } => Look::ArmorStand(Arc::default()),
             Kind::FishingHook { .. } => Look::FishingHook {
                 owner: p.data,
@@ -1842,6 +1848,45 @@ mod tests {
         assert_eq!(st.interp_start_tick, 10);
         assert!((st.progress(12, 0.0) - 0.5).abs() < 1e-5);
         assert!((st.progress(14, 0.0) - 1.0).abs() < 1e-5);
+    }
+
+    /// A change that comes with its own start goes on from what is shown: the end of the
+    /// change before it, or where that had got to.
+    #[test]
+    fn a_displays_next_change_starts_from_what_is_shown() {
+        let sized = |scale: f32| DisplayTransform {
+            scale: [scale; 3],
+            ..DisplayTransform::default()
+        };
+        let change = |st: &mut DisplayState, scale: f32, shadow: f32, at: i32| {
+            st.raw_interp_duration = 4;
+            st.raw_xform = sized(scale);
+            st.raw_shadow_radius = shadow;
+            st.dirty_start = true;
+            st.dirty_duration = true;
+            st.dirty_state = true;
+            st.tick(at);
+        };
+        let shown = |st: &DisplayState, at: i32| {
+            let p = st.progress(at, 0.0);
+            st.prev_xform.slerp(&st.cur_xform, p).scale[0]
+        };
+        let mut st = DisplayState::new(DisplaySub::Block { state: 1 });
+        st.tick(1);
+        // The first change starts from what a display is before any.
+        change(&mut st, 2.0, 1.0, 10);
+        assert_eq!(shown(&st, 10), 1.0);
+        assert_eq!(shown(&st, 14), 2.0);
+        // Back again, long after that one ended: from 2, not from 1.
+        change(&mut st, 1.0, 0.0, 30);
+        assert_eq!(shown(&st, 30), 2.0);
+        assert_eq!(st.prev_shadow_radius, 1.0);
+        assert_eq!(shown(&st, 32), 1.5);
+        // And turned round half way there.
+        change(&mut st, 2.0, 1.0, 32);
+        assert_eq!(shown(&st, 32), 1.5);
+        assert_eq!(st.prev_shadow_radius, 0.5);
+        assert_eq!(shown(&st, 36), 2.0);
     }
 
     #[test]

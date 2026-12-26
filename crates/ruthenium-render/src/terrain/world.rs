@@ -4012,6 +4012,13 @@ impl WorldRenderer {
         textures: &TextureTable,
     ) {
         profiling::scope!("entities_gather");
+        // (Also for the burning player's picture in its inventory, with nothing else near.)
+        renderer.set_flames(
+            seen.camera.axes(),
+            frame.environment.cardinal_light,
+            &self.table,
+            self.atlas,
+        );
         let has_entities = match renderer.non_avatar_partition(frame.others(seen.others)) {
             Some(has) => has,
             None => frame.others(seen.others).iter().any(|e| {
@@ -4087,10 +4094,10 @@ impl WorldRenderer {
         options: crate::block_entity::renderer::ViewOptions,
     ) {
         profiling::scope!("hand_gather");
-        let f = self.table.fluids.screen_fire;
+        let f = self.table.fluids.fire[1];
         let fire = [f.u0, f.v0, f.u1, f.v1];
         let fire_uv = (fire[2] > fire[0] && fire[3] > fire[1]).then_some(fire);
-        let fire_anim = self.table.fluids.screen_fire_anim;
+        let fire_anim = self.table.fluids.fire_anims;
         scene.with_terrain(|terrain| {
             renderer.gather_hand(
                 frame, terrain, seen, textures, self.atlas, fire_uv, fire_anim, options,

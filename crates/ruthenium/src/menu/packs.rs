@@ -101,6 +101,19 @@ pub(super) struct Built {
     retry: Option<InstallRetry>,
 }
 
+/// The client's own reload `request` takes the place of the one of the session under way
+/// (`session`) that is built and not yet put in place, if there is one
+/// ([`Request::take_over`]); one of a session that is over is left to be dropped.
+fn take_waiting(request: &mut Request, session: Option<u64>, installs: &mut VecDeque<Built>) {
+    if let Some(i) = installs
+        .iter()
+        .rposition(|b| b.request.session != 0 && Some(b.request.session) == session)
+        && let Some(built) = installs.remove(i)
+    {
+        request.take_over(built.request);
+    }
+}
+
 /// What became of a reload's resources.
 enum Applied {
     /// In place (true), or the renderer couldn't take them (false).
@@ -525,7 +538,13 @@ impl Menu {
         let Some(reloader) = &mut self.packs.reloader else {
             return;
         };
-        for r in wanted {
+        for mut r in wanted {
+            // The client's own, with a session's built and waiting for room: that one is
+            // let go of, or this would put the packs in use before it back over it.
+            if r.session == 0 {
+                let session = self.session.as_ref().map(|_| self.packs.session_number);
+                take_waiting(&mut r, session, &mut self.packs.reload_installs);
+            }
             // The resources in use are already of these packs (vanilla makes them again;
             // here they stay, and the world isn't meshed again for nothing). Never take
             // this fast path while assets are stale or sounds differ.
@@ -547,7 +566,6 @@ impl Menu {
                 }
                 continue;
             }
-            let mut r = r;
             r.language = self.settings.settings.language.clone();
             reloader.request(r, max);
         }
@@ -629,8 +647,10 @@ impl Menu {
                 self.vanilla_reload_failed();
             }
         }
+        // (Overtaken is no failure to tell the session of: the newer one answers.)
         if request.session == self.packs.session_number
             && request.session != 0
+            && !superseded
             && let Some(s) = &self.session
         {
             s.resources_reloaded(ok);
@@ -1181,6 +1201,39 @@ mod tests {
         ));
         assert!(!crate::resource_reload::superseded("it took too long"));
         assert!(!crate::resource_reload::superseded("no game files"));
+    }
+
+    /// F3 + T while a server's packs are built and wait to be put in place: the new reload
+    /// has them, and is the one that answers.
+    #[test]
+    fn a_reload_takes_the_place_of_a_sessions_that_waits() {
+        let request = |session, id| {
+            Request::new(
+                vec![(id, PathBuf::from("/p.zip"))],
+                session,
+                std::sync::Arc::new([]),
+            )
+        };
+        let built = |session, id| Built {
+            request: request(session, id),
+            result: Err("not needed here".into()),
+            retry: None,
+        };
+        let mut installs: VecDeque<Built> = [built(0, 1), built(5, 2)].into();
+        let mut ours = request(0, 1);
+        ours.force = true;
+        // Not of a session that is over: that one is dropped, and this isn't with it.
+        for session in [None, Some(6)] {
+            take_waiting(&mut ours, session, &mut installs);
+            assert_eq!((ours.session, installs.len()), (0, 2));
+        }
+        take_waiting(&mut ours, Some(5), &mut installs);
+        assert_eq!((ours.session, ours.packs[0].0, ours.force), (5, 2, true));
+        assert_eq!(installs.len(), 1);
+        // None of a session's waits: it stays the client's own.
+        let mut ours = request(0, 1);
+        take_waiting(&mut ours, Some(5), &mut installs);
+        assert_eq!((ours.session, installs.len()), (0, 1));
     }
 
     /// The player's packs chosen are read at start-up and the resources asked for with

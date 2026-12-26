@@ -117,12 +117,13 @@ pub(super) fn own_record(
         age: p.tick_count(),
         size: [d.width, d.height],
         eye_height: d.eye_height,
-        flags: p.data.flags,
+        flags: p.shown_flags(),
         vehicle: p.riding.as_ref().map(|r| r.vehicle),
         look: None,
         mob: None,
         avatar,
         name,
         outline,
+        leash: None,
     }
 }

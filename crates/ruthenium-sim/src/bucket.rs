@@ -6,7 +6,7 @@
 //! player walking on had moved as if it weren't there.
 //!
 //! The server's side is the server's: the block the fluid washes away breaking,
-//! the fluid's tick, the fish of a mob bucket. The bucket's sound isn't played yet.
+//! the fluid's tick, the fish of a mob bucket.
 
 use crate::block::{self, Class as BlockClass, Pos, flags, state};
 use crate::blocks::AIR;
@@ -15,6 +15,8 @@ use crate::inventory::Hand;
 use crate::item::Stack;
 use crate::pick::{BlockHit, FluidMode};
 use crate::player::LocalPlayer;
+use crate::sound::{Pitch, UseSound};
+use ruthenium_audio::SoundSource;
 use ruthenium_protocol::packets::play;
 
 /// What a bucket holds (`BucketItem.content`).
@@ -23,15 +25,32 @@ enum Content {
     Empty,
     Water,
     Lava,
+    /// A mob and no fluid: the sulfur cube's (`Fluids.EMPTY` in a `MobBucketItem`).
+    Mob,
 }
 
 /// The bucket's content. The exporter writes both flowing fluids as `Source{}`, so
-/// the item tells: only the lava bucket holds lava, the mob buckets hold water.
+/// the item tells: only the lava bucket holds lava, the mob buckets hold water but for
+/// the sulfur cube's.
 fn content(stack: &Stack) -> Content {
     match stack.c.name {
         "minecraft:bucket" => Content::Empty,
         "minecraft:lava_bucket" => Content::Lava,
+        "minecraft:sulfur_cube_bucket" => Content::Mob,
         _ => Content::Water,
+    }
+}
+
+/// `BucketItem.playEmptySound`, and `MobBucketItem`'s own.
+fn empty_sound(stack: &Stack, pos: Pos) -> UseSound {
+    let mob = |event| UseSound::block(pos, event).source(SoundSource::Neutral);
+    match stack.c.name {
+        "minecraft:lava_bucket" => UseSound::block(pos, "minecraft:item.bucket.empty_lava"),
+        "minecraft:axolotl_bucket" => mob("minecraft:item.bucket.empty_axolotl"),
+        "minecraft:tadpole_bucket" => mob("minecraft:item.bucket.empty_tadpole"),
+        "minecraft:sulfur_cube_bucket" => mob("minecraft:item.bucket.empty_sulfur_cube"),
+        _ if stack.c.is("MobBucketItem") => mob("minecraft:item.bucket.empty_fish"),
+        _ => UseSound::block(pos, "minecraft:item.bucket.empty"),
     }
 }
 
@@ -60,6 +79,15 @@ pub fn use_bucket(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand, stack: &St
         Content::Empty => return pick_up(p, w, hand, hit.pos),
         Content::Water => true,
         Content::Lava => false,
+        Content::Mob => {
+            // `MobBucketItem.emptyContents` with nothing to pour: only heard; the mob is
+            // the server's.
+            w.use_sounds
+                .push(empty_sound(stack, hit.direction.step(hit.pos)));
+            let left = emptied(p, w, stack);
+            crate::use_on::filled_result(p, hand, left, true);
+            return Outcome::Success;
+        }
     };
     let into_clicked = water && liquid_container(w, w.get(hit.pos));
     let at = if into_clicked {
@@ -67,17 +95,21 @@ pub fn use_bucket(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand, stack: &St
     } else {
         hit.direction.step(hit.pos)
     };
-    if !empty_contents(w, p, water, at, Some(&hit)) {
+    if !empty_contents(w, p, stack, water, at, Some(&hit)) {
         return Outcome::Fail;
     }
-    // `getEmptySuccessItem`: an empty bucket, unless building without materials.
-    let left = if p.infinite_materials() {
+    let left = emptied(p, w, stack);
+    crate::use_on::filled_result(p, hand, left, true);
+    Outcome::Success
+}
+
+/// `getEmptySuccessItem`: an empty bucket, unless building without materials.
+fn emptied(p: &LocalPlayer, w: &World<'_>, stack: &Stack) -> Stack {
+    if p.infinite_materials() {
         stack.clone()
     } else {
         w.new_stack("minecraft:bucket", 1)
-    };
-    crate::use_on::filled_result(p, hand, left);
-    Outcome::Success
+    }
 }
 
 /// `BucketItem.emptyContents` on the client: the fluid goes where the block is air,
@@ -87,6 +119,7 @@ pub fn use_bucket(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand, stack: &St
 fn empty_contents(
     w: &mut World<'_>,
     p: &LocalPlayer,
+    stack: &Stack,
     water: bool,
     pos: Pos,
     hit: Option<&BlockHit>,
@@ -97,18 +130,30 @@ fn empty_contents(
     let place_liquid = may_replace || container && can_place_liquid(w, p, s, water);
     let inside = w.blocks.is_air(s) || place_liquid && (!p.secondary_use() || hit.is_none());
     if !inside {
-        return hit.is_some_and(|h| empty_contents(w, p, water, h.direction.step(h.pos), None));
+        return hit
+            .is_some_and(|h| empty_contents(w, p, stack, water, h.direction.step(h.pos), None));
     }
     if water && w.water_evaporates(pos) {
+        w.use_sounds.push(
+            UseSound::block(pos, "minecraft:block.fire.extinguish")
+                .volume(0.5)
+                .pitch(Pitch::Spread(2.6, 0.8)),
+        );
         return true;
     }
     if water && container {
         place_water(w, pos, s);
+        w.use_sounds.push(empty_sound(stack, pos));
         return true;
     }
     // Breaking what the fluid replaces is the server's (`destroyBlock` is skipped on
     // the client).
-    w.set_block(pos, source(water), flags::ALL_IMMEDIATE) || w.blocks.fluid(s).is_source()
+    let poured =
+        w.set_block(pos, source(water), flags::ALL_IMMEDIATE) || w.blocks.fluid(s).is_source();
+    if poured {
+        w.use_sounds.push(empty_sound(stack, pos));
+    }
+    poured
 }
 
 /// A fluid's source block (`defaultFluidState().createLegacyBlock()`).
@@ -217,8 +262,15 @@ fn pick_up(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand, pos: Pos) -> Outc
     } else {
         return Outcome::Fail;
     };
+    // `getPickupSound`.
+    let event = match taken {
+        "minecraft:lava_bucket" => "minecraft:item.bucket.fill_lava",
+        "minecraft:powder_snow_bucket" => "minecraft:item.bucket.fill_powder_snow",
+        _ => "minecraft:item.bucket.fill",
+    };
+    w.use_sounds.push(UseSound::player(p.position, event));
     let filled = w.new_stack(taken, 1);
-    crate::use_on::filled_result(p, hand, filled);
+    crate::use_on::filled_result(p, hand, filled, true);
     Outcome::Success
 }
 

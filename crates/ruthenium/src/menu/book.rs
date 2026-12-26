@@ -76,9 +76,10 @@ impl Menu {
                 .is_some_and(BookScreen::wants_text_input)
     }
 
-    /// Text a book screen copied to the clipboard since the last call.
+    /// Text a book screen, or a command block's, copied to the clipboard since the last
+    /// call.
     pub fn book_take_clipboard(&mut self) -> Option<String> {
-        self.books.clipboard.take()
+        (self.books.clipboard.take()).or_else(|| self.command_take_clipboard())
     }
 
     fn book_pointer(&self) -> (f64, f64) {

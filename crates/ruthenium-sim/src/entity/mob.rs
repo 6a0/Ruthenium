@@ -19,6 +19,8 @@ use crate::item::Stack;
 
 /// Ticks in powder snow after which a living entity shakes (`Entity.TICKS_REQUIRED_TO_FREEZE`).
 const FULLY_FROZEN: i32 = 140;
+/// `Entity.FLAG_SPRINTING`, as a bit of the shared flags.
+const SPRINTING: u8 = 1 << 3;
 /// `Creeper.MAX_SWELL`.
 const CREEPER_MAX_SWELL: i32 = 30;
 
@@ -396,6 +398,28 @@ pub enum MobExtra {
         collar: u8,
         sitting: bool,
         tame: bool,
+        crouching: bool,
+        sprinting: bool,
+    },
+    Ocelot {
+        crouching: bool,
+        sprinting: bool,
+    },
+    /// How its wings beat: only off the ground (`Chicken.aiStep`).
+    Chicken {
+        flap: (f32, f32),
+        flap_speed: (f32, f32),
+        flapping: f32,
+    },
+    /// A squid's stroke (`Squid.aiStep`), and how its body is tilted and rolled (degrees);
+    /// each as of the tick before and this one.
+    Squid {
+        stroke: f32,
+        stroke_speed: f32,
+        tentacles: (f32, f32),
+        roll_speed: f32,
+        tilt: (f32, f32),
+        roll: (f32, f32),
     },
     Enderman {
         /// Carried block state id, or 0 when empty.
@@ -422,6 +446,8 @@ pub enum MobExtra {
         angry: bool,
         has_nectar: bool,
         has_stinger: bool,
+        /// Standing still on the ground (`BeeRenderState.isOnGround`).
+        landed: bool,
     },
     Phantom {
         size: i32,
@@ -636,7 +662,7 @@ pub enum MobExtra {
 
 impl MobExtra {
     /// Default mob-specific state for an entity type key (`minecraft:<name>`).
-    pub(crate) fn for_key(key: &str) -> MobExtra {
+    pub fn for_key(key: &str) -> MobExtra {
         match key {
             "minecraft:creeper" => MobExtra::Creeper {
                 swell: 0,
@@ -666,6 +692,8 @@ impl MobExtra {
                 collar: 14, // red
                 sitting: false,
                 tame: false,
+                crouching: false,
+                sprinting: false,
             },
             "minecraft:enderman" => MobExtra::Enderman {
                 carry: 0,
@@ -684,6 +712,24 @@ impl MobExtra {
                 angry: false,
                 has_nectar: false,
                 has_stinger: true,
+                landed: false,
+            },
+            "minecraft:ocelot" => MobExtra::Ocelot {
+                crouching: false,
+                sprinting: false,
+            },
+            "minecraft:chicken" => MobExtra::Chicken {
+                flap: (0.0, 0.0),
+                flap_speed: (0.0, 0.0),
+                flapping: 1.0,
+            },
+            "minecraft:squid" | "minecraft:glow_squid" => MobExtra::Squid {
+                stroke: 0.0,
+                stroke_speed: 0.2,
+                tentacles: (0.0, 0.0),
+                roll_speed: 0.0,
+                tilt: (0.0, 0.0),
+                roll: (0.0, 0.0),
             },
             "minecraft:phantom" => MobExtra::Phantom { size: 0 },
             "minecraft:wither" => MobExtra::Wither {
@@ -893,9 +939,61 @@ impl MobExtra {
     }
 }
 
+/// Whose `createBodyControl` a mob has, where that isn't told by its [`MobExtra`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyControl {
+    Mob,
+    /// Turned as a whole while anything rides it.
+    HappyGhast,
+    /// Its head goes where its body was.
+    Phantom,
+    /// Never turned.
+    Shulker,
+    /// A silverfish or endermite, whose body is turned the mob's way before each tick.
+    Crawler,
+}
+
+/// `BodyRotationControl`.
+#[derive(Debug, Clone, Copy)]
+struct Turning {
+    control: BodyControl,
+    /// `getMaxHeadYRot`: how far the head turns from the body.
+    most: f32,
+    /// `lastStableYHeadRot` and `headStableTime`.
+    stable_head: f32,
+    stable_ticks: i32,
+}
+
+impl Turning {
+    fn of(key: &str) -> Turning {
+        Turning {
+            control: match key {
+                "minecraft:happy_ghast" => BodyControl::HappyGhast,
+                "minecraft:phantom" => BodyControl::Phantom,
+                "minecraft:shulker" => BodyControl::Shulker,
+                "minecraft:silverfish" | "minecraft:endermite" => BodyControl::Crawler,
+                _ => BodyControl::Mob,
+            },
+            most: match key {
+                "minecraft:sniffer" => 50.0,
+                "minecraft:ravager" => 45.0,
+                "minecraft:armadillo" => 32.0,
+                "minecraft:camel" | "minecraft:camel_husk" | "minecraft:breeze" => 30.0,
+                "minecraft:goat" => 15.0,
+                "minecraft:frog" => 5.0,
+                "minecraft:axolotl" | "minecraft:dolphin" => 1.0,
+                _ => 75.0,
+            },
+            stable_head: 0.0,
+            stable_ticks: 0,
+        }
+    }
+}
+
 /// Client-side per-tick simulation state of a living mob.
 #[derive(Debug, Clone)]
 pub(crate) struct MobSim {
+    turning: Turning,
     pub old_rot: (f32, f32),
     pub body_rot: f32,
     pub body_rot_old: f32,
@@ -922,6 +1020,8 @@ pub(crate) struct MobSim {
     pub max_health: f32,
     pub extra: MobExtra,
     was_on_ground: bool,
+    in_water: bool,
+    ridden: bool,
     omnidirectional_walk: bool,
     rng: u64,
 }
@@ -946,6 +1046,9 @@ pub(crate) struct MobTickInput {
     pub shared_flags: u8,
     pub health: f32,
     pub passenger: bool,
+    /// `isVehicle`, and whether the first of its passengers is a mob.
+    pub carries: bool,
+    pub carries_mob: bool,
     pub simulated: bool,
     pub suffocating: bool,
     pub tame: bool,
@@ -981,6 +1084,9 @@ pub struct MobRecord {
     pub body_item: Stack,
     pub elytra: ElytraAnim,
     pub vehicle_body: Option<(f32, f32)>,
+    pub in_water: bool,
+    /// Something rides it (`isVehicle`).
+    pub ridden: bool,
     pub extra: MobExtra,
 }
 
@@ -1030,12 +1136,23 @@ impl MobSim {
             MobExtra::Rabbit { idle_timeout, .. } => {
                 *idle_timeout = lcg_range(&mut rng, 40) + 180;
             }
+            MobExtra::Squid { stroke_speed, .. } => {
+                *stroke_speed = 1.0 / (lcg_f32(&mut rng) + 1.0) * 0.2;
+            }
             _ => {}
         }
+        let turning = Turning::of(key);
+        // (`Shulker.recreateFromPacket`.)
+        let body_rot = if turning.control == BodyControl::Shulker {
+            0.0
+        } else {
+            head_rot
+        };
         MobSim {
+            turning,
             old_rot: rot,
-            body_rot: head_rot,
-            body_rot_old: head_rot,
+            body_rot,
+            body_rot_old: body_rot,
             head_rot,
             head_rot_old: head_rot,
             head_target: head_rot,
@@ -1064,6 +1181,8 @@ impl MobSim {
             max_health: max_health.max(1.0),
             extra,
             was_on_ground: on_ground,
+            in_water: false,
+            ridden: false,
             omnidirectional_walk,
             rng,
         }
@@ -1174,6 +1293,8 @@ impl MobSim {
                 *jump_duration = 15;
                 *jump_ticks = 0;
             }
+            // `Squid.handleEntityEvent(19)`: a new stroke.
+            (MobExtra::Squid { stroke, .. }, 19) => *stroke = 0.0,
             _ => {}
         }
     }
@@ -1558,6 +1679,74 @@ impl MobSim {
         }
     }
 
+    /// `tickRidden` of what the local player steers: all of it faces the way it goes.
+    pub(crate) fn steered(&mut self, y_rot: f32) {
+        self.old_rot.0 = y_rot;
+        self.body_rot = y_rot;
+        self.head_rot = y_rot;
+        self.head_steps = 0;
+    }
+
+    /// `Mob.tickHeadTurn`: `BodyRotationControl.clientTick` and what some mobs do
+    /// instead. The body goes the mob's way only while it moves; else it follows the
+    /// head, once that has turned far enough or a while after it has stopped.
+    fn turn_body(&mut self, e: &MobTickInput) {
+        let holds_still = match (&self.extra, self.turning.control) {
+            (_, BodyControl::Shulker) => true,
+            (_, BodyControl::Phantom) => {
+                self.head_rot = self.body_rot;
+                self.body_rot = e.y_rot;
+                true
+            }
+            (_, BodyControl::HappyGhast) if e.carries => {
+                self.head_rot = e.y_rot;
+                self.body_rot = e.y_rot;
+                false
+            }
+            (_, BodyControl::Crawler) => {
+                self.body_rot = e.y_rot;
+                false
+            }
+            (MobExtra::Armadillo { state, .. }, _) => *state != 0,
+            // `refuseToMove`.
+            (
+                MobExtra::Camel {
+                    last_pose_change_tick: since,
+                    ..
+                },
+                _,
+            ) => *since < 0 || e.game_time.wrapping_sub(since.unsigned_abs() as i64) < 52,
+            (MobExtra::Creaking { can_move, .. }, _) => !can_move,
+            _ => false,
+        };
+        if holds_still {
+            return;
+        }
+        let near =
+            |angle: f32, to: f32, most: f32| to - mth::wrap_degrees(to - angle).clamp(-most, most);
+        let t = &mut self.turning;
+        let dx = e.position[0] - e.old_position[0];
+        let dz = e.position[2] - e.old_position[2];
+        if dx * dx + dz * dz > f64::from(2.500_000_3e-7f32) {
+            self.body_rot = e.y_rot;
+            self.head_rot = near(self.head_rot, self.body_rot, t.most);
+            t.stable_head = self.head_rot;
+            t.stable_ticks = 0;
+        } else if !e.carries_mob {
+            if (self.head_rot - t.stable_head).abs() > 15.0 {
+                t.stable_ticks = 0;
+                t.stable_head = self.head_rot;
+                self.body_rot = near(self.body_rot, self.head_rot, t.most);
+            } else {
+                t.stable_ticks = t.stable_ticks.saturating_add(1);
+                if t.stable_ticks > 10 {
+                    let front = ((t.stable_ticks - 10) as f32 / 10.0).clamp(0.0, 1.0);
+                    self.body_rot = near(self.body_rot, self.head_rot, t.most * (1.0 - front));
+                }
+            }
+        }
+    }
+
     /// `LivingEntity.tick` + mob-specific visual ticks.
     pub(crate) fn tick(&mut self, e: &MobTickInput) {
         self.swing.tick();
@@ -1624,27 +1813,11 @@ impl MobSim {
             self.walk_speed += (target_speed - self.walk_speed) * blend;
             self.walk_position += self.walk_speed;
         }
-        // Body yaw tracks movement direction or swing direction, clamped within 50° of y_rot.
+        self.turn_body(e);
+        self.in_water = e.in_water;
+        self.ridden = e.carries;
         let dx = e.position[0] - e.old_position[0];
         let dz = e.position[2] - e.old_position[2];
-        let mut target = self.body_rot;
-        if (dx * dx + dz * dz) as f32 > 0.002_500_000_2 {
-            let way = mth::atan2(dz, dx) as f32 * 57.295776 - 90.0;
-            let away = (mth::wrap_degrees(e.y_rot) - way).abs();
-            target = if 95.0 < away && away < 265.0 {
-                way - 180.0
-            } else {
-                way
-            };
-        }
-        if self.swing.now > 0.0 {
-            target = e.y_rot;
-        }
-        self.body_rot += mth::wrap_degrees(target - self.body_rot) * 0.3;
-        let head = mth::wrap_degrees(e.y_rot - self.body_rot);
-        if head.abs() > 50.0 {
-            self.body_rot += head - head.signum() * 50.0;
-        }
         unwrap(e.y_rot, &mut self.old_rot.0);
         unwrap(self.body_rot, &mut self.body_rot_old);
         unwrap(e.x_rot, &mut self.old_rot.1);
@@ -1709,9 +1882,82 @@ impl MobSim {
             MobExtra::Strider { cold } => {
                 *cold = e.suffocating;
             }
-            MobExtra::Wolf { sitting, tame, .. } | MobExtra::Cat { sitting, tame, .. } => {
+            MobExtra::Wolf { sitting, tame, .. } => {
                 *sitting = e.sitting;
                 *tame = e.tame;
+            }
+            MobExtra::Cat {
+                sitting,
+                tame,
+                crouching,
+                sprinting,
+                ..
+            } => {
+                *sitting = e.sitting;
+                *tame = e.tame;
+                *crouching = e.pose == pose::CROUCHING;
+                *sprinting = e.shared_flags & SPRINTING != 0;
+            }
+            MobExtra::Ocelot {
+                crouching,
+                sprinting,
+            } => {
+                *crouching = e.pose == pose::CROUCHING;
+                *sprinting = e.shared_flags & SPRINTING != 0;
+            }
+            MobExtra::Bee { landed, .. } => {
+                let [x, y, z] = e.delta;
+                *landed = e.on_ground && x * x + y * y + z * z < 1.0e-7;
+            }
+            MobExtra::Chicken {
+                flap,
+                flap_speed,
+                flapping,
+            } => {
+                flap.0 = flap.1;
+                flap_speed.0 = flap_speed.1;
+                let faster = if e.on_ground { -1.0 } else { 4.0 } * 0.3;
+                flap_speed.1 = (flap_speed.1 + faster).clamp(0.0, 1.0);
+                if !e.on_ground && *flapping < 1.0 {
+                    *flapping = 1.0;
+                }
+                *flapping *= 0.9;
+                flap.1 += *flapping * 2.0;
+            }
+            MobExtra::Squid {
+                stroke,
+                stroke_speed,
+                tentacles,
+                roll_speed,
+                tilt,
+                roll,
+            } => {
+                tilt.0 = tilt.1;
+                roll.0 = roll.1;
+                tentacles.0 = tentacles.1;
+                // (On the client a stroke waits at its end for the server's next.)
+                *stroke = (*stroke + *stroke_speed).min(2.0 * PI);
+                if e.in_water {
+                    if *stroke < PI {
+                        let part = *stroke / PI;
+                        tentacles.1 = mth::sin(f64::from(part * part * PI)) * PI * 0.25;
+                        if part > 0.75 {
+                            *roll_speed = 1.0;
+                        } else {
+                            *roll_speed *= 0.8;
+                        }
+                    } else {
+                        tentacles.1 = 0.0;
+                        *roll_speed *= 0.99;
+                    }
+                    let [x, y, z] = e.delta;
+                    roll.1 += PI * *roll_speed * 1.5;
+                    let to = -(mth::atan2((x * x + z * z).sqrt(), y) as f32) * (180.0 / PI);
+                    tilt.1 += (to - tilt.1) * 0.1;
+                } else {
+                    tentacles.1 = mth::sin(f64::from(*stroke)).abs() * PI * 0.25;
+                    tilt.1 += (-90.0 - tilt.1) * 0.02;
+                }
             }
             MobExtra::Frog {
                 swim_idle,
@@ -2304,6 +2550,8 @@ impl MobSim {
             body_item: self.body_item.clone(),
             elytra: self.elytra,
             vehicle_body,
+            in_water: self.in_water,
+            ridden: self.ridden,
             extra,
         }
     }
@@ -2418,6 +2666,8 @@ mod tests {
             shared_flags: 0,
             health: 20.0,
             passenger: false,
+            carries: false,
+            carries_mob: false,
             simulated: true,
             suffocating: false,
             tame: false,
@@ -2537,6 +2787,128 @@ mod tests {
         assert_eq!(sim.dragon_parts(), Some(&placed));
     }
 
+    fn turned(key: &str, input: &MobTickInput, ticks: i32) -> (f32, f32) {
+        let mut sim = MobSim::new(key, (0.0, 0.0), 0.0, 20.0, true, 1);
+        for _ in 0..ticks {
+            sim.tick(input);
+        }
+        (sim.body_rot, sim.head_rot)
+    }
+
+    /// `BodyRotationControl`: a mob that stands keeps its body when only its own turn
+    /// changes (a taut leash turns it), and follows its head.
+    #[test]
+    fn a_standing_mobs_body_follows_its_head_alone() {
+        let mut input = base_input();
+        input.y_rot = 120.0;
+        assert_eq!(turned("minecraft:cow", &input, 40), (0.0, 0.0));
+        // Swinging doesn't turn it either.
+        let mut sim = MobSim::new("minecraft:zombie", (0.0, 0.0), 0.0, 20.0, true, 1);
+        sim.swing(Swing {
+            off_hand: false,
+            kind: 1,
+            duration: 6,
+        });
+        sim.tick(&input);
+        sim.tick(&input);
+        assert_eq!(sim.body_rot, 0.0);
+        // The head a little to the side: the body comes after it once it has been still
+        // for ten ticks, by ever more of what the head may turn.
+        let mut sim = MobSim::new("minecraft:cow", (0.0, 0.0), 0.0, 20.0, true, 1);
+        sim.head_rot = 14.0;
+        let mut bodies = Vec::new();
+        for _ in 0..20 {
+            sim.tick(&input);
+            bodies.push(sim.body_rot);
+        }
+        assert_eq!(bodies[17], 0.0);
+        assert!((bodies[18] - 6.5).abs() < 1e-4, "{bodies:?}");
+        assert!((bodies[19] - 14.0).abs() < 1e-4, "{bodies:?}");
+        // Far to the side: no further than the head can turn from the body, at once.
+        for (key, most) in [("cow", 75.0), ("goat", 15.0), ("sniffer", 50.0)] {
+            let mut sim = MobSim::new(&format!("minecraft:{key}"), (0.0, 0.0), 0.0, 20.0, true, 1);
+            sim.head_rot = 90.0;
+            sim.tick(&input);
+            assert!((sim.body_rot - (90.0 - most)).abs() < 1e-4, "{key}");
+            // Not while a mob rides it.
+            input.carries_mob = true;
+            sim.head_rot = -90.0;
+            sim.tick(&input);
+            assert!((sim.body_rot - (90.0 - most)).abs() < 1e-4, "{key}");
+            input.carries_mob = false;
+        }
+    }
+
+    #[test]
+    fn a_moving_mob_faces_its_way() {
+        let mut input = base_input();
+        input.y_rot = 120.0;
+        input.position = [0.0006, 5.0, 0.0];
+        assert_eq!(turned("minecraft:cow", &input, 1), (120.0, 45.0));
+        // Too slow to count, or straight up.
+        input.position = [0.0004, 5.0, 0.0];
+        assert_eq!(turned("minecraft:cow", &input, 1), (0.0, 0.0));
+    }
+
+    #[test]
+    fn some_mobs_turn_their_own_way() {
+        let mut input = base_input();
+        input.y_rot = 120.0;
+        input.position = [1.0, 0.0, 0.0];
+        assert_eq!(turned("minecraft:phantom", &input, 1), (120.0, 0.0));
+        assert_eq!(turned("minecraft:phantom", &input, 2), (120.0, 120.0));
+        let mut shulker = MobSim::new("minecraft:shulker", (0.0, 0.0), 90.0, 30.0, true, 1);
+        shulker.tick(&input);
+        assert_eq!((shulker.body_rot, shulker.head_rot), (0.0, 90.0));
+        // A camel getting up or sitting, a scared armadillo and a creaking watched stay.
+        input.game_time = 51;
+        assert_eq!(turned("minecraft:camel", &input, 1).0, 0.0);
+        input.game_time = 52;
+        assert_eq!(turned("minecraft:camel", &input, 1).0, 120.0);
+        let mut still = |key: &str, set: fn(&mut MobExtra)| {
+            let mut sim = MobSim::new(key, (0.0, 0.0), 0.0, 20.0, true, 1);
+            set(&mut sim.extra);
+            input.game_time = 5000;
+            sim.tick(&input);
+            assert_eq!(sim.body_rot, 0.0, "{key}");
+        };
+        still("minecraft:camel", |x| {
+            let MobExtra::Camel {
+                last_pose_change_tick,
+                ..
+            } = x
+            else {
+                panic!()
+            };
+            *last_pose_change_tick = -100;
+        });
+        still("minecraft:armadillo", |x| {
+            let MobExtra::Armadillo { state, .. } = x else {
+                panic!()
+            };
+            *state = 2;
+        });
+        still("minecraft:creaking", |x| {
+            let MobExtra::Creaking { can_move, .. } = x else {
+                panic!()
+            };
+            *can_move = false;
+        });
+        // Standing: a silverfish faces its way, a happy ghast with a rider too.
+        input.position = [0.0; 3];
+        assert_eq!(turned("minecraft:silverfish", &input, 1).0, 120.0);
+        assert_eq!(turned("minecraft:happy_ghast", &input, 1), (0.0, 0.0));
+        input.carries = true;
+        assert_eq!(turned("minecraft:happy_ghast", &input, 1), (120.0, 120.0));
+        // One the player steers faces the player's way at once, whatever the server's
+        // last word on its head was.
+        let mut horse = MobSim::new("minecraft:horse", (0.0, 0.0), 0.0, 20.0, true, 1);
+        horse.turn_head(-60.0);
+        horse.steered(120.0);
+        horse.tick(&input);
+        assert_eq!((horse.body_rot, horse.head_rot), (120.0, 120.0));
+    }
+
     #[test]
     fn mob_sim_updates_walk_head_hurt_death_and_dinnerbone() {
         let mut sim = MobSim::new("minecraft:zombie", (0.0, 0.0), 0.0, 20.0, true, 1);
@@ -2637,6 +3009,104 @@ mod tests {
                 .extra,
             MobExtra::CubeMob { size: 4, .. }
         ));
+    }
+
+    /// `Chicken.aiStep`, `Squid.aiStep`, `Bee`'s and the cats' own states.
+    #[test]
+    fn small_animals_keep_the_state_they_are_posed_by() {
+        let mob = |key: &str| MobSim::new(key, (0.0, 0.0), 0.0, 10.0, true, 3);
+        let mut inp = base_input();
+
+        // Its wings are still on the ground, and beat as it falls.
+        let mut hen = mob("minecraft:chicken");
+        let wings = |m: &MobSim| match m.extra {
+            MobExtra::Chicken {
+                flap, flap_speed, ..
+            } => (flap, flap_speed),
+            _ => unreachable!(),
+        };
+        hen.tick(&inp);
+        assert_eq!(wings(&hen), ((0.0, 1.8), (0.0, 0.0)));
+        inp.on_ground = false;
+        hen.tick(&inp);
+        assert_eq!(wings(&hen), ((1.8, 3.6), (0.0, 1.0)));
+        inp.on_ground = true;
+        hen.tick(&inp);
+        let (_, speed) = wings(&hen);
+        assert!(speed.0 == 1.0 && (speed.1 - 0.7).abs() < 1e-6);
+
+        // A squid's stroke opens its tentacles, closes them and waits for the server's next.
+        let mut squid = mob("minecraft:squid");
+        let arms = |m: &MobSim| match m.extra {
+            MobExtra::Squid {
+                tentacles,
+                tilt,
+                roll,
+                ..
+            } => (tentacles.1, tilt.1, roll.1),
+            _ => unreachable!(),
+        };
+        inp.in_water = true;
+        inp.delta = [0.1, 0.0, 0.0];
+        let opened: Vec<f32> = (0..70)
+            .map(|_| {
+                squid.tick(&inp);
+                arms(&squid).0
+            })
+            .collect();
+        let most = opened.iter().copied().fold(0.0, f32::max);
+        assert!(most > 0.7 && most < 0.79, "{most}");
+        assert_eq!(opened[69], 0.0);
+        let (_, tilt, roll) = arms(&squid);
+        assert!((tilt + 90.0).abs() < 0.2 && roll > 0.0, "{tilt} {roll}");
+        squid.entity_event(19, 0);
+        squid.tick(&inp);
+        assert!(arms(&squid).0 > 0.0);
+
+        // A bee has landed when it does not move either.
+        let mut bee = mob("minecraft:bee");
+        let landed = |m: &MobSim| matches!(m.extra, MobExtra::Bee { landed: true, .. });
+        bee.tick(&inp);
+        assert!(!landed(&bee));
+        inp.delta = [0.0; 3];
+        bee.tick(&inp);
+        assert!(landed(&bee));
+
+        // Cats sneak by their pose and run by the flag.
+        for key in ["minecraft:cat", "minecraft:ocelot"] {
+            let mut cat = mob(key);
+            for (pose, flags) in [
+                (pose::CROUCHING, 0),
+                (pose::STANDING, 8),
+                (pose::STANDING, 0),
+            ] {
+                (inp.pose, inp.shared_flags) = (pose, flags);
+                cat.tick(&inp);
+                let (MobExtra::Cat {
+                    crouching,
+                    sprinting,
+                    ..
+                }
+                | MobExtra::Ocelot {
+                    crouching,
+                    sprinting,
+                }) = cat.extra
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    (crouching, sprinting),
+                    (pose == pose::CROUCHING, flags == 8)
+                );
+            }
+        }
+
+        // What rides it and whether it is wet are told on.
+        inp.carries = true;
+        let mut horse = mob("minecraft:horse");
+        horse.tick(&inp);
+        let r = horse.record(1.0, 10.0, 0, false, false, None, None, 0);
+        assert!(r.ridden && r.in_water);
     }
 
     #[test]

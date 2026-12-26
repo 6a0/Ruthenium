@@ -258,6 +258,7 @@ mod tests {
             avatar: None,
             name: None,
             outline: None,
+            leash: None,
         }
     }
 
@@ -334,6 +335,8 @@ mod tests {
             body_item: Default::default(),
             elytra: Default::default(),
             vehicle_body: None,
+            in_water: false,
+            ridden: false,
             extra: MobExtra::None,
         })
     }

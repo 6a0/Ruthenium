@@ -1130,7 +1130,7 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
             game_mode.handle_keybinds(&mut p, &mut world, &hit, &mut use_keys, &mut sent);
         }
         let sets_got = world.set_log.take().unwrap_or_default();
-        world.take_mount_changes().apply(&mut client.entities);
+        world.take_click_changes().apply(&mut client.entities);
         // `gameRenderer.tick`: the camera's field of view eases, with the FOV Effects
         // option the tick's state record says it ran with.
         if let Some(scale) = records[i..]

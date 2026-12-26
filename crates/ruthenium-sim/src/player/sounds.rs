@@ -3,9 +3,10 @@
 //! to play ([`crate::sound::living`] has vanilla's rules).
 
 use super::{Env, LocalPlayer};
-use crate::item::{Consumable, Stack, animation};
-use crate::sound::PlayerSound;
+use crate::item::{Class, Consumable, Stack, animation};
+use crate::pick;
 use crate::sound::living::{FallBlock, FallSound, Faller, block_below, fall_on, should_emit};
+use crate::sound::{PlayerSound, UseSound};
 
 impl LocalPlayer {
     /// `LocalPlayer.onSyncedDataUpdated(DATA_SHARED_FLAGS_ID)` (LocalPlayer.java:608):
@@ -26,6 +27,66 @@ impl LocalPlayer {
             let c = c.clone();
             self.consume_sound(&c);
         }
+    }
+
+    /// `SpyglassItem.stopUsing`, for a spyglass let go of or held to its end.
+    pub(super) fn spyglass_put_down(&mut self) {
+        if self.use_item.c.class == Class::Spyglass {
+            let event = "minecraft:item.spyglass.stop_using";
+            self.sound(PlayerSound::Use(UseSound::player(self.position, event)));
+        }
+    }
+
+    /// `BrushItem.onUseTick` (its dust isn't drawn): every tenth tick, a stroke is heard
+    /// on the block looked at; looking away from any block, or at an entity before it,
+    /// ends the use.
+    pub(super) fn brush_use_tick(&mut self, env: &Env<'_>) {
+        if !self.use_item.c.is("BrushItem") {
+            return;
+        }
+        let looked_at = (self.use_remaining >= 0)
+            .then(|| self.brushed_block(env))
+            .flatten();
+        let Some(pos) = looked_at else {
+            self.release_using_item(env);
+            return;
+        };
+        if (self.use_item.c.use_duration - self.use_remaining + 1) % 10 == 5 {
+            let event = match env.blocks.name(env.state(pos)) {
+                "minecraft:suspicious_sand" => "minecraft:item.brush.brushing.sand",
+                "minecraft:suspicious_gravel" => "minecraft:item.brush.brushing.gravel",
+                _ => "minecraft:item.brush.brushing.generic",
+            };
+            self.sound(PlayerSound::Use(UseSound::block(pos, event)));
+        }
+    }
+
+    /// `BrushItem.calculateHitResult` (`ProjectileUtil.getHitResultOnViewVector`): the
+    /// block whose collision shape the player looks at within its reach, unless an
+    /// entity is before it.
+    fn brushed_block(&self, env: &Env<'_>) -> Option<[i32; 3]> {
+        let from = self.eye_position();
+        let reach = self.attributes.block_interaction_range.value();
+        let delta = pick::view_vector(self.x_rot, self.y_rot).map(|v| v * reach);
+        let hit = pick::clip_collider(env, from, [0, 1, 2].map(|i| from[i] + delta[i]));
+        if hit.miss {
+            return None;
+        }
+        let search = (self.bounding_box())
+            .expand_towards(delta)
+            .inflate([1.0, 1.0, 1.0]);
+        let entity = env.others.as_ref().and_then(|o| {
+            pick::entity_hit(
+                o.entities,
+                o.players,
+                self.entity_id,
+                from,
+                hit.location,
+                &search,
+                f64::MAX,
+            )
+        });
+        entity.is_none().then_some(hit.pos)
     }
 
     /// `Consumable.onConsume` (Consumable.java:69): the last bite's sound.

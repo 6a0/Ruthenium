@@ -16,6 +16,8 @@ use crate::inventory::Hand;
 use crate::place::{PlaceContext, UseOnContext};
 use crate::player::LocalPlayer;
 use crate::shape::Axis;
+use crate::sound::using::{Moving, set_sound};
+use crate::sound::{Pitch, UseSound};
 
 /// The (class, behaviour) pairs this group answers for; every pair the export lists
 /// must be in some group's list (see [`super`]'s coverage test).
@@ -275,7 +277,7 @@ pub(super) fn use_without_item(
             }
         }
         // `LeverBlock.useWithoutItem`: the client only shows particles; the server
-        // pulls the lever.
+        // pulls the lever, and sends its click to this player too.
         Class::LeverBlock => Outcome::Success,
         // `ButtonBlock.useWithoutItem`: a button that is up goes down at once on the
         // client too (the neighbours' power and the timer to release it are the
@@ -285,6 +287,12 @@ pub(super) fn use_without_item(
                 Outcome::Consume
             } else {
                 w.set_block_and_update(u.pos, state::set_bool(u.state, "powered", true));
+                let set = w
+                    .blocks
+                    .kind(u.state)
+                    .record_part("ButtonBlock.type", "name");
+                let event = set_sound(set.unwrap_or("oak"), Moving::Button);
+                w.use_sounds.push(UseSound::block(u.pos, event));
                 Outcome::Success
             }
         }
@@ -718,6 +726,12 @@ fn analog_output(w: &World<'_>, s: u32) -> i32 {
 /// comparator in subtract mode with no output left over isn't refreshed.
 fn comparator_toggle(w: &mut World<'_>, s: u32, pos: Pos) {
     let flipped = state::cycle(s, "mode");
+    let subtract = state::get(flipped, "mode") == Some("subtract");
+    w.use_sounds.push(
+        UseSound::block(pos, "minecraft:block.comparator.click")
+            .volume(0.3)
+            .pitch(Pitch::Fixed(if subtract { 0.55 } else { 0.5 })),
+    );
     w.set_block(pos, flipped, super::flags::CLIENTS);
     if !state::same_block(w.get(pos), flipped) {
         return;
