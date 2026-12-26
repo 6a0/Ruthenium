@@ -142,16 +142,33 @@ impl Handover {
     /// - RADV uses `BeforeEnd(100 µs)`.
     /// - Windows Intel uses `BeforeEnd(300 µs)` on zero-copy backends (`Vulkan` fullscreen
     ///   `Hardware: Legacy Flip` under [`AdaptiveHandover`], and `Composition`).
-    /// - Windows Intel `Dxgi` uses `AfterEnd`: draining Vulkan between frames lets D3D11
+    /// - Windows NVIDIA uses `BeforeEnd(300 µs)` on zero-copy backends (`Vulkan` and
+    ///   `Composition`): unlike Linux Wayland (28 µs idle-GPU start), WDDM's CPU timeline
+    ///   notification takes ~200–220 µs, and `AfterEnd` at 2560×1440 fullscreen causes
+    ///   alternating frames' `gpu_ns` to balloon 10× (18 → 212 µs, 3,858 FPS vs ~5,923–6,023
+    ///   FPS queued on an RTX 5080, driver 621.47, 2026-12-26). Linux NVIDIA stays `AfterEnd`.
+    /// - Windows `Dxgi` uses `AfterEnd`: draining Vulkan between frames lets D3D11
     ///   `CopyResource` + `Present` run immediately on the empty GPU without 2-frame display
     ///   bunching and without a per-frame `D3D11 -> Vulkan` cross-API semaphore round-trip.
     pub fn for_driver_and_backend(driver: vk::DriverId, backend: PresentBackend) -> Handover {
+        Self::for_driver_and_backend_on(driver, backend, cfg!(windows))
+    }
+
+    fn for_driver_and_backend_on(
+        driver: vk::DriverId,
+        backend: PresentBackend,
+        is_windows: bool,
+    ) -> Handover {
         match (driver, backend) {
             (vk::DriverId::MESA_RADV, _) => Handover::BeforeEnd(RADV_AHEAD),
             (
                 vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
                 PresentBackend::Vulkan | PresentBackend::Composition,
             ) => Handover::BeforeEnd(INTEL_WIN_AHEAD),
+            (
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Vulkan | PresentBackend::Composition,
+            ) if is_windows => Handover::BeforeEnd(NVIDIA_WIN_AHEAD),
             _ => Handover::AfterEnd,
         }
     }
@@ -189,6 +206,18 @@ fn use_windows_presenter(
 /// `gpu_gap_ns` from `648 µs` to `43 µs`, `MsGPUWait` from `0.32 ms` to `0.000 ms`,
 /// `MsUntilDisplayed` from `1.74 ms` to `0.90 ms`, and lifted FPS from 487 to 1,720).
 const INTEL_WIN_AHEAD: Duration = Duration::from_micros(300);
+
+/// How long before the previous frame ends a frame is submitted on NVIDIA's Windows driver
+/// (RTX 5080, driver 621.47, 2026-12-26: WDDM timeline notification takes ~200-220 µs;
+/// queueing 300 µs ahead pairs consecutive frames back-to-back on the GPU at 1.5 µs gap,
+/// lifting 2560x1440 fullscreen from 3,858 to ~5,923-6,023 FPS and 854x480 windowed from
+/// ~6,350 to 6,960 FPS).
+const NVIDIA_WIN_AHEAD: Duration = Duration::from_micros(300);
+
+/// Shortest kernel `vkWaitSemaphores` sleep worth taking inside
+/// [`FrameLoop::wait_for_gpu_spun`]; shorter waits cost more in syscall and core-wake
+/// latency than polling.
+const MIN_TIMELINE_SLEEP: Duration = Duration::from_micros(100);
 
 /// Maximum CPU-side WDDM semaphore notification lag subtracted when estimating when the
 /// previous frame finished on the GPU in [`FrameLoop::wait_to_start_queued`]. On Intel
@@ -357,6 +386,29 @@ impl SleepLate {
 
     fn record(&mut self, asked: Duration, slept: Duration) {
         self.recent.record(slept.saturating_sub(asked));
+    }
+
+    /// How long [`FrameLoop::wait_for_gpu_spun`] should sleep in `vkWaitSemaphores` so the
+    /// thread wakes `spin` *before* `left`, adding the learnt OS timer/wait overshoot (up to
+    /// [`Self::MOST`]) and skipping waits shorter than [`MIN_TIMELINE_SLEEP`]. Adding `late`
+    /// to `spin` prevents a Windows kernel-wait wake (~350-650 µs) after a preemption stall
+    /// from feeding back into `WallWaitEstimator` and trapping the loop in slow sleeps.
+    fn sleep_before_spin(&mut self, left: Duration, spin: Duration) -> Option<Duration> {
+        let late = self.recent.estimate().min(Self::MOST);
+        let margin = spin.saturating_add(late);
+        if let Some(budget) = left.checked_sub(margin)
+            && budget >= MIN_TIMELINE_SLEEP
+        {
+            self.skipped = 0;
+            return Some(budget);
+        }
+        if left > spin.saturating_add(MIN_TIMELINE_SLEEP) {
+            self.skipped += 1;
+            if self.skipped >= Self::FORGET {
+                *self = SleepLate::default();
+            }
+        }
+        None
     }
 }
 
@@ -1904,13 +1956,25 @@ impl FrameLoop {
         };
         let expected = self.last_gpu.max(wall_est);
         if let Some(sub) = submitted
-            && let Some(sleep) = (sub + expected)
-                .checked_duration_since(Instant::now())
-                .and_then(|left| left.checked_sub(self.gpu_spin))
-            && self.wait_timeline_for(target, sleep)?
+            && let Some(left) = (sub + expected).checked_duration_since(Instant::now())
         {
-            record_wall(submitted, false);
-            return Ok(());
+            let mut late = self.sleep_late.get();
+            let sleep = late.sleep_before_spin(left, self.gpu_spin);
+            self.sleep_late.set(late);
+            if let Some(asked) = sleep {
+                let from = Instant::now();
+                let signaled = self.wait_timeline_for(target, asked)?;
+                let slept = from.elapsed();
+                if !signaled || slept > asked {
+                    let mut late = self.sleep_late.get();
+                    late.record(asked, slept);
+                    self.sleep_late.set(late);
+                }
+                if signaled {
+                    record_wall(submitted, false);
+                    return Ok(());
+                }
+            }
         }
         // Then poll, the core kept awake, until the frame is done; a frame much later than
         // expected falls back to a blocking wait instead of burning CPU/driver ioctls.
@@ -3247,9 +3311,7 @@ impl FrameLoop {
         }
         let old = match std::mem::replace(&mut self.presenter, SurfacePresenter::None) {
             SurfacePresenter::Vulkan(sc) => Some(*sc),
-            #[cfg(windows)]
-            SurfacePresenter::Windows(_) => None,
-            SurfacePresenter::None => None,
+            _ => None,
         };
         let old_raw = old.as_ref().map_or(vk::SwapchainKHR::null(), |s| s.raw);
         let srgb_only = match self.gpu.pretend_srgb {
@@ -3669,6 +3731,63 @@ mod tests {
             ),
             Handover::AfterEnd
         );
+        // Linux NVIDIA stays AfterEnd; Windows NVIDIA uses BeforeEnd on zero-copy backends
+        // and AfterEnd on DXGI.
+        assert_eq!(
+            Handover::for_driver_and_backend_on(
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Vulkan,
+                false,
+            ),
+            Handover::AfterEnd
+        );
+        assert_eq!(
+            Handover::for_driver_and_backend_on(
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Vulkan,
+                true,
+            ),
+            Handover::BeforeEnd(NVIDIA_WIN_AHEAD)
+        );
+        assert_eq!(
+            Handover::for_driver_and_backend_on(
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Composition,
+                true,
+            ),
+            Handover::BeforeEnd(NVIDIA_WIN_AHEAD)
+        );
+        assert_eq!(
+            Handover::for_driver_and_backend_on(
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Dxgi,
+                true,
+            ),
+            Handover::AfterEnd
+        );
+    }
+
+    #[test]
+    fn timeline_sleep_budget_escapes_windows_wake_latency_trap() {
+        let us = Duration::from_micros;
+        let spin = us(300);
+        let mut late = SleepLate::default();
+
+        // Sub-100 us sleeps are skipped so we don't enter a kernel wait for 50 us.
+        assert_eq!(late.sleep_before_spin(us(350), spin), None);
+        // Genuine GPU-bound frame (5 ms) sleeps through the bulk of the frame.
+        assert_eq!(late.sleep_before_spin(us(5000), spin), Some(us(4700)));
+
+        // Simulate a preemption burst leaving wall_est = 450 us where vkWaitSemaphores
+        // wakes in ~450 us (overshooting asked = 150 us by 300 us).
+        let asked = late.sleep_before_spin(us(450), spin).unwrap();
+        assert_eq!(asked, us(150));
+        late.record(asked, us(450));
+        // On the very next frame, margin = spin (300) + late (300) = 600 us > 450 us:
+        // sleeping is skipped so polling immediately observes true completion (~210 us).
+        assert_eq!(late.sleep_before_spin(us(450), spin), None);
+        // Longer GPU-bound frames still sleep cleanly, waking `spin` before completion.
+        assert_eq!(late.sleep_before_spin(us(5000), spin), Some(us(4400)));
     }
 
     #[test]

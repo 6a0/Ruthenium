@@ -1455,7 +1455,9 @@ impl Drop for WinDxgi {
 }
 
 /// Active Windows flip-model presenter.
-pub(crate) enum WinPresenter {
+pub(crate) struct WinPresenter(WinPresenterInner);
+
+enum WinPresenterInner {
     Composition(Box<WinComposition>),
     Dxgi(Box<WinDxgi>),
 }
@@ -1496,7 +1498,7 @@ impl WinPresenter {
         match choice {
             PresentBackendChoice::Composition => {
                 WinComposition::create(gpu, luid, hwnd, pixel_size, want_readable, generation)
-                    .map(|c| WinPresenter::Composition(Box::new(c)))
+                    .map(|c| WinPresenter(WinPresenterInner::Composition(Box::new(c))))
             }
             PresentBackendChoice::Dxgi => WinDxgi::create(
                 gpu,
@@ -1508,7 +1510,7 @@ impl WinPresenter {
                 want_readable,
                 generation,
             )
-            .map(|d| WinPresenter::Dxgi(Box::new(d))),
+            .map(|d| WinPresenter(WinPresenterInner::Dxgi(Box::new(d)))),
             PresentBackendChoice::Auto => {
                 // Prefer DXGI flip-discard (`IDXGISwapChain3`): promotes windowed, maximised,
                 // and fullscreen directly to `Hardware Composed: Independent Flip` with
@@ -1524,7 +1526,7 @@ impl WinPresenter {
                     want_readable,
                     generation,
                 ) {
-                    Ok(dxgi) => Ok(WinPresenter::Dxgi(Box::new(dxgi))),
+                    Ok(dxgi) => Ok(WinPresenter(WinPresenterInner::Dxgi(Box::new(dxgi)))),
                     Err(dxgi_err) => {
                         eprintln!(
                             "[gpu] DXGI flip-discard presentation unavailable ({dxgi_err}); trying Win11 Composition"
@@ -1537,7 +1539,7 @@ impl WinPresenter {
                             want_readable,
                             generation,
                         )
-                        .map(|c| WinPresenter::Composition(Box::new(c)))
+                        .map(|c| WinPresenter(WinPresenterInner::Composition(Box::new(c))))
                     }
                 }
             }
@@ -1546,9 +1548,9 @@ impl WinPresenter {
     }
 
     pub(crate) fn backend(&self) -> PresentBackend {
-        match self {
-            WinPresenter::Composition(_) => PresentBackend::Composition,
-            WinPresenter::Dxgi(_) => PresentBackend::Dxgi,
+        match &self.0 {
+            WinPresenterInner::Composition(_) => PresentBackend::Composition,
+            WinPresenterInner::Dxgi(_) => PresentBackend::Dxgi,
         }
     }
 
@@ -1557,33 +1559,33 @@ impl WinPresenter {
     }
 
     pub(crate) fn extent(&self) -> vk::Extent2D {
-        match self {
-            WinPresenter::Composition(c) => c.extent,
-            WinPresenter::Dxgi(d) => d.extent,
+        match &self.0 {
+            WinPresenterInner::Composition(c) => c.extent,
+            WinPresenterInner::Dxgi(d) => d.extent,
         }
     }
 
     pub(crate) fn generation(&self) -> u32 {
-        match self {
-            WinPresenter::Composition(c) => c.generation,
-            WinPresenter::Dxgi(d) => d.generation,
+        match &self.0 {
+            WinPresenterInner::Composition(c) => c.generation,
+            WinPresenterInner::Dxgi(d) => d.generation,
         }
     }
 
     pub(crate) fn images(&self) -> u32 {
-        match self {
-            WinPresenter::Composition(c) => c.buffers.len() as u32,
-            WinPresenter::Dxgi(d) => d.buffer_count,
+        match &self.0 {
+            WinPresenterInner::Composition(c) => c.buffers.len() as u32,
+            WinPresenterInner::Dxgi(d) => d.buffer_count,
         }
     }
 
     pub(crate) fn present_mode(&self, policy: PresentPolicy, tearing: bool) -> vk::PresentModeKHR {
-        match self {
-            WinPresenter::Composition(_) => match policy {
+        match &self.0 {
+            WinPresenterInner::Composition(_) => match policy {
                 PresentPolicy::VSync => vk::PresentModeKHR::FIFO,
                 PresentPolicy::NoVSync => vk::PresentModeKHR::MAILBOX,
             },
-            WinPresenter::Dxgi(d) => match (policy, tearing && d.d3d.tearing_supported) {
+            WinPresenterInner::Dxgi(d) => match (policy, tearing && d.d3d.tearing_supported) {
                 (PresentPolicy::VSync, _) => vk::PresentModeKHR::FIFO,
                 (PresentPolicy::NoVSync, true) => vk::PresentModeKHR::IMMEDIATE,
                 (PresentPolicy::NoVSync, false) => vk::PresentModeKHR::MAILBOX,
@@ -1592,36 +1594,38 @@ impl WinPresenter {
     }
 
     pub(crate) fn readable(&self) -> bool {
-        match self {
-            WinPresenter::Composition(c) => c.buffers.first().is_some_and(|b| b.shared.readable),
-            WinPresenter::Dxgi(d) => d.buffers.first().is_some_and(|b| b.shared.readable),
+        match &self.0 {
+            WinPresenterInner::Composition(c) => {
+                c.buffers.first().is_some_and(|b| b.shared.readable)
+            }
+            WinPresenterInner::Dxgi(d) => d.buffers.first().is_some_and(|b| b.shared.readable),
         }
     }
 
     pub(crate) fn is_lost(&self) -> bool {
-        match self {
-            WinPresenter::Composition(c) => c.is_lost(),
-            WinPresenter::Dxgi(_) => false,
+        match &self.0 {
+            WinPresenterInner::Composition(c) => c.is_lost(),
+            WinPresenterInner::Dxgi(_) => false,
         }
     }
 
     pub(crate) fn display_timing(&self) -> Option<DisplayTiming> {
-        match self {
-            WinPresenter::Composition(c) => c.display_timing,
-            WinPresenter::Dxgi(_) => None,
+        match &self.0 {
+            WinPresenterInner::Composition(c) => c.display_timing,
+            WinPresenterInner::Dxgi(_) => None,
         }
     }
 
     pub(crate) fn detail_note(&self) -> &'static str {
-        match self {
-            WinPresenter::Composition(c) => {
+        match &self.0 {
+            WinPresenterInner::Composition(c) => {
                 if c.independent_flip_supported {
                     "composition, independent flip"
                 } else {
                     "composition"
                 }
             }
-            WinPresenter::Dxgi(d) => {
+            WinPresenterInner::Dxgi(d) => {
                 if d.d3d.tearing_supported {
                     "dxgi flip-discard, tearing"
                 } else {
@@ -1639,32 +1643,32 @@ impl WinPresenter {
         want_readable: bool,
         generation: u32,
     ) -> Result<(), String> {
-        match self {
-            WinPresenter::Composition(c) => {
+        match &mut self.0 {
+            WinPresenterInner::Composition(c) => {
                 c.allocate_buffers(pixel_size, want_readable, generation)
             }
-            WinPresenter::Dxgi(d) => {
+            WinPresenterInner::Dxgi(d) => {
                 d.resize(pixel_size, policy, frames_ahead, want_readable, generation)
             }
         }
     }
 
     pub(crate) fn acquire(&mut self, completed_vk_frame: u64, timeout: Duration) -> WinAcquire {
-        match self {
-            WinPresenter::Composition(c) => c.acquire(completed_vk_frame, timeout),
-            WinPresenter::Dxgi(d) => d.acquire(),
+        match &mut self.0 {
+            WinPresenterInner::Composition(c) => c.acquire(completed_vk_frame, timeout),
+            WinPresenterInner::Dxgi(d) => d.acquire(),
         }
     }
 
     /// Reserves the next timeline value on the shared Vulkan -> D3D11 render fence so
     /// `FrameLoop::submit` can signal it inside `vkQueueSubmit2`.
     pub(crate) fn next_render_signal(&mut self) -> (vk::Semaphore, u64) {
-        match self {
-            WinPresenter::Composition(c) => {
+        match &mut self.0 {
+            WinPresenterInner::Composition(c) => {
                 c.render_seq += 1;
                 (c.render_fence.vk_semaphore, c.render_seq)
             }
-            WinPresenter::Dxgi(d) => {
+            WinPresenterInner::Dxgi(d) => {
                 d.render_seq += 1;
                 (d.render_fence.vk_semaphore, d.render_seq)
             }
@@ -1679,16 +1683,16 @@ impl WinPresenter {
         policy: PresentPolicy,
         tearing: bool,
     ) -> WinPresentResult {
-        match self {
-            WinPresenter::Composition(c) => c.present(index, vk_frame, render_seq),
-            WinPresenter::Dxgi(d) => d.present(index, vk_frame, render_seq, policy, tearing),
+        match &mut self.0 {
+            WinPresenterInner::Composition(c) => c.present(index, vk_frame, render_seq),
+            WinPresenterInner::Dxgi(d) => d.present(index, vk_frame, render_seq, policy, tearing),
         }
     }
 
     pub(crate) fn wait_for_present(&mut self, frames_ahead: u64, timeout: Duration) {
-        match self {
-            WinPresenter::Composition(c) => c.wait_for_present(frames_ahead, timeout),
-            WinPresenter::Dxgi(d) => d.wait_for_present(frames_ahead, timeout),
+        match &mut self.0 {
+            WinPresenterInner::Composition(c) => c.wait_for_present(frames_ahead, timeout),
+            WinPresenterInner::Dxgi(d) => d.wait_for_present(frames_ahead, timeout),
         }
     }
 
@@ -1701,7 +1705,7 @@ impl WinPresenter {
         samples: &mut u64,
         missed_refreshes: &mut u64,
     ) {
-        if let WinPresenter::Composition(c) = self {
+        if let WinPresenterInner::Composition(c) = &mut self.0 {
             c.drain_present_timing(
                 policy,
                 vrr_cap_active,
@@ -1714,7 +1718,7 @@ impl WinPresenter {
     }
 
     pub(crate) fn update_policy(&mut self, policy: PresentPolicy, frames_ahead: u64) {
-        if let WinPresenter::Dxgi(d) = self {
+        if let WinPresenterInner::Dxgi(d) = &mut self.0 {
             d.configure_latency(policy, frames_ahead);
         }
     }
