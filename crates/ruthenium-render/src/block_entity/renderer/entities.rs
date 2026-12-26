@@ -844,6 +844,8 @@ impl BlockEntityRenderer {
         let clock = (!frame.frozen)
             .then(|| (frame.ticks as i64 - behind) as f64 + f64::from(seen.others.partial));
         let entities = frame.others(seen.others);
+        let flames =
+            super::flames::Flames::new(axes, frame.environment.cardinal_light, table, block_atlas);
         self.tumble_mark = self.tumble_mark.wrapping_add(1);
         // The particles' partial tick: 1 while the level is frozen.
         let world_partial = if frame.frozen { 1.0 } else { seen.partial };
@@ -933,7 +935,7 @@ impl BlockEntityRenderer {
                     if e.avatar.is_some() || frame.camera_hides(e.id) {
                         return;
                     }
-                    if e.look.is_none() && e.mob.is_none() && e.name.is_none() {
+                    if !e.is_drawn() {
                         return;
                     }
                     let pos_stationary = e.position == e.old_position;
@@ -1219,7 +1221,7 @@ impl BlockEntityRenderer {
                 if e.avatar.is_some() || frame.camera_hides(e.id) {
                     continue;
                 }
-                if e.look.is_none() && e.mob.is_none() && e.name.is_none() {
+                if !e.is_drawn() {
                     continue;
                 }
                 (e, None)
@@ -1382,8 +1384,10 @@ impl BlockEntityRenderer {
                     look,
                     Some(Look::Display(d)) if d.brightness == -1 && matches!(d.sub, DisplaySub::Text { .. })
                 );
+            let on_fire = e.flags & shared::ON_FIRE != 0;
             let need_probe = !defer_display_probe
                 && (e.name.is_some()
+                    || on_fire
                     || !matches!(look, Some(Look::Display(d)) if d.brightness != -1));
             let (block, sky) = if need_probe {
                 let eye_block = if pos_stationary && let Some(ti) = te_idx {
@@ -1437,6 +1441,26 @@ impl BlockEntityRenderer {
                 (here[1] - camera[1]) as f32,
                 (here[2] - camera[2]) as f32,
             ];
+            // `displayFireAnimation` (`FallingBlockEntity` shows none).
+            if on_fire
+                && atlases.blocks.is_some()
+                && !matches!(look, Some(Look::FallingBlock { .. }))
+            {
+                let mut from = from;
+                // (`ItemFrameRenderer.getRenderOffset`.)
+                if let Some(Look::ItemFrame { direction, .. }) = look {
+                    let step = match direction {
+                        2 => [0.0, -0.3],
+                        3 => [0.0, 0.3],
+                        4 => [-0.3, 0.0],
+                        5 => [0.3, 0.0],
+                        _ => [0.0; 2],
+                    };
+                    from = [from[0] + step[0], from[1] - 0.25, from[2] + step[1]];
+                }
+                flames.add(from, e.size, sky, &mut self.lit_quads[LIT_CUTOUT]);
+                self.active_block_animated |= flames.anims;
+            }
             let base = Affine::IDENTITY.translate(from);
             let age = e.age as f32 + partial;
             let usable = |r: &Self, path: &str| r.mob_texture(path, textures);

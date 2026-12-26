@@ -194,6 +194,29 @@ pub enum Pickable {
     Arrow { redirectable: bool },
 }
 
+/// When a type is on fire (`Entity.isOnFire` on the client).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Burns {
+    /// As the shared flag says.
+    ByFlag,
+    /// `EntityType.fireImmune`, and those whose `isOnFire` says no.
+    Never,
+    /// `Blaze.isOnFire`: while it is about to shoot (`DATA_FLAGS_ID`).
+    Charged(Option<u8>),
+}
+
+impl Burns {
+    fn of(d: &EntityTypeData) -> Burns {
+        match d.key.strip_prefix("minecraft:").unwrap_or_default() {
+            "blaze" => Burns::Charged(d.field("Blaze.DATA_FLAGS_ID")),
+            "area_effect_cloud" | "ender_dragon" | "end_crystal" | "ghast" | "magma_cube"
+            | "shulker" | "shulker_bullet" | "strider" | "tnt" | "vex" | "warden" | "wither"
+            | "wither_skeleton" | "wither_skull" | "zoglin" | "zombified_piglin" => Burns::Never,
+            _ => Burns::ByFlag,
+        }
+    }
+}
+
 /// `#minecraft:redirectable_projectile` as vanilla's data pack has it. Servers can
 /// change entity tags, but the client reads only this one for picking, so it is not
 /// taken from the tags packet.
@@ -359,6 +382,7 @@ pub struct TypeInfo {
     description_field: Option<u8>,
     /// How one that is neither an avatar nor a mob is drawn.
     look: Option<look::Kind>,
+    burns: Burns,
     /// A thing that lies or falls about, which the client moves as the server does.
     pub(crate) loose: Option<crate::vehicle::Loose>,
     /// `Entity.DATA_SHARED_FLAGS_ID`.
@@ -653,6 +677,7 @@ impl EntityTypes {
                 age_locked_field: d
                     .field("AgeableMob.AGE_LOCKED")
                     .or_else(|| d.field("Tadpole.AGE_LOCKED")),
+                burns: Burns::of(d),
                 click: click::Kind::of(d),
                 click_fields: click::Fields::of(d),
                 custom_name_field: d.field("Entity.DATA_CUSTOM_NAME"),
@@ -996,6 +1021,8 @@ pub struct Entity {
     pub(crate) sitting: bool,
     /// What only a click asks of it.
     pub(crate) facts: click::Facts,
+    /// `Blaze.isCharged`.
+    charged: bool,
     /// How a player or mannequin holds itself.
     pub(crate) avatar: Option<Box<Avatar>>,
     /// How a living mob holds itself, wears equipment and animates.
@@ -1169,6 +1196,7 @@ impl Entity {
             age_lock_timer: 0,
             sitting: false,
             facts: click::Facts::of(info.click),
+            charged: false,
             avatar: None,
             mob: None,
             naming: info.avatar.then(|| {
@@ -1252,6 +1280,22 @@ impl Entity {
             Box::new(m)
         });
         e
+    }
+
+    /// The shared flags as drawing takes them: burning is `isOnFire`, which some have
+    /// their own idea of.
+    pub fn shown_flags(&self) -> u8 {
+        let burning = match self.info.burns {
+            Burns::ByFlag => return self.shared_flags,
+            Burns::Never => false,
+            Burns::Charged(_) => self.charged,
+        };
+        let others = self.shared_flags & !look::shared::ON_FIRE;
+        if burning {
+            others | look::shared::ON_FIRE
+        } else {
+            others
+        }
     }
 
     /// `getSoundSource` (Rabbit.java:341 for the evil one).
@@ -1865,6 +1909,11 @@ impl Entity {
             m.set_data(&t.mob_fields, field, value, game_time, self.tick_count);
         }
         self.facts.set_data(&t.click_fields, field, value);
+        if t.burns == Burns::Charged(Some(field))
+            && let DataValue::Byte(b) = value
+        {
+            self.charged = b & 1 != 0;
+        }
         if t.living
             && Some(field) == types.health_field
             && let DataValue::Float(h) = value

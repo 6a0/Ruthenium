@@ -91,16 +91,17 @@ pub(crate) struct FluidModel {
     pub tinted: bool,
 }
 
-/// The two fluids' models (`FluidStateModelSet`), and the sprite of the fire seen over
-/// the eyes of a burning player.
+/// The two fluids' models (`FluidStateModelSet`), and the sprites of the fire on what
+/// burns and over the eyes of a burning player.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FluidModels {
     pub(crate) water: FluidModel,
     pub(crate) lava: FluidModel,
-    /// `ModelBakery.FIRE_1` (`block/fire_1`), which `ScreenEffectRenderer.submitFire`
-    /// draws, not the fire block's particle sprite.
-    pub(crate) screen_fire: SpriteUv,
-    pub(crate) screen_fire_anim: u128,
+    /// `ModelBakery.FIRE_0` and `FIRE_1` (`block/fire_0`, `block/fire_1`). The second is
+    /// what `ScreenEffectRenderer.submitFire` draws, not the fire block's particle sprite.
+    pub(crate) fire: [SpriteUv; 2],
+    /// Both sprites' bits among the animated ones.
+    pub(crate) fire_anims: u128,
     /// The atlas's size in texels.
     pub(crate) atlas: [f32; 2],
 }
@@ -152,7 +153,7 @@ impl FluidModels {
                 tinted,
             }
         };
-        let screen_fire_sprite = sprite("block/fire_1");
+        let fire = ["block/fire_0", "block/fire_1"].map(sprite);
         FluidModels {
             water: model(
                 "block/water_still",
@@ -161,18 +162,20 @@ impl FluidModels {
                 true,
             ),
             lava: model("block/lava_still", "block/lava_flow", None, false),
-            screen_fire: screen_fire_sprite.map_or(
-                SpriteUv {
-                    u0: 0.0,
-                    u1: 0.0,
-                    v0: 0.0,
-                    v1: 0.0,
-                },
-                |s| SpriteUv::of(s, atlas.width, atlas.height),
-            ),
-            screen_fire_anim: screen_fire_sprite
-                .and_then(|s| s.animated)
-                .map_or(0, ruthenium_assets::anim_bit),
+            fire: fire.map(|s| {
+                s.map_or(
+                    SpriteUv {
+                        u0: 0.0,
+                        u1: 0.0,
+                        v0: 0.0,
+                        v1: 0.0,
+                    },
+                    |s| SpriteUv::of(s, atlas.width, atlas.height),
+                )
+            }),
+            fire_anims: (fire.iter().flatten())
+                .filter_map(|s| s.animated)
+                .fold(0, |bits, a| bits | ruthenium_assets::anim_bit(a)),
             atlas: [atlas.width as f32, atlas.height as f32],
         }
     }
@@ -729,8 +732,8 @@ mod golden {
                 overlay_anim: 0,
                 tinted: false,
             },
-            screen_fire: sprite(3),
-            screen_fire_anim: 0,
+            fire: [sprite(3), sprite(4)],
+            fire_anims: 0,
             atlas: [1024.0, 512.0],
         };
         testing::bare_table(states, shapes, fluids)

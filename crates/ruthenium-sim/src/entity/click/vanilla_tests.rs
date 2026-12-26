@@ -61,6 +61,8 @@ impl Setup {
             let at = self.data_of(name).field(field).expect(field);
             let values = [(at, value.clone())];
             self.f.entities.set_data(ID, &values, &self.types);
+            let items = self.f.items();
+            self.f.entities.set_look_data(ID, &values, items);
         }
     }
 
@@ -654,6 +656,33 @@ fn a_scooped_fish_leaves_the_level_and_an_allay_gives_back() {
     s.hold("bowl", 1);
     s.press();
     assert_eq!(s.held(), "1 suspicious_stew");
+}
+
+#[test]
+fn what_burns_is_each_kinds_own_say() {
+    let Some(mut s) = Setup::new() else {
+        return;
+    };
+    let flags = |on: bool| ("Entity.DATA_SHARED_FLAGS_ID", DataValue::Byte(2 | on as i8));
+    let mut shown = |name: &str, values: &[(&str, DataValue)]| {
+        s.stand(name, values);
+        s.f.entities.get(ID).unwrap().shown_flags()
+    };
+    assert_eq!(shown("zombie", &[flags(true)]), 3);
+    assert_eq!(shown("zombie", &[flags(false)]), 2);
+    // Fire does nothing to these.
+    for name in [
+        "strider",
+        "wither_skeleton",
+        "zombified_piglin",
+        "shulker_bullet",
+    ] {
+        assert_eq!(shown(name, &[flags(true)]), 2, "{name}");
+    }
+    // A blaze burns while it is about to shoot.
+    let charged = |on: i8| ("Blaze.DATA_FLAGS_ID", DataValue::Byte(on));
+    assert_eq!(shown("blaze", &[flags(true), charged(0)]), 2);
+    assert_eq!(shown("blaze", &[flags(false), charged(1)]), 3);
 }
 
 #[test]

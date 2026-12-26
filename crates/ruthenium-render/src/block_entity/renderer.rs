@@ -62,6 +62,7 @@ use crate::terrain::{CameraPose, View};
 
 mod display_block;
 mod entities;
+mod flames;
 mod gui_entity;
 pub mod lightning;
 mod maps;
@@ -6932,7 +6933,7 @@ impl BlockEntityRenderer {
                     continue;
                 }
                 let Some(r) = e.avatar.as_deref() else {
-                    if e.look.is_some() || e.mob.is_some() || e.name.is_some() {
+                    if e.is_drawn() {
                         self.non_avatar_entities.push(idx as u32);
                     }
                     continue;
@@ -7417,6 +7418,8 @@ impl BlockEntityRenderer {
         if order.len() > 1 && !order.windows(2).all(|w| w[0].0 <= w[1].0) {
             order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         }
+        let flames =
+            flames::Flames::new(axes, frame.environment.cardinal_light, table, block_atlas);
         let mut probes = terrain.probe_cache();
         let terrain_epoch = terrain.epoch();
         let terrain_stamp = terrain.stamp();
@@ -7507,6 +7510,32 @@ impl BlockEntityRenderer {
                 here,
                 tick_slot,
             } = visible[vis_idx as usize];
+            // Its flames (`displayFireAnimation`), whichever way it is drawn itself, and
+            // of one that can't be seen as well.
+            let may_burn = tick_slot == u32::MAX
+                || player_tick.avatars[tick_slot as usize].flags & TA_ON_FIRE != 0;
+            if may_burn
+                && atlases.blocks.is_some()
+                && let Some(e) = if idx as usize == own_idx {
+                    frame.own.as_ref()
+                } else {
+                    entities.get(idx as usize)
+                }
+                && let Some(r) = e.avatar.as_deref()
+                && r.on_fire
+                && !r.spectator
+            {
+                let eyes = [here[0], here[1] + f64::from(r.eye_height), here[2]];
+                let sky =
+                    (probes.probe(eyes.map(|c| c.floor() as i32))).map_or(15, |p| p.sky_light);
+                let mut from: [f32; 3] = std::array::from_fn(|i| (here[i] - camera[i]) as f32);
+                // (`AvatarRenderer.getRenderOffset`.)
+                if e.pose == ruthenium_sim::entity::pose::CROUCHING {
+                    from[1] -= r.scale * 2.0 / 16.0;
+                }
+                flames.add(from, r.size, sky, &mut self.lit_quads[LIT_CUTOUT]);
+                self.active_block_animated |= flames.anims;
+            }
             // Ultra-fast settled sub-tick path: skips `entities[idx]` and `Box<AvatarRecord>`
             // heap dereferences completely across ALL standing, turning, and walking settled
             // players (with or without held items) in `crowd`!

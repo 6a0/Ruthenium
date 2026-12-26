@@ -792,6 +792,18 @@ pub struct EntityRecord {
     pub outline: Option<u32>,
 }
 
+impl EntityRecord {
+    /// Whether there is anything of it to draw: itself, its name, or the flames on it
+    /// (which are drawn on what has no looks of its own as well).
+    pub fn is_drawn(&self) -> bool {
+        self.look.is_some()
+            || self.mob.is_some()
+            || self.avatar.is_some()
+            || self.name.is_some()
+            || self.flags & crate::entity::look::shared::ON_FIRE != 0
+    }
+}
+
 /// The local player as drawing and the HUD need it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerState {
