@@ -5209,9 +5209,9 @@ mod tests {
     }
 
     /// Lets the accounts thread and the session work until `done` holds (or fails after
-    /// a few seconds); the session runs a game frame each time round, as in the client.
+    /// half a minute: CI's Windows machines are slow); the session runs a game frame each time round, as in the client.
     fn until(m: &mut Menu, done: impl Fn(&Menu) -> bool) {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             m.sync_accounts();
             m.game_frame(&|| None);

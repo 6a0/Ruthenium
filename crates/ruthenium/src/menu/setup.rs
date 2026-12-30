@@ -1028,7 +1028,7 @@ mod tests {
 
     /// Polls until the screen's heading is `heading`.
     fn until(setup: &mut Setup, heading: &str) {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(30);
         while setup.view().heading != heading {
             assert!(Instant::now() < end, "{}", setup.view().heading);
             std::thread::sleep(Duration::from_millis(20));
