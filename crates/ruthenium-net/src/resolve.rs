@@ -165,6 +165,12 @@ impl Fetch {
 
     /// The list, waited for until the fetch ends or it has taken `patience`.
     async fn wait(&self, patience: Option<Duration>) -> Option<Arc<BlockedServers>> {
+        if let Some(list) = self.list.borrow().clone() {
+            return Some(list);
+        }
+        if patience.is_some_and(|p| self.started.elapsed() >= p) {
+            return None;
+        }
         let mut list = self.list.clone();
         let here = async { list.wait_for(Option::is_some).await.ok()?.clone() };
         match patience {

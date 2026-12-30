@@ -874,8 +874,12 @@ mod tests {
         let top: Vec<usize> = s.screen.visible().collect();
         assert!(top.len() > 5 && top.len() < 20, "{top:?}");
         assert_eq!(asked(&s), top);
-        // At the end: the last ones too, and none of those between.
+        // At the end: the last ones too, and none of those between, even while gliding.
         s.screen.select(Some(99));
+        for _ in 0..30 {
+            s.screen.update(0.016);
+            s.poll();
+        }
         s.screen.update(10.0);
         poll_until_asked(&mut s);
         let end: Vec<usize> = s.screen.visible().collect();

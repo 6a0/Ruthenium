@@ -501,8 +501,9 @@ mod tests {
         let pinger = Pinger::new().unwrap();
         assert!(pinger.ping(1, &format!("127.0.0.1:{port}")));
         let got = events(&pinger, 2);
+        assert_eq!(got.len(), 2, "{got:?}");
         assert!(matches!(got[0], (1, PingEvent::Status(_))), "{got:?}");
-        assert_eq!(got[1..], [(1, PingEvent::NoPong)]);
+        assert_eq!(got[1], (1, PingEvent::NoPong));
         assert!(!rt.block_on(again).unwrap(), "it was pinged again");
         assert_eq!(pinger.poll().count(), 0);
     }
@@ -513,8 +514,10 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (send_status, go) = oneshot::channel::<()>();
         rt.spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
+            let _ = go.await;
             let mut body = Vec::new();
             wire::write_string(&mut body, r#"{"description":"Hi"}"#);
             s.write_all(&wire::frame(0, &body)).await.unwrap();
@@ -524,9 +527,14 @@ mod tests {
         let pinger = Pinger::new().unwrap();
         assert!(pinger.ping(1, &format!("127.0.0.1:{port}")));
         assert_eq!(pinger.slots.available_permits(), AT_ONCE - 1);
+        let _ = send_status.send(());
         let got = events(&pinger, 1);
+        assert_eq!(got.len(), 1, "{got:?}");
         assert!(matches!(got[0], (1, PingEvent::Status(_))), "{got:?}");
-        std::thread::sleep(SLOT_TIME / 6);
+        let start = Instant::now();
+        while pinger.slots.available_permits() < AT_ONCE && start.elapsed() < SLOT_TIME / 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(pinger.slots.available_permits(), AT_ONCE);
         assert_eq!(pinger.poll().count(), 0, "the ping goes on");
     }
@@ -562,11 +570,19 @@ mod tests {
         assert_eq!(room_within(SLOT_TIME * 3).0, AT_ONCE);
         assert_eq!(pinger.poll().count(), 0, "none of them ended");
         // Answered (here refused): room at once.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let refused = format!("127.0.0.1:{closed}");
         for i in 0..AT_ONCE as u64 {
-            assert!(pinger.ping(200 + i, ""));
+            assert!(pinger.ping(200 + i, &refused));
         }
         assert_eq!(events(&pinger, AT_ONCE).len(), AT_ONCE);
-        assert!(room_within(Duration::from_secs(2)).1 < SLOT_TIME / 2);
+        let (room, took) = room_within(Duration::from_secs(2));
+        assert_eq!(room, AT_ONCE);
+        assert!(took < SLOT_TIME / 2, "{took:?}");
     }
 
     #[test]
