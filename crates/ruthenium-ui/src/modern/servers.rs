@@ -795,9 +795,9 @@ impl ServerListScreen {
         self.list.selected()
     }
 
-    /// The saved servers whose rows show, from the top.
+    /// The saved servers whose rows show where scrolling is going, from the top.
     pub fn visible(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.rows.len()).filter(|&i| self.list.shows(self.list.row_rect(i), 0.0))
+        (0..self.rows.len()).filter(|&i| self.list.shows(self.list.target_row_rect(i), 0.0))
     }
 
     /// What the selected row is.
@@ -1584,8 +1584,11 @@ mod tests {
         let shown: Vec<usize> = screen.visible().collect();
         assert!(shown.len() > 3 && shown.len() < 15, "{shown:?}");
         assert!(shown.iter().copied().eq(0..shown.len()), "{shown:?}");
-        // Selecting the last row scrolls it into view.
+        // Selecting the last row scrolls it into view (and `visible` already points there
+        // while the glide is under way).
         screen.select(Some(19));
+        assert_eq!(screen.visible().last(), Some(19));
+        assert!(screen.visible().all(|i| i > 3));
         screen.update(1.0);
         assert_eq!(screen.visible().last(), Some(19));
         assert!(screen.visible().all(|i| i > 3));

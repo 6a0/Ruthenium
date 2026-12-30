@@ -162,9 +162,18 @@ impl ScrollList {
 
     /// Row `i` where it shows now (UI units), scrolled.
     pub fn row_rect(&self, i: usize) -> Rect {
+        self.row_rect_at(i, self.scroll)
+    }
+
+    /// Row `i` where scrolling is going (UI units).
+    pub fn target_row_rect(&self, i: usize) -> Rect {
+        self.row_rect_at(i, self.scroll_target)
+    }
+
+    fn row_rect_at(&self, i: usize, scroll: f32) -> Rect {
         Rect {
             x: self.area.x,
-            y: self.area.y + i as f32 * (self.row_h + self.gap) - self.scroll,
+            y: self.area.y + i as f32 * (self.row_h + self.gap) - scroll,
             w: self.area.w,
             h: self.row_h,
         }
