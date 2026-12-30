@@ -97,8 +97,12 @@ impl Lunar {
     /// Asks the launcher for the game and waits for its process.
     fn start(&self, game_dir: &Path, jar: &Path, launch: &game::Launch) -> Result<u32, String> {
         let text = |e: std::io::Error| e.to_string();
-        // Where Lunar's launcher looks for a profile's mods, next to its own.
-        let mods = game_dir.join("mods/fabric-26.3");
+        // Lunar's own profiles keep their mods in a folder per version, the player's in
+        // `mods` itself.
+        let mut mods = game_dir.join("mods/fabric-26.3");
+        if !mods.is_dir() {
+            mods.pop();
+        }
         std::fs::create_dir_all(&mods).map_err(text)?;
         std::fs::copy(jar, mods.join("ruthenium-bench.jar")).map_err(text)?;
         let config = game_dir.join("bench.properties");
@@ -106,7 +110,8 @@ impl Lunar {
             .jvm_args
             .iter()
             .filter_map(|a| a.strip_prefix("-D"))
-            .map(|a| format!("{a}\n"))
+            // A backslash (in a Windows path) starts an escape in a properties file.
+            .map(|a| format!("{}\n", a.replace('\\', "\\\\")))
             .collect();
         std::fs::write(&config, properties).map_err(text)?;
         let marker = format!("-Druthenium.bench.config={}", config.display());
@@ -146,7 +151,32 @@ impl Lunar {
     }
 }
 
+/// The Java process that has `arg` in its command line, however its path is written.
+#[cfg(windows)]
+fn process_with(arg: &str) -> Option<u32> {
+    // The marker goes in by the environment: on the command line it would match this
+    // PowerShell too.
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name LIKE 'java%'\" | \
+             Where-Object { $_.CommandLine -and \
+             $_.CommandLine.Replace('/', '\\').Contains($env:RUTHENIUM_BENCH_MARKER) } | \
+             ForEach-Object { $_.ProcessId }",
+        ])
+        .env("RUTHENIUM_BENCH_MARKER", arg.replace('/', "\\"))
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.trim().parse().ok())
+}
+
 /// The process that has `arg` among its arguments.
+#[cfg(not(windows))]
 fn process_with(arg: &str) -> Option<u32> {
     std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
         let pid = e.file_name().to_str()?.parse().ok()?;
@@ -160,14 +190,38 @@ fn process_with(arg: &str) -> Option<u32> {
 /// A started client: our child, or Lunar's launcher's.
 enum Started {
     Ours(std::process::Child),
+    #[cfg(not(windows))]
     Theirs(u32),
+    /// Its process id, and a process of ours that ends when it does: asking for it twice
+    /// a second would cost the measured client time.
+    #[cfg(windows)]
+    Theirs(u32, std::process::Child),
 }
 
 impl Started {
+    #[cfg(not(windows))]
+    fn theirs(pid: u32) -> Result<Self, String> {
+        Ok(Self::Theirs(pid))
+    }
+
+    #[cfg(windows)]
+    fn theirs(pid: u32) -> Result<Self, String> {
+        let wait = format!("Wait-Process -Id {pid} -ErrorAction SilentlyContinue");
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &wait])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .map(|waiter| Self::Theirs(pid, waiter))
+            .map_err(|e| format!("waiting for process {pid}: {e}"))
+    }
+
     fn id(&self) -> u32 {
         match self {
             Self::Ours(child) => child.id(),
+            #[cfg(not(windows))]
             Self::Theirs(pid) => *pid,
+            #[cfg(windows)]
+            Self::Theirs(pid, _) => *pid,
         }
     }
 
@@ -178,7 +232,13 @@ impl Started {
                 .try_wait()
                 .map_err(|e| e.to_string())?
                 .map(|s| s.to_string())),
+            #[cfg(windows)]
+            Self::Theirs(_, waiter) => Ok(waiter
+                .try_wait()
+                .map_err(|e| e.to_string())?
+                .map(|_| "ended".to_owned())),
             // (An ended process its parent has not collected has no command line.)
+            #[cfg(not(windows))]
             Self::Theirs(pid) => Ok(std::fs::read(format!("/proc/{pid}/cmdline"))
                 .map_or(true, |line| line.is_empty())
                 .then(|| "ended".to_owned())),
@@ -191,8 +251,16 @@ impl Started {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            #[cfg(not(windows))]
             Self::Theirs(pid) => {
                 let _ = Command::new("kill").arg(pid.to_string()).status();
+            }
+            #[cfg(windows)]
+            Self::Theirs(pid, waiter) => {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .status();
+                let _ = waiter.wait();
             }
         }
     }
@@ -434,6 +502,29 @@ pub(crate) fn options(
     o
 }
 
+/// Lunar's copy of the options, which wins over `options.txt`. It makes the file from
+/// `options.txt` on its first start.
+fn write_lunar_options(game_dir: &Path, options: &[(&str, String)]) -> Result<(), String> {
+    let path = game_dir.join("optionsLC.txt");
+    if !path.exists() {
+        return Ok(());
+    }
+    let text = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let old = std::fs::read_to_string(&path).map_err(|e| text(&e))?;
+    let new = lunar_options(&old, options).map_err(|e| text(&e))?;
+    std::fs::write(&path, new).map_err(|e| text(&e))
+}
+
+/// `old` (one JSON object, every value a string without `options.txt`'s quotes) with
+/// `options` set in it.
+fn lunar_options(old: &str, options: &[(&str, String)]) -> Result<String, serde_json::Error> {
+    let mut all: serde_json::Map<String, Value> = serde_json::from_str(old)?;
+    for (key, value) in options.iter().filter(|(key, _)| *key != "version") {
+        all.insert((*key).into(), value.trim_matches('"').into());
+    }
+    serde_json::to_string(&all)
+}
+
 pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
     for entry in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
@@ -470,10 +561,11 @@ pub(crate) fn launch(
     run: &mut Run<'_>,
 ) -> Result<Value, String> {
     let game_dir = game_dir(root, o);
-    game::write_options(
-        &game_dir,
-        &options(run.backend, o.render_distance, o.fullscreen),
-    )?;
+    let options = options(run.backend, o.render_distance, o.fullscreen);
+    game::write_options(&game_dir, &options)?;
+    if o.lunar.is_some() {
+        write_lunar_options(&game_dir, &options)?;
+    }
     let _ = std::fs::remove_file(&run.out);
     let mut game_args = Vec::new();
     if run.quick_play {
@@ -523,7 +615,7 @@ pub(crate) fn launch(
         height: o.height,
     };
     let mut child = match &o.lunar {
-        Some(lunar) => Started::Theirs(lunar.start(&game_dir, jar, &launch)?),
+        Some(lunar) => Started::theirs(lunar.start(&game_dir, jar, &launch)?)?,
         None => Started::Ours(game.spawn(root, &launch)?),
     };
     let pid = child.id();
@@ -1057,5 +1149,18 @@ mod tests {
         assert_eq!(s["p99Ms"].as_f64(), Some(4.0));
         assert_eq!(s["p999Ms"].as_f64(), Some(20.0));
         assert_eq!(s["low01Fps"].as_f64(), Some(50.0));
+    }
+
+    #[test]
+    fn lunars_options_take_ours_and_keep_the_rest() {
+        let old = r#"{"maxFps":"120","graphicsPreset":"fancy","fov":"70"}"#;
+        let ours = [
+            ("version", "5023".to_owned()),
+            ("maxFps", "260".to_owned()),
+            ("graphicsPreset", "\"custom\"".to_owned()),
+        ];
+        let new: Value = serde_json::from_str(&lunar_options(old, &ours).unwrap()).unwrap();
+        let expected = json!({ "maxFps": "260", "graphicsPreset": "custom", "fov": "70" });
+        assert_eq!(new, expected);
     }
 }
