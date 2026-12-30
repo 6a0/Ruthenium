@@ -230,7 +230,10 @@ fn glslc_version(glslc: &Path) -> Result<String, String> {
     if !out.status.success() {
         return Err(format!("{} --version failed", glslc.display()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    // On Windows glslc ends its lines with CRLF.
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .replace("\r\n", "\n"))
 }
 
 /// `cache/glslc/<sdk>/glslc`, downloading the SDK and extracting glslc if needed.
