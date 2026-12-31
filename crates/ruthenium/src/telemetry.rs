@@ -764,7 +764,7 @@ impl Telemetry {
             .map(|(name, s)| ((*name).to_owned(), series(&s.summary())))
             .collect();
         let c = &run.counters;
-        let (rss, peak) = process_rss_kib();
+        let [rss, peak, committed] = process_memory_kib();
         let mut v = json!({
             "version": 3,
             "scene": run.scene,
@@ -891,6 +891,7 @@ impl Telemetry {
             "memory": {
                 "rss_kib": rss,
                 "rss_peak_kib": peak,
+                "commit_kib": committed,
                 "allocations": run.memory.allocations,
                 "slab_overflow_images": run.memory.slab_overflow_images,
                 "frame_data_peak_bytes": run.frame_data_peak_bytes,
@@ -1170,12 +1171,29 @@ fn series(s: &Summary) -> Value {
     })
 }
 
-/// This process's resident memory now and at its peak, in KiB (Linux; elsewhere none).
-fn process_rss_kib() -> (Option<u64>, Option<u64>) {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    (status_kib(&status, "VmRSS:"), status_kib(&status, "VmHWM:"))
+/// This process's resident memory now and at its peak (Linux, Windows), and what it has
+/// committed (Windows), in KiB.
+#[cfg(windows)]
+fn process_memory_kib() -> [Option<u64>; 3] {
+    let m = ruthenium_platform::memory_counters();
+    [
+        m.map(|m| m.working_set >> 10),
+        m.map(|m| m.peak_working_set >> 10),
+        m.map(|m| m.committed >> 10),
+    ]
 }
 
+#[cfg(not(windows))]
+fn process_memory_kib() -> [Option<u64>; 3] {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    [
+        status_kib(&status, "VmRSS:"),
+        status_kib(&status, "VmHWM:"),
+        None,
+    ]
+}
+
+#[cfg(any(not(windows), test))]
 fn status_kib(status: &str, key: &str) -> Option<u64> {
     let line = status.lines().find(|l| l.starts_with(key))?;
     line.split_whitespace().nth(1)?.parse().ok()

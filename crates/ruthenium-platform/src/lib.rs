@@ -25,6 +25,8 @@ pub use dialog::{Chosen, take_chosen_folder};
 pub use event::{Event, take_dropped_files};
 pub use keyboard::key_name;
 pub use libraries::system_libraries_only;
+#[cfg(windows)]
+pub use memory::counters as memory_counters;
 pub use memory::{resident_bytes, system_ram_bytes, tune_allocator};
 #[cfg(target_os = "macos")]
 pub use relocate::signed_like;
