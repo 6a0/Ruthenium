@@ -169,15 +169,34 @@ pub struct Background {
 }
 
 impl Background {
-    /// `background.frag`'s push constants: the two colours, then the starfield texture.
-    fn push_constants(&self, stars: TextureId) -> [u8; 36] {
-        let mut b = [0u8; 36];
+    /// `background.frag`'s push constants: the two colours, the starfield texture, and
+    /// which part of it to draw.
+    fn push_constants(&self, stars: TextureId, part: BackgroundPart) -> [u8; 44] {
+        let mut b = [0u8; 44];
         for (i, v) in self.top.iter().chain(&self.bottom).enumerate() {
             b[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
         }
-        b[32..].copy_from_slice(&stars.index().to_ne_bytes());
+        let (nebula, mode) = match part {
+            BackgroundPart::Whole => (TextureId::MISSING, 0u32),
+            BackgroundPart::Nebula => (TextureId::MISSING, 1),
+            BackgroundPart::Over(nebula) => (nebula, 2),
+        };
+        b[32..36].copy_from_slice(&stars.index().to_ne_bytes());
+        b[36..40].copy_from_slice(&nebula.index().to_ne_bytes());
+        b[40..].copy_from_slice(&mode.to_ne_bytes());
         b
     }
+}
+
+/// What a draw of the menu background makes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BackgroundPart {
+    /// All of it: slow on an integrated GPU, whose every pixel computes the nebula.
+    Whole,
+    /// The nebula alone, for a small image.
+    Nebula,
+    /// All of it, with the nebula from that image.
+    Over(TextureId),
 }
 
 /// Per-frame renderer event counters captured at negligible cost for slow-frame diagnosis.
@@ -3539,10 +3558,14 @@ impl Renderer {
             self.pipelines_created_pending =
                 self.pipelines_created_pending.saturating_add(built as u32);
         }
-        // Only glass samples what is behind the menus.
+        // Glass samples what is behind the menus, and without a world to draw that is the
+        // menu background, which is kept there: it is too slow to draw every frame.
         let veil = gui.and_then(|g| g.veil);
-        let wants_backdrop =
-            veil.is_some() || gui.is_some_and(|g| g.shapes.iter().any(|s| s.glass));
+        let background_shows = world.as_ref().is_none_or(|w| w.covered)
+            || !self.world.as_ref().is_some_and(|w| w.ready(&self.textures));
+        let wants_backdrop = background_shows
+            || veil.is_some()
+            || gui.is_some_and(|g| g.shapes.iter().any(|s| s.glass));
         self.update_backdrop(wants_backdrop, surface);
         self.update_layer(veil.is_some(), surface);
         self.update_icons(self.menu_icons_wanted && veil.is_some(), surface);
@@ -4723,7 +4746,7 @@ impl Renderer {
                     _ => {
                         pass.draw(
                             PipelineId::Background.index(),
-                            &background.push_constants(self.stars),
+                            &background.push_constants(self.stars, BackgroundPart::Whole),
                             3,
                             1,
                         );

@@ -5,8 +5,8 @@
 
 use ruthenium_gpu::{Encoder, Error, Pipelines, TextureId, TextureTable, vk};
 
-use crate::Background;
 use crate::pipelines::PipelineId;
+use crate::{Background, BackgroundPart};
 
 #[derive(Debug, Clone, Copy)]
 struct Target {
@@ -423,18 +423,24 @@ impl Backdrop {
         if self.ready(background) {
             return;
         }
-        let mut pass = encoder.texture_pass(pipelines, textures, self.scene.id);
-        // SAFETY: the push constants are background.frag's, which reads no frame data;
-        // the texture it names is the starfield.
-        unsafe {
-            pass.draw(
-                PipelineId::Background.index(),
-                &background.push_constants(stars),
-                3,
-                1,
-            )
-        };
-        pass.finish();
+        // The nebula into the small image, which the blur below draws over, then all of it.
+        for (dst, part) in [
+            (&self.b, BackgroundPart::Nebula),
+            (&self.scene, BackgroundPart::Over(self.b.id)),
+        ] {
+            let mut pass = encoder.texture_pass(pipelines, textures, dst.id);
+            // SAFETY: the push constants are background.frag's, which reads no frame data;
+            // the textures it names are the starfield and the nebula's, drawn just before.
+            unsafe {
+                pass.draw(
+                    PipelineId::Background.index(),
+                    &background.push_constants(stars, part),
+                    3,
+                    1,
+                )
+            };
+            pass.finish();
+        }
         self.blur(encoder, pipelines, textures, None);
         self.drawn = Some(*background);
     }
