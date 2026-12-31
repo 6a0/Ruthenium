@@ -623,6 +623,7 @@ pub(crate) fn launch(
         + Duration::from_secs(if run.scene == "setup" { 1800 } else { 300 });
     let start = Instant::now();
     let mut samples = Vec::new();
+    let focus = crate::focus::Watch::start(pid);
     let status = loop {
         if let Some(status) = child.ended()? {
             break status;
@@ -654,6 +655,7 @@ pub(crate) fn launch(
         ]));
         std::thread::sleep(Duration::from_millis(500));
     };
+    let focus = focus.end();
     let text = std::fs::read_to_string(&out).map_err(|_| {
         format!(
             "{} wrote no results ({status}); see {}",
@@ -678,6 +680,10 @@ pub(crate) fn launch(
     v["backendRequested"] = json!(run.backend);
     v["gpuRequested"] = json!(o.gpu.name());
     v["samples"] = Value::Array(samples);
+    v["focus"] = focus.json();
+    if let Some(w) = focus.warning() {
+        eprintln!("{} {}: {w}", run.backend, run.scene);
+    }
     std::fs::write(&out, serde_json::to_string(&v).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     Ok(v)

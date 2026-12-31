@@ -12,6 +12,7 @@ mod exporters;
 mod fabric;
 mod fetch_compile_deps;
 mod fixtures;
+mod focus;
 mod game;
 mod gpu;
 mod javamath_dump;

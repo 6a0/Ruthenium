@@ -220,6 +220,7 @@ pub(crate) fn run_client(
     let (mut rss, mut vram, mut temps, mut clocks) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut reasons: Vec<String> = Vec::new();
+    let focus = crate::focus::Watch::start(pid);
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
@@ -246,6 +247,7 @@ pub(crate) fn run_client(
         }
         std::thread::sleep(Duration::from_millis(250));
     };
+    let focus = focus.end();
     if !status.success() {
         let stderr = std::fs::read_to_string(&log).unwrap_or_default();
         if stderr.contains("unknown option") {
@@ -271,7 +273,11 @@ pub(crate) fn run_client(
         "gpu_clock_mhz": stats(&clocks),
         "gpu_reasons": reasons,
         "cpu_mhz": crate::bench::cpu_mhz(),
+        "focus": focus.json(),
     });
+    if let Some(w) = focus.warning() {
+        eprintln!("{}: {w}", out.display());
+    }
     std::fs::write(out, format!("{v}\n")).map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(v)
 }

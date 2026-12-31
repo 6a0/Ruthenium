@@ -881,6 +881,7 @@ impl Harness<'_> {
         let limit = Duration::from_secs_f64(trial.route.total() as f64 / 20.0 + self.o.timeout);
         let started = Instant::now();
         let mut samples = Vec::new();
+        let focus = crate::focus::Watch::start(pid);
         let encoding_before = video_encoding();
         let status = loop {
             if let Some(status) = client.0.try_wait().map_err(|e| e.to_string())? {
@@ -904,6 +905,10 @@ impl Harness<'_> {
             ]));
             std::thread::sleep(Duration::from_millis(500));
         };
+        let focus = focus.end();
+        if let Some(w) = focus.warning() {
+            eprintln!("{label}: {w}");
+        }
         let read = |path: &Path| -> Value {
             std::fs::read_to_string(path)
                 .ok()
@@ -944,6 +949,7 @@ impl Harness<'_> {
             "measureEndEpochMs": markers["captureEndEpochMs"],
             "worldReadyEpochMs": markers["sceneReadyEpochMs"],
             "samples": samples,
+            "focus": focus.json(),
             "routeRun": run,
             "route": route.json(),
             "server": server,
