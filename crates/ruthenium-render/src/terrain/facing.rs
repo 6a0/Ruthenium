@@ -248,7 +248,7 @@ pub fn group_diagonals(
             for v in quad.as_chunks::<VERTEX_BYTES>().0 {
                 let x = i32::from(u16::from_le_bytes([v[0], v[1]]));
                 let z = i32::from(u16::from_le_bytes([v[4], v[5]]));
-                let at = if slot % 2 == 0 { x + z } else { x - z };
+                let at = if slot.is_multiple_of(2) { x + z } else { x - z };
                 *plane = if slot < 2 {
                     at.min(*plane)
                 } else {
