@@ -31,6 +31,8 @@ const UNIHEX_ROWS: u32 = 16;
 /// Fonts of up to this many providers ask each in turn for a character (the game's have
 /// at most six); larger ones (plugin-made packs have thousands) look it up.
 const LINEAR_PROVIDERS: usize = 16;
+/// The characters whose glyphs a font keeps in a table: ASCII and Latin-1, most of any text.
+const TABLE: usize = 256;
 /// The largest advance, height or ascent a provider may give, either way: the text of a
 /// line adds advances up, and a pack's `f32::MAX` would make its width infinite. Plugin
 /// packs' "negative space" characters go to a few thousand.
@@ -242,6 +244,10 @@ pub struct Font {
     /// character (`FontSet`'s glyph cache, made at load): asking thousands of providers
     /// for every character of every frame's text would be the frame's whole time.
     first: Option<HashMap<u32, u32>>,
+    /// The glyphs of the first [`TABLE`] characters: with the chat open every character on
+    /// the screen is asked for each frame. Made when one is first asked for: a pack may
+    /// have thousands of fonts.
+    table: OnceLock<Box<[Glyph; TABLE]>>,
     /// The font options its providers were chosen by.
     options: FontOptions,
     /// The packs' other fonts by their whole names (`minecraft:alt`), of the default one
@@ -379,6 +385,7 @@ impl Font {
             bitmap_texels: 0,
             by_advance: OnceLock::new(),
             first: None,
+            table: OnceLock::new(),
             named: HashMap::new(),
             warnings: Vec::new(),
         }
@@ -637,17 +644,17 @@ impl Font {
         }
     }
 
-    fn provider(&self, c: u32) -> Option<&Provider> {
+    /// The first provider that has `c`, and its glyph.
+    fn provider(&self, c: u32) -> Option<(&Provider, Glyph)> {
         match &self.first {
             Some(first) => first
                 .get(&c)
                 .and_then(|&i| self.providers.get(i as usize))
-                .map(|p| &**p),
+                .and_then(|p| Some((&**p, p.glyph(c)?))),
             None => self
                 .providers
                 .iter()
-                .find(|p| p.glyph(c).is_some())
-                .map(|p| &**p),
+                .find_map(|p| Some((&**p, p.glyph(c)?))),
         }
     }
 
@@ -689,15 +696,21 @@ impl Font {
 
     /// The glyph of a character: [`Glyph::MISSING`'s if the font has none.
     pub fn glyph(&self, c: char) -> Glyph {
-        self.provider(u32::from(c))
-            .and_then(|p| p.glyph(u32::from(c)))
-            .unwrap_or(Glyph::MISSING)
+        let find = |c: u32| self.provider(c).map_or(Glyph::MISSING, |(_, glyph)| glyph);
+        let c = u32::from(c);
+        if c as usize >= TABLE {
+            return find(c);
+        }
+        let table = self
+            .table
+            .get_or_init(|| Box::new(std::array::from_fn(|c| find(c as u32))));
+        table[c as usize]
     }
 
     /// The picture of a character's glyph.
     pub fn texels(&self, c: char) -> Option<Image> {
         match self.provider(u32::from(c)) {
-            Some(p) => p.texels(u32::from(c)),
+            Some((p, _)) => p.texels(u32::from(c)),
             None => Some(missing()),
         }
     }
@@ -1092,6 +1105,51 @@ mod tests {
         // Three columns at half size are a column and a half, and half of one more.
         assert_eq!(g.advance, 3.0);
         assert_eq!((p.right, p.top, p.bottom), (4.0, 4.0, 8.0));
+    }
+
+    /// The kept glyphs are the first provider's that has each, in every font of the packs and
+    /// however many providers it has.
+    #[test]
+    fn glyphs_are_the_first_providers_in_the_table_and_past_it() {
+        // Each has 'A' and two characters about the table's end, all of its own advance.
+        let font = |providers: u32, from: u32| {
+            let provider = |i: u32| {
+                let own = [0xF0, 0xFC].map(|c| char::from_u32(c + i).unwrap());
+                let a = from + i;
+                format!(
+                    r#"{{"type":"space","advances":{{"A":{a},"{}":{a},"{}":{a}}}}}"#,
+                    own[0], own[1]
+                )
+            };
+            let all: Vec<_> = (0..providers).map(provider).collect();
+            format!(r#"{{"providers":[{}]}}"#, all.join(","))
+        };
+        let many = LINEAR_PROVIDERS as u32 + 4;
+        let (few, many) = (font(3, 10), font(many, 50));
+        let (res, _dir) = pack(
+            "table",
+            &[
+                ("assets/minecraft/font/default.json", few.as_bytes()),
+                ("assets/minecraft/font/many.json", many.as_bytes()),
+            ],
+        );
+        let all = Font::load_all(&res, FontOptions::default());
+        assert!(all.warnings.is_empty(), "{:?}", all.warnings);
+        let many = all.named("minecraft:many");
+        assert!(all.first.is_none() && many.first.is_some());
+        let none = all.named("minecraft:none");
+        for font in [&all, many, none] {
+            for c in (0..0x200).filter_map(char::from_u32) {
+                let first = font.providers.iter().find_map(|p| p.glyph(u32::from(c)));
+                assert_eq!(font.glyph(c), first.unwrap_or(Glyph::MISSING), "{c:?}");
+                assert_eq!(font.has(c), first.is_some(), "{c:?}");
+            }
+        }
+        let advances = |font: &Font| ['A', '\u{F2}', '\u{FE}'].map(|c| font.glyph(c).advance);
+        assert_eq!(advances(&all), [10.0, 12.0, 12.0]);
+        assert_eq!(advances(many), [50.0, 52.0, 52.0]);
+        assert_eq!(many.glyph('\u{10F}').advance, 69.0);
+        assert_eq!(none.glyph('A'), Glyph::MISSING);
     }
 
     /// Vanilla takes a height of 0: each glyph advances 1 and shows nothing

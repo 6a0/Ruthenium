@@ -1,7 +1,7 @@
 //! The text on signs: what a sign's data says, where each of its glyphs lies, and the
 //! pictures the glyphs are drawn from.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use ruthenium_assets::Font;
 use ruthenium_assets::font::Glyph;
@@ -13,7 +13,7 @@ use ruthenium_protocol::text::{FontName, Lang, Style, StyledText};
 use ruthenium_shaders::interface::GLYPH;
 use ruthenium_ui::hud::font_of;
 
-use super::place;
+use super::{FastMap, place};
 
 /// How many characters of a width obfuscated text is drawn with: evenly from all of them.
 const OBFUSCATED: usize = 512;
@@ -527,7 +527,7 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct GlyphPages {
     pages: Vec<Page>,
-    slots: HashMap<Ink, Option<Slot>>,
+    slots: FastMap<Ink, Option<Slot>>,
     pending: VecDeque<Pending>,
     serial: u64,
     /// Every picture up to this one can be sampled, whatever its page.

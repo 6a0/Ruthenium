@@ -860,6 +860,48 @@ fn try_merge_flat(prev: &mut Quad, next: &Quad) -> bool {
     false
 }
 
+/// How many consecutive quads of a [`QuadBucket`] share a box.
+const QUAD_BLOCK: usize = 16;
+
+/// Quads of one `(texture, opaque)` pipeline key, drawn together in the order they are in.
+struct QuadBucket {
+    texture: Option<u32>,
+    opaque: bool,
+    bounds: [f32; 4],
+    quads: Vec<Quad>,
+    aabbs: Vec<[f32; 4]>,
+    /// The box round every [`QUAD_BLOCK`] of `aabbs`: a face or an icon between two names
+    /// would otherwise be held against every glyph of the names before it.
+    blocks: Vec<[f32; 4]>,
+}
+
+impl QuadBucket {
+    fn overlaps(&self, aabb: [f32; 4]) -> bool {
+        aabb_overlaps(self.bounds, aabb)
+            && (self.blocks.iter().zip(self.aabbs.chunks(QUAD_BLOCK))).any(|(&block, aabbs)| {
+                aabb_overlaps(block, aabb) && aabbs.iter().any(|&qa| aabb_overlaps(qa, aabb))
+            })
+    }
+
+    fn push(&mut self, q: &Quad, aabb: [f32; 4]) {
+        let merged = self.texture.is_none()
+            && (self.quads.last_mut()).is_some_and(|prev| try_merge_flat(prev, q));
+        if !merged {
+            if self.quads.len().is_multiple_of(QUAD_BLOCK) {
+                self.blocks.push(aabb);
+            }
+            self.quads.push(*q);
+            self.aabbs.push(aabb);
+        }
+        // (A merged quad has grown, and its boxes with it.)
+        self.bounds = aabb_union(self.bounds, aabb);
+        let last = [self.blocks.last_mut(), self.aabbs.last_mut()];
+        for grown in last.into_iter().flatten() {
+            *grown = aabb_union(*grown, aabb);
+        }
+    }
+}
+
 /// Pre-serialized `gui::write_quads` byte stream and pre-split `WorldGuiFlat`/`WorldGuiUniform`
 /// (and their `Opaque` fast-path variants) runs for HUD quad lists, built once per tick / layout
 /// change and copied directly in `draw`.
@@ -898,17 +940,10 @@ impl PackedQuads {
             self.bytes.clear();
             return;
         }
-        // Dependency-preserving non-overlapping run coalescing: groups quads sharing the same
+        // Dependency-preserving run coalescing: groups quads sharing the same
         // `(texture, opaque)` pipeline key while strictly preserving relative draw order for
         // every pair of quads whose screen-space AABBs overlap. Also drops invisible alpha=0
         // flat fills and merges contiguous identical-colour flat fills (e.g. chat backgrounds).
-        struct QuadBucket {
-            texture: Option<u32>,
-            opaque: bool,
-            bounds: [f32; 4],
-            quads: Vec<Quad>,
-            aabbs: Vec<[f32; 4]>,
-        }
         let mut buckets: Vec<QuadBucket> = Vec::new();
         for q in quads {
             let is_flat = q.texture == NO_TEXTURE || q.is_shape();
@@ -923,38 +958,27 @@ impl PackedQuads {
                 (Some(q.texture), opaque)
             };
             let aabb = quad_aabb(q);
-            let barrier = buckets.iter().rposition(|b| {
-                aabb_overlaps(b.bounds, aabb) && b.aabbs.iter().any(|&qa| aabb_overlaps(qa, aabb))
-            });
-            let start = barrier.map_or(0, |b| b + 1);
-            if let Some(pos) = buckets[start..]
+            // The quads of one draw are blended in their order, so a bucket of its own key
+            // takes a quad whatever it overlaps there. Asking that first keeps long text
+            // linear: a glyph is not held against the ones before it.
+            let same_key = |b: &QuadBucket| b.texture == texture && b.opaque == opaque;
+            let last = buckets
                 .iter()
-                .position(|b| b.texture == texture && b.opaque == opaque)
-            {
-                let b = &mut buckets[start + pos];
-                b.bounds = aabb_union(b.bounds, aabb);
-                if texture.is_none()
-                    && let Some(prev) = b.quads.last_mut()
-                    && try_merge_flat(prev, q)
-                {
-                    if let Some(prev_aabb) = b.aabbs.last_mut() {
-                        *prev_aabb = quad_aabb(prev);
-                    }
-                } else {
-                    b.quads.push(*q);
-                    b.aabbs.push(aabb);
-                }
-            } else {
-                buckets.insert(
-                    start,
-                    QuadBucket {
+                .rposition(|b| same_key(b) || b.overlaps(aabb));
+            match last {
+                Some(i) if same_key(&buckets[i]) => buckets[i].push(q, aabb),
+                _ => {
+                    let mut bucket = QuadBucket {
                         texture,
                         opaque,
                         bounds: aabb,
-                        quads: vec![*q],
-                        aabbs: vec![aabb],
-                    },
-                );
+                        quads: Vec::new(),
+                        aabbs: Vec::new(),
+                        blocks: Vec::new(),
+                    };
+                    bucket.push(q, aabb);
+                    buckets.insert(last.map_or(0, |i| i + 1), bucket);
+                }
             }
         }
         let total_quads: usize = buckets.iter().map(|b| b.quads.len()).sum();
@@ -4653,6 +4677,273 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The packer as it was when no two quads of a run could overlap, to compare with: it
+    /// holds every quad against all before it.
+    fn pack_against_all(
+        quads: &[Quad],
+        split_opaque: bool,
+        is_binary_alpha_tex: impl Fn(u32, [f32; 4]) -> bool,
+    ) -> PackedQuads {
+        struct Bucket {
+            texture: Option<u32>,
+            opaque: bool,
+            bounds: [f32; 4],
+            quads: Vec<Quad>,
+            aabbs: Vec<[f32; 4]>,
+        }
+        let mut buckets: Vec<Bucket> = Vec::new();
+        for q in quads {
+            let is_flat = q.texture == NO_TEXTURE || q.is_shape();
+            if is_flat && !q.is_shape() && (q.color >> 24) == 0 {
+                continue;
+            }
+            let (texture, opaque) = if is_flat {
+                (None, split_opaque && flat_quad_opaque(q))
+            } else {
+                let opaque =
+                    split_opaque && (q.color >> 24) == 0xFF && is_binary_alpha_tex(q.texture, q.uv);
+                (Some(q.texture), opaque)
+            };
+            let aabb = quad_aabb(q);
+            let barrier = buckets.iter().rposition(|b| {
+                aabb_overlaps(b.bounds, aabb) && b.aabbs.iter().any(|&qa| aabb_overlaps(qa, aabb))
+            });
+            let start = barrier.map_or(0, |b| b + 1);
+            if let Some(pos) = buckets[start..]
+                .iter()
+                .position(|b| b.texture == texture && b.opaque == opaque)
+            {
+                let b = &mut buckets[start + pos];
+                b.bounds = aabb_union(b.bounds, aabb);
+                if texture.is_none()
+                    && let Some(prev) = b.quads.last_mut()
+                    && try_merge_flat(prev, q)
+                {
+                    if let Some(prev_aabb) = b.aabbs.last_mut() {
+                        *prev_aabb = quad_aabb(prev);
+                    }
+                } else {
+                    b.quads.push(*q);
+                    b.aabbs.push(aabb);
+                }
+            } else {
+                buckets.insert(
+                    start,
+                    Bucket {
+                        texture,
+                        opaque,
+                        bounds: aabb,
+                        quads: vec![*q],
+                        aabbs: vec![aabb],
+                    },
+                );
+            }
+        }
+        let mut packed = PackedQuads::default();
+        for b in buckets {
+            let start = packed.count;
+            packed.count += b.quads.len() as u32;
+            let stride = gui::QUAD_BYTES as usize;
+            packed.bytes.resize(packed.count as usize * stride, 0);
+            gui::write_quads(&b.quads, &mut packed.bytes[start as usize * stride..]);
+            packed.runs.push(PackedQuadRun {
+                texture: b.texture,
+                opaque: b.opaque,
+                start,
+                count: b.quads.len() as u32,
+            });
+        }
+        packed
+    }
+
+    /// Reads back what `gui::write_quads` wrote.
+    fn written(bytes: &[u8]) -> Vec<Quad> {
+        // A half-precision float, for the few whole slants used here.
+        let whole = |h: u32| {
+            let size = (1.0 + (h & 0x3FF) as f32 / 1024.0) * 2f32.powi((h >> 10 & 31) as i32 - 15);
+            match h & 0x7FFF {
+                0 => 0.0,
+                _ if h & 0x8000 != 0 => -size,
+                _ => size,
+            }
+        };
+        (bytes.as_chunks::<48>().0.iter())
+            .map(|quad| {
+                let words = quad.as_chunks::<4>().0;
+                let four = |i: usize| [0, 1, 2, 3].map(|j| f32::from_ne_bytes(words[i + j]));
+                let [color, texture, _, last] =
+                    [8, 9, 10, 11].map(|i| u32::from_ne_bytes(words[i]));
+                let pair = [last & 0xFFFF, last >> 16];
+                Quad {
+                    rect: four(0),
+                    uv: four(4),
+                    color,
+                    texture,
+                    slant: if texture == ruthenium_ui::draw::SHAPE_QUAD {
+                        pair.map(|p| p as f32)
+                    } else {
+                        pair.map(whole)
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// What covers each unit of a screen of 64 by 64, the lowest first. (Of a flat fill only
+    /// its colour counts: it may have been merged with the one beside it.)
+    fn layers(quads: &[Quad]) -> Vec<Vec<Quad>> {
+        let mut screen = vec![Vec::new(); 64 * 64];
+        for q in quads {
+            let [x0, y0, x1, y1] = quad_aabb(q).map(|v| v as usize);
+            let mut shown = *q;
+            if q.texture == NO_TEXTURE {
+                shown.rect = [0.0; 4];
+            }
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    screen[y * 64 + x].push(shown);
+                }
+            }
+        }
+        screen
+    }
+
+    #[test]
+    fn packed_quads_cover_every_unit_as_before_and_in_the_order_given() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let binary = |t: u32, _: [f32; 4]| t == 10;
+        for round in 0..80 {
+            let quads: Vec<Quad> = (0..200)
+                .map(|i| {
+                    let mut v = |from: u64, n: u64| (from + below(n)) as f32;
+                    let (x, y) = (v(8, 40), v(8, 40));
+                    // In rows and columns, so that fills lie edge to edge now and then.
+                    let (x, y) = ((x / 4.0).floor() * 4.0, (y / 4.0).floor() * 4.0);
+                    let rect = [x, y, x + 4.0 * v(1, 2), y + 4.0 * v(1, 2)];
+                    let slant = [v(0, 5) - 2.0, v(0, 5) - 2.0];
+                    let corners = [0; 4].map(|_| [x + v(0, 9), y + v(0, 9)]);
+                    let alpha = [0x0000_0000, 0x8000_0000, 0xFF00_0000][below(3) as usize];
+                    let quad = |texture, color, slant| Quad {
+                        rect,
+                        uv: [if texture == NO_TEXTURE { 0.0 } else { i as f32 }; 4],
+                        color,
+                        texture,
+                        slant,
+                    };
+                    match below(8) {
+                        0..=2 => quad(NO_TEXTURE, alpha | below(2) as u32, [0.0; 2]),
+                        3 => Quad::shape(corners, alpha | i, [255, 255, 255, below(2) as u8 * 255]),
+                        4 => quad(10, alpha | i, slant),
+                        5 => quad(20, alpha | i, slant),
+                        _ => quad(10, 0xFF00_0000 | i, [0.0; 2]),
+                    }
+                })
+                .collect();
+            let split = round % 4 != 0;
+            let mut packed = PackedQuads::default();
+            packed.pack_inner(&quads, split, binary);
+            let seen: Vec<Quad> = (quads.iter().copied())
+                .filter(|q| q.texture != NO_TEXTURE || q.color >> 24 != 0)
+                .collect();
+            let given = layers(&seen);
+            let old = pack_against_all(&quads, split, binary);
+            assert!(layers(&written(&old.bytes)) == given, "round {round}");
+            let new = written(&packed.bytes);
+            assert!(layers(&new) == given, "round {round}");
+
+            // Every quad is in one run, with the pipeline that is right for it.
+            let mut next = 0;
+            for run in &packed.runs {
+                assert_eq!(run.start, next);
+                next += run.count;
+                for q in &new[run.start as usize..next as usize] {
+                    let flat = q.texture == NO_TEXTURE || q.is_shape();
+                    let opaque = if flat {
+                        flat_quad_opaque(q)
+                    } else {
+                        q.color >> 24 == 0xFF && binary(q.texture, q.uv)
+                    };
+                    assert_eq!(run.texture, (!flat).then_some(q.texture));
+                    assert_eq!(run.opaque, split && opaque);
+                }
+            }
+            assert_eq!((next, new.len()), (packed.count, packed.count as usize));
+        }
+    }
+
+    const FONT_PAGE: u32 = 10;
+    const GUI_ATLAS: u32 = 20;
+
+    /// The quads of a player list on a server that shows faces: for each player the row, the
+    /// face with its hat, a name of 16 letters with their shadows, and the ping's bars.
+    fn player_list(players: u32) -> Vec<Quad> {
+        let quad = |[x, y]: [f32; 2], [w, h]: [f32; 2], color: u32, texture: u32| Quad {
+            rect: [x, y, x + w, y + h],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color,
+            texture,
+            slant: [0.0; 2],
+        };
+        let ground = quad([0.0, 9.0], [530.0, 182.0], 0x8000_0000, NO_TEXTURE);
+        let mut quads = vec![ground];
+        for i in 0..players {
+            let (x, y) = ((i / 20 * 132) as f32, (10 + i % 20 * 9) as f32);
+            quads.push(quad([x, y], [127.0, 8.0], 0x20FF_FFFF, NO_TEXTURE));
+            quads.extend([quad([x, y], [8.0, 8.0], 0xFFFF_FFFF, 100 + i); 2]);
+            for letter in 0..16 {
+                let x = x + 9.0 + letter as f32 * 6.0;
+                quads.push(quad([x + 1.0, y + 1.0], [5.0, 7.0], 0xFF3F_3F3F, FONT_PAGE));
+                quads.push(quad([x, y], [5.0, 7.0], 0xFFFF_FFFF, FONT_PAGE));
+            }
+            quads.push(quad([x + 116.0, y], [10.0, 8.0], 0xFFFF_FFFF, GUI_ATLAS));
+        }
+        quads
+    }
+
+    #[test]
+    fn a_player_list_is_a_draw_for_each_face_and_three_more() {
+        let quads = player_list(80);
+        let mut packed = PackedQuads::default();
+        packed.pack(&quads, |_, _| true);
+        assert_eq!(packed.count as usize, quads.len());
+        // The grounds, the names with their shadows and the pings.
+        assert_eq!(packed.runs.len(), 80 + 3);
+    }
+
+    #[test]
+    #[ignore = "a timing: run it alone in a release build, with --nocapture"]
+    fn time_packing_player_lists() {
+        for players in [20, 80, 320] {
+            let quads = player_list(players);
+            let mut packed = PackedQuads::default();
+            let median = |pack: &mut dyn FnMut()| {
+                let mut times: Vec<_> = (0..301)
+                    .map(|_| {
+                        let from = Instant::now();
+                        pack();
+                        from.elapsed()
+                    })
+                    .collect();
+                times.sort_unstable();
+                times[150]
+            };
+            let before = median(&mut || {
+                std::hint::black_box(pack_against_all(&quads, true, |_, _| true));
+            });
+            let after = median(&mut || packed.pack(std::hint::black_box(&quads), |_, _| true));
+            println!(
+                "{players} players, {} quads: {before:?} before, {after:?} now",
+                quads.len()
+            );
         }
     }
 }
