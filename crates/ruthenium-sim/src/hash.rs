@@ -1,13 +1,13 @@
 //! Hash maps and sets for positions of chunks and sections, which computing light looks
-//! up for every block it reaches.
+//! up for every block it reaches, and the renderer for every section it goes through.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Hashes a few small integers: much quicker than the standard hasher, and good enough
 /// for positions near each other.
-#[derive(Default)]
-pub(crate) struct GridHasher(u64);
+#[derive(Debug, Default)]
+pub struct GridHasher(u64);
 
 impl GridHasher {
     #[inline]
@@ -45,9 +45,9 @@ impl Hasher for GridHasher {
 }
 
 /// A map from a position, in no order that means anything.
-pub(crate) type GridMap<K, V> = HashMap<K, V, BuildHasherDefault<GridHasher>>;
+pub type GridMap<K, V> = HashMap<K, V, BuildHasherDefault<GridHasher>>;
 /// A set of positions.
-pub(crate) type GridSet<K> = HashSet<K, BuildHasherDefault<GridHasher>>;
+pub type GridSet<K> = HashSet<K, BuildHasherDefault<GridHasher>>;
 
 #[cfg(test)]
 mod tests {
