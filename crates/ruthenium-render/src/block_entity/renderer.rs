@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::task::Poll;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use needles::{ItemWorld, Owner};
@@ -929,6 +931,38 @@ pub fn painting_atlas(
             rgba: atlas.levels[0].to_rgba8(),
         },
     })
+}
+
+/// [`painting_atlas`] on a thread of its own: reading and decoding every painting takes
+/// long enough to miss a frame, much longer with a fine pack. Dropped, what it was building
+/// is thrown away.
+#[derive(Debug, Default)]
+struct PaintingsBuild(Option<Receiver<Option<PaintingAssets>>>);
+
+impl PaintingsBuild {
+    /// The atlas once it is built (`None`: the packs' can't be), which the first call
+    /// begins.
+    fn poll(
+        &mut self,
+        resources: &Arc<ruthenium_assets::Resources>,
+        max_side: u32,
+    ) -> Poll<Option<PaintingAssets>> {
+        let building = self.0.get_or_insert_with(|| {
+            let (done, building) = channel();
+            let resources = Arc::clone(resources);
+            // (If it can't start or panics, `done` is dropped without an atlas.)
+            let _ = std::thread::Builder::new()
+                .name("paintings".into())
+                .spawn(move || done.send(painting_atlas(&resources, max_side)));
+            building
+        });
+        let built = match building.try_recv() {
+            Err(TryRecvError::Empty) => return Poll::Pending,
+            built => built.ok().flatten(),
+        };
+        self.0 = None;
+        Poll::Ready(built)
+    }
 }
 
 /// The picture at `path` (below `textures/entity`, without the suffix; `../` is
@@ -4376,6 +4410,7 @@ pub(crate) struct BlockEntityRenderer {
     painting_sprites: HashMap<String, [f32; 4]>,
     painting_missing: [f32; 4],
     painting_atlas: Option<TextureId>,
+    paintings_build: PaintingsBuild,
     painting_atlas_waiting: Option<SkyImage>,
     pub(super) want_painting_atlas: bool,
     painting_atlas_failed: bool,
@@ -4972,6 +5007,7 @@ impl BlockEntityRenderer {
             painting_sprites,
             painting_missing,
             painting_atlas: None,
+            paintings_build: PaintingsBuild::default(),
             painting_atlas_waiting,
             want_painting_atlas: false,
             painting_atlas_failed: false,
@@ -5312,6 +5348,7 @@ impl BlockEntityRenderer {
         self.mob_textures_wanted.borrow_mut().clear();
         self.mob_textures_missing.clear();
         self.want_painting_atlas = false;
+        self.paintings_build = PaintingsBuild::default();
         self.painting_atlas_failed = false;
         self.pending_texture_arrival = false;
         self.resources = assets.resources;
@@ -5765,12 +5802,13 @@ impl BlockEntityRenderer {
         // The paintings' atlas (`atlases/paintings.json`), built and uploaded lazily only
         // when a painting entity is actually gathered.
         if self.want_painting_atlas && self.painting_atlas.is_none() {
+            let max = self.gpu.caps().max_image_dimension_2d;
             if self.painting_atlas_waiting.is_none()
                 && !self.painting_atlas_failed
                 && let Some(resources) = self.resources.as_ref()
+                && let Poll::Ready(built) = self.paintings_build.poll(resources, max)
             {
-                let max = self.gpu.caps().max_image_dimension_2d;
-                if let Some(pa) = painting_atlas(resources, max) {
+                if let Some(pa) = built {
                     self.painting_sprites = pa.sprites;
                     self.painting_missing = pa.missing;
                     self.painting_atlas_waiting = Some(pa.atlas);
@@ -5795,6 +5833,9 @@ impl BlockEntityRenderer {
                         Err(_) => {}
                     }
                 }
+                // (Asked for again, it would be built again only to fail again.)
+                self.painting_atlas_failed =
+                    self.painting_atlas.is_none() && self.painting_atlas_waiting.is_none();
             }
         }
         // The models of what is newly held, capped per frame so bursts of new item types
@@ -19699,6 +19740,134 @@ mod tests {
             let (before, after) = (median(false), median(true));
             println!("{count} players with capes: {before:?} part by part, {after:?} in the plan");
         }
+    }
+
+    /// What the pictures read on first sight cost, from the player's own game
+    /// (`RUTHENIUM_GAME_DIR`). The pack is opened anew each time, so that no page of the
+    /// jar is mapped yet, and the threads have had time to go to sleep.
+    #[test]
+    #[ignore = "a timing: run it alone in a release build, with --nocapture"]
+    fn time_pictures_read_on_first_sight() {
+        use ruthenium_assets::{Pack, Resources};
+        use std::time::{Duration, Instant};
+        let Some(dir) = std::env::var_os("RUTHENIUM_GAME_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("RUTHENIUM_GAME_DIR not set; skipped");
+            return;
+        };
+        let time = |what: &str, work: &dyn Fn(&Arc<Resources>)| {
+            let mut times: Vec<_> = (0..51)
+                .map(|_| {
+                    let pack = Pack::vanilla(
+                        &dir.join("versions/26.3/client.jar"),
+                        &dir.join("assets/indexes/34.json"),
+                        &dir.join("assets/objects"),
+                    )
+                    .expect("vanilla pack");
+                    let resources = Arc::new(Resources::new(vec![pack]));
+                    std::thread::sleep(Duration::from_millis(50));
+                    let from = Instant::now();
+                    work(&resources);
+                    from.elapsed()
+                })
+                .collect();
+            times.sort_unstable();
+            println!(
+                "{what}: median {:?}, least {:?}, most {:?}",
+                times[25], times[0], times[50]
+            );
+        };
+        let read = |resources: &Resources, path: &str| {
+            std::hint::black_box(entity_picture(resources, path, 16384)).expect(path);
+        };
+        let crowd = [
+            "zombie/zombie",
+            "skeleton/skeleton",
+            "creeper/creeper",
+            "spider/spider",
+            "spider/spider_eyes",
+            "enderman/enderman",
+            "enderman/enderman_eyes",
+            "witch/witch",
+            "cow/cow_temperate",
+            "pig/pig_temperate",
+            "chicken/chicken_temperate",
+            "sheep/sheep",
+            "sheep/sheep_wool",
+            "villager/villager",
+            "equipment/humanoid/iron",
+            "equipment/humanoid_leggings/iron",
+        ];
+        time("a zombie", &|r| read(r, crowd[0]));
+        time("a crowd's 16", &|r| crowd.iter().for_each(|p| read(r, p)));
+        time("the paintings' atlas", &|r| {
+            std::hint::black_box(painting_atlas(r, 16384)).expect("paintings");
+        });
+        time("asking a thread for it", &|r| {
+            let _ = std::hint::black_box(PaintingsBuild::default().poll(r, 16384));
+        });
+    }
+
+    /// A paintings' atlas being built when the packs are replaced never turns up among the
+    /// new packs' pictures, and one that can't be built is said to be none.
+    #[test]
+    fn a_paintings_atlas_of_the_packs_before_is_thrown_away() {
+        use ruthenium_assets::{Image, Pack, Resources};
+        let dir = std::env::temp_dir().join(format!("ruthenium-paintings-{}", std::process::id()));
+        let packs = |name: &str, colour: u32| {
+            let root = dir.join(name);
+            let assets = root.join("assets/minecraft");
+            std::fs::create_dir_all(assets.join("atlases")).unwrap();
+            std::fs::create_dir_all(assets.join("textures/painting")).unwrap();
+            std::fs::write(
+                assets.join("atlases/paintings.json"),
+                r#"{"sources": [{"type": "directory", "source": "painting", "prefix": ""}]}"#,
+            )
+            .unwrap();
+            let mut picture = Image::new(16, 16);
+            (0..256).for_each(|i| picture.set(i % 16, i / 16, colour));
+            std::fs::write(
+                assets.join("textures/painting/kebab.png"),
+                picture.encode_png(),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("pack.mcmeta"),
+                r#"{"pack": {"description": "", "min_format": 88, "max_format": 88}}"#,
+            )
+            .unwrap();
+            Arc::new(Resources::new(vec![Pack::open(&root).unwrap()]))
+        };
+        let built = |build: &mut PaintingsBuild, packs: &Arc<Resources>, max_side: u32| loop {
+            if let Poll::Ready(done) = build.poll(packs, max_side) {
+                return done;
+            }
+            std::thread::yield_now();
+        };
+        let kebab = |paintings: &PaintingAssets| {
+            let atlas = &paintings.atlas;
+            let uv = paintings.sprites["minecraft:kebab"];
+            let x = (uv[0] * atlas.width as f32) as usize;
+            let y = (uv[1] * atlas.height as f32) as usize;
+            let at = (y * atlas.width as usize + x) * 4;
+            <[u8; 4]>::try_from(&atlas.rgba[at..at + 4]).unwrap()
+        };
+        let red = packs("red", 0xFFFF_0000);
+        let blue = packs("blue", 0xFF00_00FF);
+
+        let mut build = PaintingsBuild::default();
+        let _ = build.poll(&red, 1024);
+        build = PaintingsBuild::default();
+        let paintings = built(&mut build, &blue, 1024).expect("the new packs' atlas");
+        assert_eq!(kebab(&paintings), [0, 0, 255, 255]);
+        // Taken, it is built again only when it is asked for again.
+        assert!(build.0.is_none());
+        let paintings = built(&mut build, &red, 1024).expect("the old packs' atlas");
+        assert_eq!(kebab(&paintings), [255, 0, 0, 255]);
+        assert!(built(&mut build, &red, 8).is_none(), "nothing fits");
+        // So is one whose thread broke off: nothing waits for it for ever.
+        let mut broken = PaintingsBuild(Some(channel().1));
+        assert!(matches!(broken.poll(&red, 1024), Poll::Ready(None)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
