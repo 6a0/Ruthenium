@@ -26,7 +26,7 @@ use ruthenium_protocol::profile::ResolvableProfile;
 use ruthenium_protocol::text::{Style, StyledText};
 use ruthenium_protocol::wire::Reader;
 use ruthenium_shaders::interface::{GLINT, GLYPH, LINE, LIT_QUAD, MODEL_PART, SHADOW, SIGN};
-use ruthenium_sim::avatar::{AvatarRecord, DEFAULT_SKINS, SkinSource};
+use ruthenium_sim::avatar::{AvatarRecord, DEFAULT_SKINS, SkinSource, Swing};
 use ruthenium_sim::entity::look::DisplayState;
 use ruthenium_sim::environment::CardinalLight;
 use ruthenium_sim::item::{Components, DYE_COLOURS, EquipmentSlot, Stack, Trim};
@@ -3356,12 +3356,15 @@ struct PlayerPoseKey {
     y_rot: u32,
     walk_pos: u32,
     walk_speed: u32,
+    swing: Option<(Swing, u32)>,
 }
 
 #[derive(Clone, Copy)]
 struct CachedPlayerPose {
     key: PlayerPoseKey,
     local_stand: Affine,
+    /// How the body is turned: a cape hangs from it.
+    body: avatar::Limb,
     /// Entity-local transforms for `[head(1), body(2), right_leg(5), left_leg(6)]`.
     non_arm_limbs: [Affine; 4],
     /// Pre-`rotate_x` leg bases `[right_leg, left_leg]` for O(1) walking-only updates.
@@ -3370,6 +3373,21 @@ struct CachedPlayerPose {
     arm_base_turn: [[f32; 3]; 2],
     /// Extra Y offset applied to arms (`3.2` when crouching, else `0.0`).
     arm_add_y: f32,
+    /// Where a swing has the `[right_arm, left_arm]` instead, sideways and forwards.
+    arm_at: [Option<(f32, f32)>; 2],
+}
+
+impl CachedPlayerPose {
+    /// The arms' places by the model, moved by a swing.
+    fn arm_rest(&self, models: &ModelSet, slim: bool) -> [[f32; 3]; 2] {
+        let mut rest = models.player_arm_rest(slim);
+        for (rest, at) in rest.iter_mut().zip(self.arm_at) {
+            if let Some((x, z)) = at {
+                *rest = [x, rest[1], z];
+            }
+        }
+        rest
+    }
 }
 
 #[derive(Clone)]
@@ -3400,7 +3418,7 @@ impl HeldSlotKey {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct CachedHeldPart {
     batch: (u8, u32, u32),
     quads: u32,
@@ -3430,6 +3448,14 @@ struct CachedHeldHand {
     /// `Some(local)` when all parts share one arm-local transform and are plan-eligible.
     plan_local: Option<Affine>,
     parts: Vec<CachedHeldPart>,
+}
+
+impl CachedHeldHand {
+    /// Whether the plan of players has the same parts for both: a tool that wore a little
+    /// is another stack, but no reason to make the plan anew.
+    fn draws_as(&self, other: &CachedHeldHand) -> bool {
+        self.plan_local == other.plan_local && self.parts == other.parts
+    }
 }
 
 /// Whether players with an outline stay in the plan, their shapes drawn from its own
@@ -3478,7 +3504,7 @@ struct PlayerAppearanceKey {
     held_rev: [u64; 2],
 }
 
-/// Brings `entry`'s pose up to how its player stands at `motion`, for one that
+/// Brings `entry`'s pose up to how its player stands at this moment, for one that
 /// `can_fast_pose` holds for. The pose is as old as the last call: `gather_players` draws
 /// those the plan has without one, so whoever reads it for another reason asks first.
 #[allow(clippy::too_many_arguments)]
@@ -3489,12 +3515,14 @@ fn settle_pose(
     e: &EntityRecord,
     r: &AvatarRecord,
     slim: bool,
+    partial: f32,
     motion: f32,
     pitch: Option<f32>,
 ) {
     let leg_sc = 0.005_f32.sin_cos();
     let crouching = e.pose == ruthenium_sim::entity::pose::CROUCHING;
     let (body, y_rot, x_rot, walk_pos, walk_speed) = Figure::standing_angles(e, r, motion, pitch);
+    let swing = avatar::swing_at(r, partial);
     let pose_key = PlayerPoseKey {
         slim,
         crouching,
@@ -3509,11 +3537,14 @@ fn settle_pose(
         y_rot: y_rot.to_bits(),
         walk_pos: walk_pos.to_bits(),
         walk_speed: walk_speed.to_bits(),
+        swing: swing.map(|(s, progress)| (s, progress.to_bits())),
     };
     if entry.pose.as_ref().is_none_or(|p| p.key != pose_key) {
         use ruthenium_sim::avatar::ArmPose;
         let walk_only_updated = if let Some(pose) = entry.pose.as_mut()
             && !pose_key.passenger
+            && pose_key.swing.is_none()
+            && pose.key.swing.is_none()
             && matches!(r.left_arm, ArmPose::Empty | ArmPose::Item)
             && matches!(r.right_arm, ArmPose::Empty | ArmPose::Item)
             && pose.key.slim == pose_key.slim
@@ -3566,8 +3597,9 @@ fn settle_pose(
             false
         };
         if !walk_only_updated {
-            let (local_stand, limbs) =
-                Figure::build_standing_unbobbed(e, r, body, y_rot, x_rot, walk_pos, walk_speed);
+            let (local_stand, limbs) = Figure::build_standing_unbobbed(
+                e, r, body, y_rot, x_rot, walk_pos, walk_speed, swing,
+            );
             let (non_arm_limbs, leg_base) =
                 models.pose_player_non_arm_limbs(slim, local_stand, leg_sc, |limb, m| {
                     limbs.place_limb(limb, m)
@@ -3577,10 +3609,12 @@ fn settle_pose(
             entry.pose = Some(CachedPlayerPose {
                 key: pose_key,
                 local_stand,
+                body: limbs.body,
                 non_arm_limbs,
                 leg_base,
                 arm_base_turn: limbs.arm_base_turns(),
                 arm_add_y: if crouching { 3.2 } else { 0.0 },
+                arm_at: [limbs.right_arm.at, limbs.left_arm.at],
             });
         }
     }
@@ -3647,6 +3681,24 @@ struct PlayerCacheEntry {
     light_cache: Option<LightProbeCache>,
     /// Cached shadow pieces for stationary players (avoids 16 terrain probes/frame each).
     shadow_cache: Option<CachedShadowPieces>,
+}
+
+impl PlayerCacheEntry {
+    /// `r`'s skin, if `key` was made from it and from what `r` wears as it is known now.
+    /// Not so while its skin is on its way, nor in the frame that looked its armour up: it
+    /// is not drawn from the plan then.
+    fn look_of(
+        &self,
+        key: &PlayerAppearanceKey,
+        r: &AvatarRecord,
+        skins_rev: u64,
+        any_worn: bool,
+    ) -> Option<&Look> {
+        let (skin, rev, look) = self.skin.as_ref()?;
+        let worn_rev = if any_worn { self.worn_rev } else { 0 };
+        (*rev == skins_rev && Arc::ptr_eq(skin, &r.skin) && key.worn_rev == worn_rev)
+            .then_some(look)
+    }
 }
 
 /// One compiled part in [`PersistentPlayerPlan`], already in final sequential `FrameData`
@@ -3788,7 +3840,7 @@ struct TickAvatar {
     arm_is_item: u8,
     pos_stationary: bool,
     angles_stationary: bool,
-    /// True when alive, not riding, and arms are `Empty | Item` (allows closed-form
+    /// True when alive, not riding or swinging, and arms are `Empty | Item` (allows closed-form
     /// zero-`Box<AvatarRecord>` standing/walking/turning updates on sub-tick frames).
     can_direct_stand: bool,
     body_rot: (f32, f32),
@@ -6987,12 +7039,14 @@ impl BlockEntityRenderer {
                     && r.vehicle_body.is_none_or(|(o, n)| o == n)
                     && r.old_rot.1 == e.x_rot;
                 let angles_stationary = rot_base_stationary
+                    && r.swing.is_none()
                     && (e.vehicle.is_some()
                         || !r.alive
                         || (r.walk_speed.0 == 0.0 && r.walk_speed.1 == 0.0));
                 use ruthenium_sim::avatar::ArmPose;
                 let can_direct_stand = e.vehicle.is_none()
                     && r.alive
+                    && r.swing.is_none()
                     && matches!(r.right_arm, ArmPose::Empty | ArmPose::Item)
                     && matches!(r.left_arm, ArmPose::Empty | ArmPose::Item);
                 let arm_is_item = u8::from(r.right_arm == ArmPose::Item)
@@ -7016,7 +7070,6 @@ impl BlockEntityRenderer {
                     && e.pose != ruthenium_sim::entity::pose::SLEEPING
                     && r.death_time == 0
                     && r.swim == (0.0, 0.0)
-                    && r.swing.is_none()
                     && r.using.is_none();
                 let any_worn = !r.spectator && r.worn.iter().any(|s| !s.is_empty());
                 let mut ta_flags = 0u8;
@@ -7199,7 +7252,7 @@ impl BlockEntityRenderer {
                             && !r.spectator
                             && !r.hurt
                             && e.vehicle.is_none()
-                            && look.cape.is_none()
+                            && !(look.cape.is_some() && avatar::wears_cape(r))
                             && entry.appearance_key == Some(app_key);
                         if no_extra {
                             let pose_ok =
@@ -7220,6 +7273,7 @@ impl BlockEntityRenderer {
                                         y_rot: y_rot.to_bits(),
                                         walk_pos: walk_pos.to_bits(),
                                         walk_speed: walk_speed.to_bits(),
+                                        swing: None,
                                     };
                                     pose.key == pk
                                         && pose.arm_base_turn[0][1] == 0.0
@@ -8039,7 +8093,7 @@ impl BlockEntityRenderer {
                     continue;
                 };
                 // (Not the last one's while this one is on its way: the plan of players
-                // would go by its cape and layers.)
+                // would go by its layers.)
                 entry.skin = settled.then(|| (Arc::clone(&r.skin), skins_rev, look));
                 look
             };
@@ -8076,7 +8130,7 @@ impl BlockEntityRenderer {
                 (here[1] - camera[1]) as f32,
                 (here[2] - camera[2]) as f32,
             ];
-            let need_cape = look.cape.is_some() && !r.invisible;
+            let cape = (look.cape).filter(|_| !r.invisible && avatar::wears_cape(r));
             let crouching = e.pose == ruthenium_sim::entity::pose::CROUCHING;
             let can_fast_pose = if meta_settled {
                 ta_opt.as_ref().expect("checked").can_fast_pose
@@ -8092,12 +8146,10 @@ impl BlockEntityRenderer {
                             && e.pose != ruthenium_sim::entity::pose::SLEEPING
                             && r.death_time == 0
                             && r.swim == (0.0, 0.0)
-                            && r.swing.is_none()
                             && r.using.is_none()
                     }
                 };
                 base_ok
-                    && !need_cape
                     && self.models.player_overlays_direct(look.slim)
                     && self.models.armour_matches_player(look.slim)
             };
@@ -8113,6 +8165,7 @@ impl BlockEntityRenderer {
                         e,
                         r,
                         look.slim,
+                        partial,
                         motion,
                         pitch,
                     );
@@ -8209,8 +8262,12 @@ impl BlockEntityRenderer {
                                     textures,
                                 ) {
                                     let planned = resolved.plan_local.is_some();
-                                    self.player_rev_gen = self.player_rev_gen.wrapping_add(1);
-                                    entry.held_rev[h] = self.player_rev_gen;
+                                    let same = (entry.held[h].as_ref())
+                                        .is_some_and(|old| old.draws_as(&resolved));
+                                    if !same {
+                                        self.player_rev_gen = self.player_rev_gen.wrapping_add(1);
+                                        entry.held_rev[h] = self.player_rev_gen;
+                                    }
                                     entry.held[h] = Some(resolved);
                                     held_valid[h] = true;
                                     if planned {
@@ -8239,6 +8296,7 @@ impl BlockEntityRenderer {
                         }
                         if tick_slot != u32::MAX && all_held_resolved {
                             let no_extra = !r.spectator
+                                && cape.is_none()
                                 && (!any_worn
                                     || entry
                                         .worn
@@ -8268,7 +8326,7 @@ impl BlockEntityRenderer {
                     max_plan_away_sq = max_plan_away_sq.max(away);
                     max_plan_scale = max_plan_scale.max(r.scale);
                     let world_stand = add_world_translation(cached_pose.local_stand, from);
-                    let arm_rest = self.models.player_arm_rest(look.slim);
+                    let arm_rest = cached_pose.arm_rest(&self.models, look.slim);
                     let (r_arm, l_arm) = if !r.spectator {
                         let local_cache = if cached_pose.arm_base_turn[0] == [0.0; 3]
                             || cached_pose.arm_base_turn[1] == [0.0; 3]
@@ -8294,6 +8352,7 @@ impl BlockEntityRenderer {
                                         ])
                                         .rotate_z_sc(-sz, cz);
                                     let ll = llz.rotate_x_sc(-sx, cx);
+                                    // (Never where a swing has them: it turns both arms too.)
                                     last_local_arms[arm_slot] = Some((age_bits, lr, ll, lrz, llz));
                                     (lr, ll)
                                 }
@@ -8464,32 +8523,23 @@ impl BlockEntityRenderer {
                         entry.worn = Some(w);
                     }
                 }
+                // Beside the plan: it swings with every frame.
+                if let Some(cape) = cape {
+                    let stand = add_world_translation(cached_pose.local_stand, from);
+                    let figure = Figure::of_cape(r, stand, cached_pose.body, here, motion);
+                    let bend = self.bend_cape(&mut entry.cloth, e, r, &figure, motion, away);
+                    self.add_cape(&figure, cape, light, bend.as_ref());
+                }
             } else {
                 let at = Moment {
                     partial,
                     motion,
                     camera,
                 };
-                let figure = Figure::new_with_cape(e, r, at, need_cape, pitch);
-                // Fade the deformation over the last eight blocks before switching
-                // back to a single draw. No cloth allocation for players without capes.
-                let bend = self
-                    .cape_physics
-                    .filter(|_| {
-                        need_cape
-                            && figure.wears_cape()
-                            && away < 32.0 * 32.0
-                            && self.models.cape_mesh.is_some()
-                    })
-                    .map(|config| {
-                        // The clock the cape's own angles go by (`Moment::motion`).
-                        let time = (f64::from(r.age) + f64::from(motion)) / 20.0;
-                        let fade = ((32.0 - away.sqrt()) / 8.0).min(1.0) as f32;
-                        entry
-                            .cloth
-                            .get_or_insert_with(Default::default)
-                            .advance_player(e, time, figure.cape, config, fade)
-                    });
+                let figure = Figure::new_with_cape(e, r, at, cape.is_some(), pitch);
+                // (No cloth is made for players without capes.)
+                let bend = cape
+                    .and_then(|_| self.bend_cape(&mut entry.cloth, e, r, &figure, motion, away));
                 self.add_player_parts(
                     &figure,
                     r,
@@ -8849,12 +8899,11 @@ impl BlockEntityRenderer {
                     && w.slots[3].matches(&r.worn[3])
             });
             // Match exact eligibility predicate from the main loop.
-            let need_cape = entry
-                .skin
-                .as_ref()
-                .is_some_and(|(_, _, l)| l.cape.is_some());
-            let can_fast_pose = !need_cape
-                && self.models.player_overlays_direct(app_key.slim)
+            let Some(look) = entry.look_of(&app_key, r, skins_rev, any_worn) else {
+                continue;
+            };
+            let is_blended = look.blended;
+            let can_fast_pose = self.models.player_overlays_direct(app_key.slim)
                 && self.models.armour_matches_player(app_key.slim)
                 && !r.fall_flying
                 && !r.spin_attack
@@ -8863,9 +8912,7 @@ impl BlockEntityRenderer {
                 && e.pose != ruthenium_sim::entity::pose::SLEEPING
                 && r.death_time == 0
                 && r.swim == (0.0, 0.0)
-                && r.swing.is_none()
                 && r.using.is_none();
-            let is_blended = entry.skin.as_ref().is_some_and(|(_, _, l)| l.blended);
             if !can_fast_pose || is_blended || (any_worn && !worn_valid) {
                 continue;
             }
@@ -8880,6 +8927,7 @@ impl BlockEntityRenderer {
                     e,
                     r,
                     app_key.slim,
+                    partial,
                     motion,
                     None,
                 );
@@ -8903,7 +8951,7 @@ impl BlockEntityRenderer {
                     (bx, bz, sx, cx, sz, cz)
                 }
             };
-            let arm_rest = self.models.player_arm_rest(app_key.slim);
+            let arm_rest = cached_pose.arm_rest(&self.models, app_key.slim);
             let (r_arm, l_arm) = if !r.spectator {
                 compute_player_arms(world_stand, cached_pose, r, arm_rest, bob, None)
             } else {
@@ -9301,7 +9349,7 @@ impl BlockEntityRenderer {
             world_limbs[2] = Some(add_world_translation(pose.non_arm_limbs[1], from));
             world_limbs[5] = Some(add_world_translation(pose.non_arm_limbs[2], from));
             world_limbs[6] = Some(add_world_translation(pose.non_arm_limbs[3], from));
-            let arm_rest = self.models.player_arm_rest(look.slim);
+            let arm_rest = pose.arm_rest(&self.models, look.slim);
             let r_base = pose.arm_base_turn[0];
             world_limbs[3] = Some(if r_base == [0.0; 3] && r.right_arm != ArmPose::Spyglass {
                 world_stand
@@ -10157,38 +10205,71 @@ impl BlockEntityRenderer {
             && !r.invisible
             && figure.wears_cape()
         {
-            self.parts.clear();
-            self.models
-                .draw_quads_by(Model::Cape, &mut self.parts, |name, m| {
-                    figure.place_cape(name, m)
-                });
-            let place = figure.cape_transform();
-            for p in &self.parts {
-                let transform = place.then_inner(p.transform);
-                let mut emit = |first, quads, transform| {
-                    self.instances.push(Instance {
-                        batch: (SOLID, 0, first),
-                        quads,
-                        transform,
-                        light,
-                        colour: WHITE,
-                        texture: cape,
-                        // A cape does not redden.
-                        hurt: false,
-                        glint: Glint::None,
-                        source: 0,
-                    })
-                };
-                if let (Some(mesh), Some(bend)) = (&self.models.cape_mesh, bend) {
-                    self.stats.flexible_capes += 1;
-                    self.stats.cape_curve_degrees =
-                        self.stats.cape_curve_degrees.max(bend.curve_degrees());
-                    for (first, count, strip) in mesh.strips(bend) {
-                        emit(first, count, transform.then_inner(strip));
-                    }
-                } else {
-                    emit(p.first_quad, p.quads, transform);
+            self.add_cape(figure, cape, light, bend);
+        }
+    }
+
+    /// How the Capes module bends the cape of a player `away` (squared) from the camera;
+    /// `None` for the game's stiff one.
+    fn bend_cape(
+        &self,
+        cloth: &mut Option<Box<cape::Cloth>>,
+        e: &EntityRecord,
+        r: &AvatarRecord,
+        figure: &Figure,
+        motion: f32,
+        away: f64,
+    ) -> Option<cape::Bend> {
+        let config = (self.cape_physics)
+            .filter(|_| away < 32.0 * 32.0 && self.models.cape_mesh.is_some())?;
+        // The clock the cape's own angles go by (`Moment::motion`).
+        let time = (f64::from(r.age) + f64::from(motion)) / 20.0;
+        // Fade the deformation over the last eight blocks before switching back to a
+        // single draw.
+        let fade = ((32.0 - away.sqrt()) / 8.0).min(1.0) as f32;
+        let cloth = cloth.get_or_insert_with(Default::default);
+        Some(cloth.advance_player(e, time, figure.cape, config, fade))
+    }
+
+    /// Adds the cape of a player to `self.instances`.
+    fn add_cape(
+        &mut self,
+        figure: &Figure,
+        cape: TextureId,
+        light: u32,
+        bend: Option<&cape::Bend>,
+    ) {
+        self.parts.clear();
+        self.models
+            .draw_quads_by(Model::Cape, &mut self.parts, |name, m| {
+                figure.place_cape(name, m)
+            });
+        let place = figure.cape_transform();
+        for p in &self.parts {
+            let transform = place.then_inner(p.transform);
+            let mut emit = |first, quads, transform| {
+                self.instances.push(Instance {
+                    batch: (SOLID, 0, first),
+                    quads,
+                    transform,
+                    light,
+                    colour: WHITE,
+                    texture: cape,
+                    // A cape does not redden.
+                    hurt: false,
+                    glint: Glint::None,
+                    source: 0,
+                })
+            };
+            if let (Some(mesh), Some(bend)) = (&self.models.cape_mesh, bend) {
+                self.stats.flexible_capes += 1;
+                self.stats.cape_curve_degrees =
+                    self.stats.cape_curve_degrees.max(bend.curve_degrees());
+                for (first, count, strip) in mesh.strips(bend) {
+                    emit(first, count, transform.then_inner(strip));
                 }
+            } else {
+                emit(p.first_quad, p.quads, transform);
             }
         }
     }
@@ -19297,10 +19378,12 @@ mod tests {
         let mut revs = 0;
         let fresh = |r: &AvatarRecord, motion: f32| {
             let (body, y_rot, x_rot, at, speed) = Figure::standing_angles(&e, r, motion, None);
-            Figure::build_standing_unbobbed(&e, r, body, y_rot, x_rot, at, speed).0
+            Figure::build_standing_unbobbed(&e, r, body, y_rot, x_rot, at, speed, None).0
         };
         let mut entry = PlayerCacheEntry::default();
-        settle_pose(&mut entry, &models, &mut revs, &e, &r, false, 1.0, None);
+        settle_pose(
+            &mut entry, &models, &mut revs, &e, &r, false, 1.0, 1.0, None,
+        );
         assert_eq!(entry.pose_rev, 1);
         let first = entry.pose.as_ref().unwrap().local_stand;
         assert!(affine_bits_eq(&first, &fresh(&r, 1.0)));
@@ -19308,11 +19391,313 @@ mod tests {
         r.body_rot = (80.0, 100.0);
         r.head_rot = (80.0, 100.0);
         for (motion, rev) in [(0.25, 2), (0.75, 3), (0.75, 3)] {
-            settle_pose(&mut entry, &models, &mut revs, &e, &r, false, motion, None);
+            settle_pose(
+                &mut entry, &models, &mut revs, &e, &r, false, 1.0, motion, None,
+            );
             let now = entry.pose.as_ref().unwrap().local_stand;
             assert!(affine_bits_eq(&now, &fresh(&r, motion)), "at {motion}");
             assert!(!affine_bits_eq(&now, &first));
             assert_eq!(entry.pose_rev, rev, "a new one only when it moved");
+        }
+    }
+
+    /// The limbs the plan is given for a player, and its cape's place beside them.
+    fn planned(
+        entry: &mut PlayerCacheEntry,
+        models: &ModelSet,
+        revs: &mut u64,
+        (e, r): (&EntityRecord, &AvatarRecord),
+        at: Moment,
+    ) -> ([Affine; 6], Figure) {
+        settle_pose(
+            entry, models, revs, e, r, false, at.partial, at.motion, None,
+        );
+        let here = avatar::position(e, at.motion);
+        let from = std::array::from_fn(|i| (here[i] - at.camera[i]) as f32);
+        let pose = entry.pose.as_ref().unwrap();
+        let stand = add_world_translation(pose.local_stand, from);
+        let (bx, bz) = avatar::Limbs::arm_bob(r.age as f32 + at.partial);
+        let ((sx, cx), (sz, cz)) = (bx.sin_cos(), bz.sin_cos());
+        let bob = (bx, bz, sx, cx, sz, cz);
+        let (right, left) =
+            compute_player_arms(stand, pose, r, pose.arm_rest(models, false), bob, None);
+        let [head, body, right_leg, left_leg] =
+            (pose.non_arm_limbs).map(|limb| add_world_translation(limb, from));
+        let limbs = [head, body, right, left, right_leg, left_leg];
+        (limbs, Figure::of_cape(r, stand, pose.body, here, at.motion))
+    }
+
+    /// The same as [`BlockEntityRenderer::add_player_parts`] has them.
+    fn part_by_part(
+        models: &ModelSet,
+        (e, r): (&EntityRecord, &AvatarRecord),
+        at: Moment,
+        parts: &mut Vec<PartDraw>,
+    ) -> ([Affine; 6], Figure) {
+        let figure = Figure::new_with_cape(e, r, at, true, None);
+        let mut limbs = [None; 7];
+        parts.clear();
+        models.draw_humanoid_cached(
+            Model::Player,
+            figure.transform,
+            parts,
+            &mut limbs,
+            |limb, layer_bit, m| figure.place_fast(limb, layer_bit, 0x7F, m),
+        );
+        (std::array::from_fn(|i| limbs[i + 1].unwrap()), figure)
+    }
+
+    fn cape_place(models: &ModelSet, figure: &Figure, parts: &mut Vec<PartDraw>) -> Affine {
+        parts.clear();
+        models.draw_quads_by(Model::Cape, parts, |name, m| figure.place_cape(name, m));
+        assert_eq!(parts.len(), 1);
+        figure.cape_transform().then_inner(parts[0].transform)
+    }
+
+    /// One in the plan stands, swings its arms and trails its cape as one who is drawn
+    /// part by part, whatever its entry was last posed for.
+    #[test]
+    fn a_player_in_the_plan_moves_as_one_drawn_by_parts() {
+        use crate::block_entity::avatar::tests::{entity, player_model, record};
+        use ruthenium_sim::avatar::{ArmPose, Chest};
+        let models = player_model();
+        assert!(models.player_overlays_direct(false) && models.armour_matches_player(false));
+        let (mut entry, mut revs, mut parts) = (PlayerCacheEntry::default(), 0, Vec::new());
+        let close = |a: Affine, b: Affine, what: &str| {
+            for (a, b) in a.0.as_flattened().iter().zip(b.0.as_flattened()) {
+                assert!((a - b).abs() < 2e-6, "{what}: {a} and {b}");
+            }
+        };
+        let whack = |off_hand, kind| {
+            let duration = 6;
+            Some(Swing {
+                off_hand,
+                kind,
+                duration,
+            })
+        };
+        let swings = [None, whack(false, 1), None, whack(true, 1), whack(false, 2)];
+        let (mut swung, mut stooped) = (0, 0);
+        for n in 0..240 {
+            let (mut e, mut r) = (entity(), record());
+            r.age = 100 + n / 4;
+            e.old_position = [8.0, 64.0, -3.0];
+            e.position = [8.2, 64.1, -3.1];
+            r.cloak = ([7.6, 63.9, -2.8], [7.8, 64.2, -2.9]);
+            // Turning, walking, or neither.
+            if n / 12 % 3 != 0 {
+                r.body_rot = (n as f32, n as f32 + 20.0);
+                r.head_rot = (n as f32 + 10.0, n as f32 + 40.0);
+            }
+            if n % 4 != 0 {
+                r.walk_speed = (0.4, 0.7);
+                r.walk_position = n as f32 * 0.7;
+            }
+            if n / 16 % 3 == 1 {
+                e.pose = ruthenium_sim::entity::pose::CROUCHING;
+                stooped += 1;
+            }
+            if n / 32 % 4 == 3 {
+                e.vehicle = Some(9);
+                r.vehicle_body = Some((5.0, 9.0));
+            }
+            r.chest = [Chest::Bare, Chest::Armour][n as usize / 8 % 2];
+            r.left_handed = n / 40 % 2 == 1;
+            r.right_arm = [ArmPose::Empty, ArmPose::Item, ArmPose::Block][n as usize / 5 % 3];
+            r.swing = swings[n as usize / 7 % 5];
+            r.swing_progress = [(0.1, 0.3), (0.0, 0.5), (0.5, 0.0)][n as usize % 3];
+            swung += i32::from(r.swing.is_some());
+            let at = Moment {
+                partial: (n % 4) as f32 / 4.0,
+                motion: (n % 5) as f32 / 5.0,
+                camera: [3.0, 65.0, 1.0],
+            };
+            let (limbs, cape) = planned(&mut entry, &models, &mut revs, (&e, &r), at);
+            let (want, whole) = part_by_part(&models, (&e, &r), at, &mut parts);
+            for (i, (got, want)) in limbs.into_iter().zip(want).enumerate() {
+                close(got, want, &format!("limb {i} at {n}"));
+            }
+            assert_eq!(cape.cape, whole.cape, "at {n}");
+            let want = cape_place(&models, &whole, &mut parts);
+            close(
+                cape_place(&models, &cape, &mut parts),
+                want,
+                &format!("cape at {n}"),
+            );
+        }
+        assert!(swung > 100 && stooped > 60);
+    }
+
+    /// A player whose skin or armour changed is drawn beside the plan until its key is
+    /// made anew: a plan made in that frame must not have it as well.
+    #[test]
+    fn a_plan_leaves_out_who_is_drawn_beside_it() {
+        use crate::block_entity::avatar::tests::record;
+        let mut r = record();
+        let look = Look {
+            body: TextureId::MISSING,
+            cape: Some(TextureId::MISSING),
+            slim: false,
+            blended: false,
+            visible_layers: 0x7F,
+            opaque_inners: 0,
+        };
+        let key = |worn_rev| PlayerAppearanceKey {
+            body: look.body,
+            slim: look.slim,
+            spectator: false,
+            parts_mask: 0x7F,
+            opaque_inners: 0,
+            hurt: false,
+            worn_rev,
+            held_rev: [0; 2],
+        };
+        let mut entry = PlayerCacheEntry {
+            skin: Some((Arc::clone(&r.skin), 3, look)),
+            worn_rev: 8,
+            ..PlayerCacheEntry::default()
+        };
+        assert!(entry.look_of(&key(8), &r, 3, true).is_some());
+        assert!(entry.look_of(&key(0), &r, 3, false).is_some());
+        // Armour put on, taken off or looked up again; the skins loaded again.
+        assert!(entry.look_of(&key(0), &r, 3, true).is_none());
+        assert!(entry.look_of(&key(8), &r, 3, false).is_none());
+        assert!(entry.look_of(&key(7), &r, 3, true).is_none());
+        assert!(entry.look_of(&key(8), &r, 4, true).is_none());
+        // Another skin, of which nothing is there yet.
+        r.skin = record().skin;
+        assert!(entry.look_of(&key(8), &r, 3, true).is_none());
+        entry.skin = None;
+        assert!(entry.look_of(&key(8), &r, 3, true).is_none());
+    }
+
+    /// The plan stays as it is for a tool that only wore a little, not for one that is
+    /// drawn otherwise.
+    #[test]
+    fn a_worn_tool_is_drawn_as_it_was() {
+        let part = CachedHeldPart {
+            batch: (CUTOUT, 0, 7),
+            quads: 6,
+            local: Affine::IDENTITY,
+            light_flags: 0,
+            colour: WHITE,
+            texture: TextureId::MISSING,
+            glint: Glint::None,
+            source: 1,
+        };
+        let held = |count: i32, parts: Vec<CachedHeldPart>| CachedHeldHand {
+            slot: HeldSlotKey::from_stack(&Stack {
+                item: 5,
+                count,
+                ..Stack::default()
+            }),
+            cast: false,
+            left: false,
+            left_handed: false,
+            glint_active: false,
+            glint_item_ready: false,
+            assets_rev: 0,
+            skins_rev: None,
+            atlases: (None, None),
+            local_time: None,
+            block_animated: 0,
+            plan_local: parts.first().map(|p| p.local),
+            parts,
+        };
+        let old = held(1, vec![part]);
+        assert!(old.draws_as(&held(2, vec![part])));
+        let enchanted = CachedHeldPart {
+            glint: Glint::Item,
+            ..part
+        };
+        let other = CachedHeldPart { source: 2, ..part };
+        let moved = CachedHeldPart {
+            local: Affine::IDENTITY.translate([0.0, 1.0, 0.0]),
+            ..part
+        };
+        for parts in [vec![enchanted], vec![other], vec![moved], vec![part; 2]] {
+            assert!(!old.draws_as(&held(1, parts)));
+        }
+    }
+
+    #[test]
+    #[ignore = "a timing: run it alone in a release build, with --nocapture"]
+    fn time_players_with_capes() {
+        use crate::block_entity::avatar::tests::{entity, player_model, record};
+        let models = player_model();
+        let instance = |batch, quads, transform| Instance {
+            batch,
+            quads,
+            transform,
+            light: 0,
+            colour: WHITE,
+            texture: TextureId::MISSING,
+            hurt: false,
+            glint: Glint::None,
+            source: 0,
+        };
+        for count in [30, 100, 400] {
+            let players: Vec<_> = (0..count)
+                .map(|n| {
+                    let (mut e, mut r) = (entity(), record());
+                    e.position[0] = f64::from(n);
+                    r.body_rot = (n as f32, n as f32 + 20.0);
+                    r.head_rot = r.body_rot;
+                    r.walk_speed = (0.4, 0.7);
+                    (e, r)
+                })
+                .collect();
+            let mut entries: Vec<_> = players
+                .iter()
+                .map(|_| PlayerCacheEntry::default())
+                .collect();
+            let (mut revs, mut frame) = (0, 0);
+            let (mut parts, mut instances) = (Vec::new(), Vec::new());
+            let mut order = DrawOrder::default();
+            let mut median = |beside_plan: bool| {
+                let mut times: Vec<_> = (0..601)
+                    .map(|_| {
+                        frame += 1;
+                        let at = Moment {
+                            partial: (frame % 16) as f32 / 16.0,
+                            motion: (frame % 16) as f32 / 16.0,
+                            camera: [0.0; 3],
+                        };
+                        let from = std::time::Instant::now();
+                        instances.clear();
+                        for ((e, r), entry) in players.iter().zip(&mut entries) {
+                            let figure = if beside_plan {
+                                let (limbs, cape) = planned(entry, &models, &mut revs, (e, r), at);
+                                std::hint::black_box(limbs);
+                                cape
+                            } else {
+                                let (limbs, whole) = part_by_part(&models, (e, r), at, &mut parts);
+                                instances.extend((parts.iter()).map(|p| {
+                                    let batch = (SKIN, u32::from(p.over), p.first_quad);
+                                    instance(batch, p.quads, p.transform)
+                                }));
+                                for piece in 0..4 {
+                                    for p in models.direct_armour_parts(false, piece) {
+                                        let limb = limbs[usize::from(p.cached_limb) - 1];
+                                        let batch = (ARMOUR, piece as u32, p.first_quad);
+                                        instances.push(instance(batch, p.quads, limb));
+                                    }
+                                }
+                                whole
+                            };
+                            let place = cape_place(&models, &figure, &mut parts);
+                            let batch = (SOLID, 0, parts[0].first_quad);
+                            instances.push(instance(batch, parts[0].quads, place));
+                        }
+                        std::hint::black_box(draw_order(&instances, &mut order, false));
+                        from.elapsed()
+                    })
+                    .collect();
+                times.sort_unstable();
+                times[300]
+            };
+            let (before, after) = (median(false), median(true));
+            println!("{count} players with capes: {before:?} part by part, {after:?} in the plan");
         }
     }
 
