@@ -832,6 +832,23 @@ An imitation on Linux had promised the opposite (688 → 1,216 frames a second).
 
 The wait before a frame's start ends in steps of about 0.5 ms on Windows, its timer's, where 0.3 ms are kept for polling. The sleep is now shorter by how late the last ones ended: in the imitation 672 frames a second against 615; on the N100 the frames that started late went from 49 to 44 of a hundred in a world and from 57 to 46 in the menus, between two builds and two evenings.
 
+### NVIDIA on Windows with the panel on the other GPU
+
+On a laptop in Optimus mode the integrated GPU drives the panel, and every frame the NVIDIA GPU presents is copied to it first. RTX 4060 Laptop, driver 621.47, 2560×1600 at 240 Hz, IMMEDIATE, spin, 2026-12-31: the copy engine is 100% busy at 1920×1080 (76% at 960×540, 23% at 480×270) while the 3D engine is at 56 to 69%, and the frames a second stop at about 1,440 windowed and 820 at 2560×1600 whatever the frame costs to draw.
+
+Until then a frame started as soon as its slot was free. Two at once were then in the queue, they came in pairs (0.15 ms and 1.5 ms apart by turns), and each waited there with its input sampled. Now the GPU's timestamps, put on the CPU's clock (`VK_KHR_calibrated_timestamps`), show how long a frame waited for the path, and the next ones start as far apart as the path takes them (`pace.rs`; `--pacing off` gives the old order). It acts only without VSync on a discrete GPU whose frames are submitted before the last one's end, and only while they are held up. One build, 20 s runs in turn:
+
+| Spin | FPS | 1% low | 0.1% low | Start of a frame to the end of its drawing, median |
+|---|---:|---:|---:|---:|
+| 1920×1080, off | 1441 | 445 | 379 | 1.20 ms |
+| 1920×1080, on | 1432 | 757 | 510 | 0.35 ms |
+| 2560×1600 fullscreen, off | 819 | 330 | 242 | 2.38 ms |
+| 2560×1600 fullscreen, on | 816 | 337 | 203 | 0.55 ms |
+
+The first form of it took the path's rate as the mean of the last 16 frames; one slow frame among them then held all after it back, and walk lost 5% of its frames. The median over pairs of frames, moved by at most 1% a frame, loses 0.3 to 1.3%.
+
+More frames in flight are no way out: with three or four slots FPS stayed the same at 960×540 (4,385 and 4,021 against 4,402), and the frames' input was older.
+
 ### Fullscreen on KWin
 
 Measured the same day at 2560×1600 fullscreen (`--fullscreen --any-drawable`, 20 s, the `base` scene unless said): KWin 6.8.4 never hands the window's buffers to the display itself. A watcher of the CRTC's framebuffer (`DRM_IOCTL_MODE_GETCRTC` in a loop) sees only the compositor's own two buffers, with Ruthenium or with Mesa's `eglgears_wayland -fullscreen`; the surface is opaque (XRGB8888, an opaque region over all of it) and the screen was not dimmed. So the compositor's copy stays in fullscreen too, and what the present mode asks for decides how often it is made:

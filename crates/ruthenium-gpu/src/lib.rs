@@ -23,6 +23,7 @@ mod frame_data;
 mod instance;
 mod memory;
 mod occlusion;
+mod pace;
 mod pipeline;
 mod pool;
 mod readback;

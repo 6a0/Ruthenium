@@ -172,6 +172,9 @@ pub struct Options {
     /// `--handover after|<µs>`: how an overlapping frame is handed to the GPU, instead of
     /// what suits the driver (`ruthenium_gpu::Handover`; development).
     pub handover: Option<ruthenium_gpu::Handover>,
+    /// `--pacing on|off`: whether frames start further apart where the display path takes
+    /// fewer than the GPU draws (`FrameLoop::set_pacing`; on unless said).
+    pub pacing: bool,
     /// Benchmarks: draw only the background, no menus (an empty window's cost).
     pub empty_window: bool,
     /// Benchmarks: write a CSV line per frame here at exit.
@@ -424,6 +427,7 @@ impl Options {
             frames_ahead: None,
             overlap: None,
             handover: None,
+            pacing: true,
             empty_window: false,
             frame_log: None,
             slow_frame_ms: None,
@@ -584,6 +588,11 @@ impl Options {
                     "on" => o.overlap = Some(true),
                     "off" => o.overlap = Some(false),
                     v => return Err(format!("--overlap: not on or off: {v}")),
+                },
+                "--pacing" => match value("on or off")?.as_str() {
+                    "on" => o.pacing = true,
+                    "off" => o.pacing = false,
+                    v => return Err(format!("--pacing: not on or off: {v}")),
                 },
                 "--handover" => {
                     let v = value("after, or microseconds before the end")?;
@@ -1967,6 +1976,7 @@ fn run_inner(
     if let Some(handover) = opts.handover {
         renderer.frames_mut().set_handover(handover);
     }
+    renderer.frames_mut().set_pacing(opts.pacing);
 
     let mut sleeper = Sleeper::new();
     let mut deadline = Instant::now();

@@ -7,6 +7,7 @@ use ash::vk;
 use ash::vk::{Handle, TaggedStructure};
 
 use crate::device::{Gpu, PretendSrgb, SwapchainMaintenance};
+use crate::pace::{GpuClock, Pacer};
 use crate::swapchain::{
     DisplayTiming, ModeChange, PresentBackend, PresentBackendChoice, PresentPolicy, Swapchain,
     TIMING_QUEUE_SIZE,
@@ -908,6 +909,11 @@ pub struct FrameLoop {
     /// [`Self::wait_to_start_queued`] past the next frame's end.
     last_gpu_end: (u64, Option<Instant>),
     sleep_late: std::cell::Cell<SleepLate>,
+    /// Whether frames start further apart where the display path holds them up, and what
+    /// that is told by ([`Self::set_pacing`]).
+    pacing: bool,
+    pacer: Pacer,
+    gpu_clock: GpuClock,
     policy: PresentPolicy,
     /// Whether a frame may be shown in the middle of a refresh where the policy is
     /// `NoVSync`: see [`Self::set_tearing`].
@@ -1064,6 +1070,9 @@ impl FrameLoop {
             last_end: (0, 0),
             last_gpu_end: (0, None),
             sleep_late: std::cell::Cell::new(SleepLate::default()),
+            pacing: true,
+            pacer: Pacer::default(),
+            gpu_clock: GpuClock::default(),
             policy,
             tearing: true,
             frames_ahead_hint: 0,
@@ -1291,6 +1300,7 @@ impl FrameLoop {
             self.wait_wall.set(WallWaitEstimator::default());
             self.lead = LeadEstimator::default();
             self.last_gpu_end = (0, None);
+            self.pacer.reset();
             #[cfg(windows)]
             {
                 let ahead = self.image_ring_ahead();
@@ -1388,6 +1398,7 @@ impl FrameLoop {
             self.lead = LeadEstimator::default();
             self.beyond_gpu = WallWaitEstimator::default();
             self.last_gpu_end = (0, None);
+            self.pacer.reset();
             self.released = None;
             if self.min_images.is_none() && old_default != new_default {
                 self.stale = true;
@@ -1410,7 +1421,16 @@ impl FrameLoop {
             self.wait_wall.set(WallWaitEstimator::default());
             self.beyond_gpu = WallWaitEstimator::default();
             self.last_gpu_end = (0, None);
+            self.pacer.reset();
         }
+    }
+
+    /// Whether frames start further apart where the display path takes fewer than the GPU
+    /// draws, so that they don't wait there with their input already sampled (on by default;
+    /// it acts only without VSync, on a discrete GPU, under [`Handover::BeforeEnd`]).
+    pub fn set_pacing(&mut self, on: bool) {
+        self.pacing = on;
+        self.pacer.reset();
     }
 
     pub fn handover(&self) -> Handover {
@@ -1674,7 +1694,10 @@ impl FrameLoop {
         if self.overlap && frames_ahead == 0 && self.policy == PresentPolicy::NoVSync {
             match self.handover {
                 Handover::AfterEnd => self.wait_to_start()?,
-                Handover::BeforeEnd(ahead) => self.wait_to_start_queued(ahead)?,
+                Handover::BeforeEnd(ahead) => {
+                    self.wait_to_start_queued(ahead)?;
+                    self.wait_for_pace();
+                }
             }
             self.anti_lag_input();
             self.released = Some(Instant::now());
@@ -1690,6 +1713,42 @@ impl FrameLoop {
         wait_res?;
         self.anti_lag_input();
         Ok(())
+    }
+
+    /// Whether frames are held apart where the display path takes fewer than the GPU draws
+    /// ([`crate::pace`]): only on a discrete GPU, whose frames may have to reach a panel on
+    /// another one, and where frames are queued behind each other.
+    fn paces(&self) -> bool {
+        self.pacing
+            && self.overlap
+            && self.policy == PresentPolicy::NoVSync
+            && matches!(self.handover, Handover::BeforeEnd(_))
+            && self.gpu.caps().device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+    }
+
+    /// Waits until the display path is expected to take another frame ([`Pacer`]).
+    fn wait_for_pace(&mut self) {
+        if !self.paces() {
+            return;
+        }
+        let mut first = true;
+        while let Some(left) = self
+            .pacer
+            .next_start()
+            .and_then(|at| at.checked_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero())
+        {
+            if self.sleep_before_start(left, std::mem::take(&mut first)) {
+                if self.gpu_spin.is_zero() {
+                    break;
+                }
+                continue;
+            }
+            for _ in 0..64 {
+                std::hint::spin_loop();
+            }
+        }
+        self.pacer.start(Instant::now());
     }
 
     /// With overlapping frames ([`Self::set_overlap`]): waits until the main thread should
@@ -2395,6 +2454,15 @@ impl FrameLoop {
             (gap as f64 * f64::from(caps.timestamp_period_ns)) as u64
         });
         self.last_end = (slot.frame, ticks[1]);
+        if self.paces()
+            && let Some(sub) = slot.submitted
+        {
+            self.gpu_clock.calibrate(&self.gpu);
+            let at = |ticks| self.gpu_clock.at(ticks, caps.timestamp_period_ns);
+            if let (Some(begin), Some(end)) = (at(ticks[0]), at(ticks[1])) {
+                self.pacer.note(slot.frame, sub, begin, end);
+            }
+        }
         if let Some(sub) = slot.submitted {
             let now = Instant::now();
             let est_start = match (self.last_gpu_end, gap_nanos) {
@@ -3184,6 +3252,7 @@ impl FrameLoop {
 
     fn reset_handover_for_backend(&mut self, backend: PresentBackend) {
         self.last_gpu_end = (0, None);
+        self.pacer.reset();
         if self.handover_locked {
             return;
         }
