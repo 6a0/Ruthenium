@@ -3253,7 +3253,8 @@ impl Game {
                     // A new tick: what was drawn until now is the tick before's. (After
                     // skipped ticks or a new level the two do not join.)
                     let (last, epoch) = (self.entities_snapshot_key.0, f.epoch);
-                    if last != w.ticks || self.entities_epoch != epoch {
+                    let new_tick = last != w.ticks || self.entities_epoch != epoch;
+                    if new_tick {
                         self.entities_before = (last.wrapping_add(1) == w.ticks
                             && self.entities_epoch == epoch)
                             .then(|| Arc::clone(&self.entities_snapshot));
@@ -3314,7 +3315,12 @@ impl Game {
                     }
                     find_holders(&mut list);
                     riders_of(p.entity_id, &list, &mut self.entities_riders);
-                    self.entities_snapshot = Arc::new(list);
+                    // Most packets change none of it before the next tick (chat, a sound, a
+                    // move that is walked over the next ticks): what the renderer worked out
+                    // from this list then stays good.
+                    if new_tick || *self.entities_snapshot != list {
+                        self.entities_snapshot = Arc::new(list);
+                    }
                     self.entities_dropped_snapshot = dropped;
                     self.entities_has_outlines_snapshot = has_outlines;
                     self.entities_snapshot_key = ent_key;
@@ -8984,7 +8990,15 @@ mod tests {
         let second = r.frame(50);
         let before = second.entities_before.as_ref().expect("the first tick's");
         assert!(Arc::ptr_eq(before, &first.entities));
-        // Between two ticks: this tick's list is another, the one before stays.
+        // Between two ticks, a packet that changes no entity leaves the list as it is.
+        r.packet(play::Clientbound::SystemChat {
+            content: Tag::String("hello".into()),
+            overlay: false,
+        });
+        let same = r.frame(5);
+        assert_eq!(same.hud.texts.chat.len(), 1);
+        assert!(Arc::ptr_eq(&same.entities, &second.entities));
+        // With others this tick's list is another, the one before stays.
         r.packet(add(901, "minecraft:item_display"));
         r.packet(add(902, "minecraft:text_display"));
         r.packet(play::Clientbound::SetPassengers {
@@ -8996,7 +9010,7 @@ mod tests {
             vehicle: me,
             passengers: vec![901],
         });
-        let between = r.frame(10);
+        let between = r.frame(5);
         assert_eq!((between.ticks, between.entities.len()), (second.ticks, 3));
         assert!(Arc::ptr_eq(
             between.entities_before.as_ref().unwrap(),
