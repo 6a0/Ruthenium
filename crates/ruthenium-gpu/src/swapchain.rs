@@ -323,6 +323,18 @@ pub(crate) fn default_image_count(policy: PresentPolicy, frames_ahead: u64) -> u
     }
 }
 
+/// Most frames DXGI may queue before the frame-latency waitable holds the next one back.
+/// VSync queues `frames_ahead + 1`, at most 2; without VSync, one fewer than the
+/// `buffer_count` backbuffers, at most 2.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn dxgi_max_latency(policy: PresentPolicy, frames_ahead: u64, buffer_count: u32) -> u32 {
+    match policy {
+        PresentPolicy::VSync if frames_ahead == 0 => 1,
+        PresentPolicy::VSync => 2,
+        PresentPolicy::NoVSync => buffer_count.saturating_sub(1).clamp(1, 2),
+    }
+}
+
 /// Computes the swapchain image usage flags: minimal (`COLOR_ATTACHMENT`) by default so
 /// Wayland/PRIME drivers can choose compressed/direct-scanout modifiers, adding
 /// `TRANSFER_SRC` only when screenshots or readbacks are requested and supported.
@@ -904,6 +916,18 @@ mod tests {
         assert_eq!(default_image_count(PresentPolicy::VSync, 1), 3);
         assert_eq!(default_image_count(PresentPolicy::NoVSync, 0), 3);
         assert_eq!(default_image_count(PresentPolicy::NoVSync, 1), 4);
+    }
+
+    #[test]
+    fn dxgi_latency_follows_frames_ahead_under_vsync() {
+        // VRR auto-cap starts and stops within VSync (0 and 1 frames ahead).
+        assert_eq!(dxgi_max_latency(PresentPolicy::VSync, 0, 3), 1);
+        assert_eq!(dxgi_max_latency(PresentPolicy::VSync, 1, 3), 2);
+        assert_eq!(dxgi_max_latency(PresentPolicy::VSync, u64::MAX, 3), 2);
+        // Without VSync only the backbuffers count.
+        assert_eq!(dxgi_max_latency(PresentPolicy::NoVSync, 0, 3), 2);
+        assert_eq!(dxgi_max_latency(PresentPolicy::NoVSync, 1, 3), 2);
+        assert_eq!(dxgi_max_latency(PresentPolicy::NoVSync, 0, 1), 1);
     }
 
     #[test]

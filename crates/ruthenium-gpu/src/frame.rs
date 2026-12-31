@@ -908,7 +908,12 @@ pub struct FrameLoop {
     /// completion so WDDM cross-API semaphore notification lag does not push
     /// [`Self::wait_to_start_queued`] past the next frame's end.
     last_gpu_end: (u64, Option<Instant>),
+    /// How late thread sleeps end ([`Self::sleep_before_start`]).
     sleep_late: std::cell::Cell<SleepLate>,
+    /// How late `vkWaitSemaphores` returns ([`Self::wait_for_gpu_spun`]). Kept apart from
+    /// `sleep_late`: on Mesa that call wakes only at the next scheduler tick, which would
+    /// have [`Self::sleep_before_start`] poll where it can sleep.
+    timeline_late: std::cell::Cell<SleepLate>,
     /// Whether frames start further apart where the display path holds them up, and what
     /// that is told by ([`Self::set_pacing`]).
     pacing: bool,
@@ -1070,6 +1075,7 @@ impl FrameLoop {
             last_end: (0, 0),
             last_gpu_end: (0, None),
             sleep_late: std::cell::Cell::new(SleepLate::default()),
+            timeline_late: std::cell::Cell::new(SleepLate::default()),
             pacing: true,
             pacer: Pacer::default(),
             gpu_clock: GpuClock::default(),
@@ -1303,7 +1309,8 @@ impl FrameLoop {
             self.pacer.reset();
             #[cfg(windows)]
             {
-                let ahead = self.image_ring_ahead();
+                // Not `image_ring_ahead`: overlap needs an image, not a longer queue.
+                let ahead = self.frames_ahead_hint;
                 if let SurfacePresenter::Windows(w) = &mut self.presenter {
                     w.update_policy(policy, ahead);
                     return;
@@ -2017,17 +2024,17 @@ impl FrameLoop {
         if let Some(sub) = submitted
             && let Some(left) = (sub + expected).checked_duration_since(Instant::now())
         {
-            let mut late = self.sleep_late.get();
+            let mut late = self.timeline_late.get();
             let sleep = late.sleep_before_spin(left, self.gpu_spin);
-            self.sleep_late.set(late);
+            self.timeline_late.set(late);
             if let Some(asked) = sleep {
                 let from = Instant::now();
                 let signaled = self.wait_timeline_for(target, asked)?;
                 let slept = from.elapsed();
                 if !signaled || slept > asked {
-                    let mut late = self.sleep_late.get();
+                    let mut late = self.timeline_late.get();
                     late.record(asked, slept);
-                    self.sleep_late.set(late);
+                    self.timeline_late.set(late);
                 }
                 if signaled {
                     record_wall(submitted, false);
@@ -3293,7 +3300,8 @@ impl FrameLoop {
                     self.wait_timeline(self.drawn_frame)?;
                 }
                 let want_readable = self.screenshot_usage;
-                let ahead = self.image_ring_ahead();
+                // As in `wait_for_gpu`, so a resize doesn't change the frame latency.
+                let ahead = self.frames_ahead_hint;
                 let mut resized_existing = false;
                 if let SurfacePresenter::Windows(w) = &mut self.presenter
                     && !w.is_lost()

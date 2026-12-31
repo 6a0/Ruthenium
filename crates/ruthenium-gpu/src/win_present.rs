@@ -78,6 +78,7 @@ use crate::device::Gpu;
 use crate::memory::{MemoryUse, ranked_types};
 use crate::swapchain::{
     COLOR_RANGE, DisplayTiming, PresentBackend, PresentBackendChoice, PresentPolicy,
+    dxgi_max_latency,
 };
 
 /// Buffer count for `IPresentationManager`: 1 on screen, 1 queued for next refresh, 1 being
@@ -1300,7 +1301,8 @@ struct WinDxgi {
     next_slot: usize,
     extent: vk::Extent2D,
     generation: u32,
-    latency_set_for_vsync: Option<bool>,
+    /// The maximum frame latency last set on `swapchain`.
+    max_latency: Option<u32>,
     just_resized: bool,
     d3d: D3d11Core,
 }
@@ -1415,7 +1417,7 @@ impl WinDxgi {
                 height: pixel_size.1,
             },
             generation,
-            latency_set_for_vsync: None,
+            max_latency: None,
             just_resized: true,
             d3d,
         };
@@ -1437,19 +1439,14 @@ impl WinDxgi {
     }
 
     fn configure_latency(&mut self, policy: PresentPolicy, frames_ahead: u64) {
-        let is_vsync = policy == PresentPolicy::VSync;
-        if self.latency_set_for_vsync == Some(is_vsync) {
+        let max_latency = dxgi_max_latency(policy, frames_ahead, self.buffer_count);
+        if self.max_latency == Some(max_latency) {
             return;
         }
-        let max_latency = if is_vsync {
-            (frames_ahead as u32 + 1).clamp(1, 2)
-        } else {
-            self.buffer_count.saturating_sub(1).clamp(1, 2)
-        };
         self.flip.drain();
         // SAFETY: created with `FRAME_LATENCY_WAITABLE_OBJECT`.
         let _ = unsafe { self.swapchain.SetMaximumFrameLatency(max_latency) };
-        self.latency_set_for_vsync = Some(is_vsync);
+        self.max_latency = Some(max_latency);
     }
 
     fn allocate_staging(
