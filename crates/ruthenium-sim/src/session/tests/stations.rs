@@ -624,41 +624,7 @@ fn handheld_open_book_packet_opens_written_and_writable_books_only() {
 #[test]
 fn using_writable_book_opens_edit_screen_and_saving_updates_local_copy_and_sends_packet() {
     use crate::inventory::Hand;
-    let empty_physics = Physics {
-        blocks: Arc::new(Blocks::new(&ruthenium_prepare::exporters::BlockPhysics {
-            shapes: vec![ruthenium_prepare::exporters::ShapeData {
-                coords: [vec![0.0, 1.0], vec![0.0, 1.0], vec![0.0, 1.0]],
-                full: vec![false],
-            }],
-            states: vec![ruthenium_prepare::exporters::StatePhysics {
-                shape: 0,
-                flags: 0,
-                friction: 0.6,
-                speed_factor: 1.0,
-                jump_factor: 1.0,
-                bounce: 0.0,
-                fluid: 0,
-                sturdy: 0,
-                offset: None,
-                outline: 0,
-                interaction_shape: 0,
-                interaction: 0,
-                destroy_time: 0.0,
-                light_dampening: 0,
-                light_emission: 0,
-                light_shape: false,
-                occlusion: [0; 6],
-            }],
-        })),
-        entity_types: Arc::new(EntityTypes::new(&[])),
-        dimension_types: HashMap::new(),
-        items: Arc::new(Items::default()),
-        block_transformers: Arc::default(),
-        enchantments: Arc::default(),
-        biomes: HashMap::new(),
-        registries: Arc::default(),
-    };
-    let mut r = start(Some(empty_physics));
+    let mut r = start(Some(empty_physics()));
     r.game.phase = Phase::Play;
     r.game.name = "Developer".into();
     // Advance one tick so the player enters the world (`Loaded`) and keybinds run.

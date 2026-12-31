@@ -1526,6 +1526,8 @@ impl ScenePublisher {
         if changes.is_empty() {
             return;
         }
+        // (Freed after the lock, which the render thread waits for.)
+        let mut replaced = Vec::new();
         {
             let mut t = self
                 .scene
@@ -1534,14 +1536,15 @@ impl ScenePublisher {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (x, z) in changes.columns() {
-                match level.column(x, z) {
+                replaced.extend(match level.column(x, z) {
                     Some(c) => t.columns.insert((x, z), c.clone()),
                     None => t.columns.remove(&(x, z)),
-                };
+                });
                 self.stats.columns_published += 1;
             }
             t.stamp = level.stamp();
         }
+        drop(replaced);
         self.stats.terrain_publications += 1;
         let mut q = lock(&self.scene.shared.queue);
         if changes.overflowed() {

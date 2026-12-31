@@ -364,7 +364,7 @@ impl Game {
 
     /// The server's command graph changed: dialogs' commands are checked against it.
     pub(super) fn dialog_set_commands(&mut self) {
-        lock(&self.dialogs).commands = Arc::new(self.commands.clone());
+        lock(&self.dialogs).commands = self.commands.clone();
     }
 
     /// Sends a custom click action in the phase the session is in.

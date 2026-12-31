@@ -72,6 +72,22 @@ fn known_recipes_iterate_in_a_java_hash_maps_order() {
 }
 
 #[test]
+fn a_crowded_bucket_grows_a_java_hash_map_only_under_64() {
+    let mut m = JavaIntMap::default();
+    // All in bucket 0 of any table up to 64: the ninth and the tenth double it.
+    for (n, capacity) in [(8, 16), (9, 32), (10, 64), (48, 64), (49, 128), (97, 256)] {
+        for i in m.entries.len() as i32..n {
+            m.put(i * 64, i);
+        }
+        assert_eq!(m.capacity, capacity, "{n} keys");
+    }
+    // Four buckets of 256 hold them, each in the order they went in.
+    let order: Vec<i32> = (0..4).flat_map(|b| (b..97).step_by(4)).collect();
+    let v: Vec<i32> = m.values().into_iter().copied().collect();
+    assert_eq!(v, order);
+}
+
+#[test]
 fn collections_group_recipes_where_the_group_first_comes() {
     let mut book = ClientRecipeBook::default();
     book.add(stick_recipe(1, category::CRAFTING_MISC, Some(7)));

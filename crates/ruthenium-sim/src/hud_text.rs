@@ -35,7 +35,7 @@ use crate::chat_abilities::{ChatAbilities, ChatSource};
 use crate::entity::{PlayerInfos, Teams};
 use crate::item::Stack;
 use crate::item_name::{styled_name, translation};
-use crate::scoreboard::{Scoreboard, Sidebar, ignoring_case};
+use crate::scoreboard::{Scoreboard, Sidebar, ignoring_case, keep};
 
 /// Messages kept (`ChatComponent.MAX_CHAT_HISTORY`).
 const MESSAGES: usize = 100;
@@ -49,6 +49,9 @@ const ACK_AFTER: i32 = 64;
 const OVERLAY_TICKS: i32 = 60;
 /// How many of those, its last, it fades out over.
 const OVERLAY_FADE_TICKS: i32 = 20;
+/// The ages, in ticks, at which a message in the closed chat looks another way than the
+/// tick before (`ChatComponent.getTimeFactor`): whole until 180, gone from 200 on.
+pub const CHAT_FADE: std::ops::RangeInclusive<i32> = 181..=200;
 /// The titles' usual times, in ticks: fading in, staying, fading out.
 const TITLE_TIMES: [i32; 3] = [10, 70, 20];
 /// Players the list shows at most.
@@ -309,6 +312,22 @@ pub struct PlayerList {
     pub scores: ListScores,
     /// The players' faces show.
     pub faces: bool,
+}
+
+impl PlayerList {
+    /// Keeps the names, scores and skins of `old` that are the same (see [`keep`]).
+    fn keep_texts(&mut self, old: &PlayerList) {
+        for p in &mut self.players {
+            let Some(old) = old.players.iter().find(|o| o.id == p.id) else {
+                continue;
+            };
+            keep(&mut p.name, [&old.name]);
+            keep(&mut p.skin, [&old.skin]);
+            if let (Some((_, new)), Some((_, old))) = (&mut p.score, &old.score) {
+                keep(new, [old]);
+            }
+        }
+    }
 }
 
 /// A frame's texts.
@@ -616,7 +635,7 @@ impl HudTextState {
     }
 
     /// Same as [`Self::tick`], returning whether any HUD-visible text state changed or
-    /// is actively fading (overlay, title/subtitle, pending deletions, or recent chat).
+    /// is actively fading (overlay, title/subtitle, pending deletions, or chat).
     pub fn tick_with_changed(&mut self, ticks: i32) -> bool {
         let mut changed = false;
         if let Some(overlay) = &mut self.overlay {
@@ -655,16 +674,11 @@ impl HudTextState {
                 }
             }
         }
-        // Closed chat fades messages over 200 ticks (`ChatComponent.getTimeFactor`).
-        if !changed
-            && self
+        changed
+            || self
                 .chat
                 .iter()
-                .any(|m| (0..=205).contains(&ticks.wrapping_sub(m.added)))
-        {
-            changed = true;
-        }
-        changed
+                .any(|m| CHAT_FADE.contains(&ticks.wrapping_sub(m.added)))
     }
 
     /// The selected item is now this one.
@@ -1186,14 +1200,23 @@ impl HudTextState {
 
     /// `handleTabListCustomisation`: an empty text is none.
     pub fn set_tab_list(&mut self, header: Tag, footer: Tag) {
-        let some = |t: Tag| {
+        let set = |was: &mut Option<Arc<Tag>>, t: Tag| {
             // (A translation is taken not to be empty.)
             let empty = StyledText::from_nbt_in(&t, &()).is_empty();
-            (!empty).then(|| Arc::new(t))
+            let new = (!empty).then(|| Arc::new(t));
+            let changed = *was != new;
+            if changed {
+                *was = new;
+            }
+            changed
         };
-        self.header = some(header);
-        self.footer = some(footer);
-        self.players = None;
+        let changed = [set(&mut self.header, header), set(&mut self.footer, footer)];
+        if changed != [false; 2]
+            && let Some((of, _)) = &mut self.players
+        {
+            // Of no revision there is: the list is made again.
+            *of = [u64::MAX; 3];
+        }
     }
 
     /// The connection goes back to configuration (`clearClientLevel`): the chat stays,
@@ -1254,21 +1277,56 @@ impl HudTextState {
         out.chat_queue = self.delayed.len();
         out.chat_abilities = self.abilities;
         out.bosses.clone_from(&self.bosses);
+        self.refresh_lists(own_name, wanted, faces, players, teams, scores);
+        out.sidebar = self.sidebar.as_ref().and_then(|(_, s)| s.clone());
+        out.players = (self.players.as_ref())
+            .filter(|_| wanted)
+            .map(|(_, p)| p.clone());
+    }
+
+    /// Makes the sidebar, and the player list when it is `wanted`, again if what they are
+    /// made of changed. Returns whether either shows something else than before.
+    pub fn refresh_lists(
+        &mut self,
+        own_name: &str,
+        wanted: bool,
+        faces: bool,
+        players: &PlayerInfos,
+        teams: &Teams,
+        scores: &Scoreboard,
+    ) -> bool {
+        let mut changed = false;
         let of = [scores.rev(), teams.rev()];
         if self.sidebar.as_ref().is_none_or(|(was, _)| *was != of) {
-            let sidebar = scores.sidebar(own_name, teams).map(Arc::new);
+            let old = self.sidebar.take().and_then(|(_, s)| s);
+            let mut new = scores.sidebar(own_name, teams);
+            let sidebar = if new.as_ref() == old.as_deref() {
+                old
+            } else {
+                changed = true;
+                if let (Some(new), Some(old)) = (&mut new, &old) {
+                    new.keep_texts(old);
+                }
+                new.map(Arc::new)
+            };
             self.sidebar = Some((of, sidebar));
         }
-        out.sidebar = self.sidebar.as_ref().and_then(|(_, s)| s.clone());
-        out.players = None;
-        if wanted {
-            let of = [players.rev(), scores.rev(), teams.rev()];
-            if self.players.as_ref().is_none_or(|(was, _)| *was != of) {
-                let list = self.player_list(faces, players, teams, scores);
-                self.players = Some((of, Arc::new(list)));
-            }
-            out.players = self.players.as_ref().map(|(_, p)| p.clone());
+        let of = [players.rev(), scores.rev(), teams.rev()];
+        if wanted && self.players.as_ref().is_none_or(|(was, _)| *was != of) {
+            let mut new = self.player_list(faces, players, teams, scores);
+            let list = match self.players.take() {
+                Some((_, old)) if *old == new => old,
+                old => {
+                    changed = true;
+                    if let Some((_, old)) = &old {
+                        new.keep_texts(old);
+                    }
+                    Arc::new(new)
+                }
+            };
+            self.players = Some((of, list));
         }
+        changed
     }
 
     /// The chat as it shows (`refreshTrimmedMessages` with the visible messages' filter):
@@ -2353,6 +2411,108 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &fill(&mut s, &scores)));
         scores.set_score("Kai", "o", 1, None, None);
         assert_eq!(fill(&mut s, &scores).lines.len(), 1);
+    }
+
+    #[test]
+    fn what_stays_the_same_in_the_sidebar_keeps_its_arcs() {
+        let (players, teams) = (PlayerInfos::default(), Teams::default());
+        let mut scores = Scoreboard::default();
+        scores.set_objective("o", 0, Some(text("O")), false, None);
+        scores.set_display(play::DISPLAY_SLOT_SIDEBAR, "o");
+        for (owner, score) in [("a", 3), ("b", 2), ("c", 1)] {
+            scores.set_score(owner, "o", score, None, None);
+        }
+        let mut s = HudTextState::default();
+        let refresh = |s: &mut HudTextState, scores: &Scoreboard| {
+            let changed = s.refresh_lists("Kai", false, false, &players, &teams, scores);
+            (changed, s.sidebar.clone().unwrap().1.unwrap())
+        };
+        let (changed, first) = refresh(&mut s, &scores);
+        assert!(changed);
+        // The lowest goes to the top: the others' names and scores move down with it.
+        scores.set_score("c", "o", 5, None, None);
+        let (changed, second) = refresh(&mut s, &scores);
+        assert!(changed && Arc::ptr_eq(&second.title, &first.title));
+        assert_eq!(
+            *second.lines[0].1,
+            *scores.sidebar("Kai", &teams).unwrap().lines[0].1
+        );
+        for (new, old) in [(0, 2), (1, 0), (2, 1)] {
+            let (new, old) = (&second.lines[new], &first.lines[old]);
+            assert!(Arc::ptr_eq(&new.0, &old.0));
+            assert_eq!(Arc::ptr_eq(&new.1, &old.1), *new.0 != text("c"));
+        }
+        // The same score again, and one that does not show, change nothing.
+        scores.set_score("c", "o", 5, None, None);
+        scores.set_objective("other", 0, Some(text("Other")), false, None);
+        scores.set_score("c", "other", 9, None, None);
+        let (changed, third) = refresh(&mut s, &scores);
+        assert!(!changed && Arc::ptr_eq(&third, &second));
+    }
+
+    #[test]
+    fn what_stays_the_same_in_the_player_list_keeps_its_arcs() {
+        let (teams, mut scores) = (Teams::default(), Scoreboard::default());
+        scores.set_objective("o", 0, Some(text("")), false, None);
+        scores.set_display(play::DISPLAY_SLOT_LIST, "o");
+        scores.set_score("Ann", "o", 1, None, None);
+        scores.set_score("Bob", "o", 1, None, None);
+        let entry = |uuid, name: &str| play::PlayerInfoEntry {
+            uuid,
+            name: Some(name.into()),
+            listed: Some(true),
+            ..Default::default()
+        };
+        let mut players = PlayerInfos::default();
+        players.update(play::PLAYER_INFO_ADD, &[entry(1, "Ann"), entry(2, "Bob")]);
+        let mut s = HudTextState::default();
+        let refresh = |s: &mut HudTextState, players: &PlayerInfos, scores: &Scoreboard| {
+            let changed = s.refresh_lists("Kai", true, true, players, &teams, scores);
+            (changed, s.players.clone().unwrap().1)
+        };
+        let same = |new: &ListedPlayer, old: &ListedPlayer| {
+            let score = |p: &ListedPlayer| p.score.clone().unwrap().1;
+            [
+                Arc::ptr_eq(&new.name, &old.name),
+                Arc::ptr_eq(&new.skin, &old.skin),
+                Arc::ptr_eq(&score(new), &score(old)),
+            ]
+        };
+        let (_, first) = refresh(&mut s, &players, &scores);
+        // One before them, one with another score, and one whose latency is another.
+        players.update(play::PLAYER_INFO_ADD, &[entry(3, "Aaa")]);
+        scores.set_score("Bob", "o", 2, None, None);
+        let ping = play::PlayerInfoEntry {
+            uuid: 1,
+            latency: Some(80),
+            ..Default::default()
+        };
+        players.update(0, std::slice::from_ref(&ping));
+        let (changed, second) = refresh(&mut s, &players, &scores);
+        assert!(changed);
+        assert_eq!(second.players[1].latency, 80);
+        assert_eq!(same(&second.players[1], &first.players[0]), [true; 3]);
+        assert_eq!(
+            same(&second.players[2], &first.players[1]),
+            [true, true, false]
+        );
+        // The same said again.
+        players.update(0, &[ping]);
+        let (changed, again) = refresh(&mut s, &players, &scores);
+        assert!(!changed && Arc::ptr_eq(&again, &second));
+        // Another header leaves the rest; the same one is no change.
+        s.set_tab_list(text("Top"), text("End"));
+        let (changed, headed) = refresh(&mut s, &players, &scores);
+        assert!(changed);
+        assert_eq!(same(&headed.players[1], &second.players[1]), [true; 3]);
+        s.set_tab_list(text("Top"), text("Other"));
+        let (changed, footed) = refresh(&mut s, &players, &scores);
+        assert!(changed && footed.footer.as_deref() == Some(&text("Other")));
+        let header = |l: &PlayerList| l.header.clone().unwrap();
+        assert!(Arc::ptr_eq(&header(&footed), &header(&headed)));
+        s.set_tab_list(text("Top"), text("Other"));
+        let (changed, last) = refresh(&mut s, &players, &scores);
+        assert!(!changed && Arc::ptr_eq(&last, &footed));
     }
 
     #[test]

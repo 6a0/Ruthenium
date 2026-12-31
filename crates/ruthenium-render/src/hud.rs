@@ -2977,7 +2977,7 @@ impl Hud {
         let hud_tick_dependent = (frame.hud.survival
             && (self.health.is_blinking(frame.hud.ticks)
                 || frame.hud.health.ceil() as i32 + frame.hud.absorption.ceil() as i32 <= 4
-                || !frame.hud.effects.is_empty()
+                || frame.hud.effects.iter().any(|e| e.animates(true))
                 || frame.hud.saturation <= 0.0
                 || frame.hud.eye_in_water
                 || frame.hud.air < frame.hud.max_air))
@@ -2985,7 +2985,7 @@ impl Hud {
             || frame.hud.texts.players.is_some()
             || frame.hud.texts.chat.iter().take(20).any(|m| {
                 let age = frame.hud.ticks.wrapping_sub(m.added);
-                (170..=210).contains(&age)
+                ruthenium_sim::hud_text::CHAT_FADE.contains(&age)
             });
         let candidate_key = HudCacheKey {
             epoch: frame.epoch,

@@ -1132,7 +1132,13 @@ impl LightEngine {
                         let Some(a) = arrays.next() else {
                             return;
                         };
-                        LightPlane::Dense(a.clone())
+                        // (Full light, which open sky has, needs no array. Zeros keep
+                        // theirs: [`Layer::set_lit`] fills a layer that is `Dark`.)
+                        if **a == [0xFF; LIGHT_BYTES] {
+                            LightPlane::Full
+                        } else {
+                            LightPlane::Dense(a.clone())
+                        }
                     } else if LightData::bit(empty, i) {
                         LightPlane::Dark
                     } else {
@@ -1559,12 +1565,14 @@ mod tests {
             .unwrap();
         level.run_light_updates();
         let c = level.column(0, 0).unwrap().clone();
-        // The very arrays the packet had.
+        // The very arrays the packet had, but for one of full light. One of zeros is not
+        // taken for a dark layer, which turning the light on would fill.
         assert!(
             c.light()[2]
-                .sky
-                .shares(&LightPlane::Dense(sent.sky[0].clone()))
+                .block
+                .shares(&LightPlane::Dense(sent.block[0].clone()))
         );
+        assert!(matches!(c.light()[2].sky, LightPlane::Full));
         assert!(matches!(c.light()[1].sky, LightPlane::Dark));
         assert_eq!(level.sky_light(8, 0, 8), 15);
         level.set_block(8, 0, 8, TORCH);
