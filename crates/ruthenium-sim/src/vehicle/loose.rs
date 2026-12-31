@@ -404,6 +404,7 @@ mod tests {
             ),
             data(3, "minecraft:experience_orb", "ExperienceOrb", (0.5, 0.5)),
             data(4, "minecraft:fishing_bobber", "FishingHook", (0.25, 0.25)),
+            data(5, "minecraft:player", "Player", (0.6, 1.8)),
         ])
     }
 
@@ -473,6 +474,10 @@ mod tests {
     }
 
     fn tick(e: &mut Entities, level: &Level, blocks: &Blocks) {
+        tick_among(e, level, blocks, &PlayerInfos::default());
+    }
+
+    fn tick_among(e: &mut Entities, level: &Level, blocks: &Blocks, players: &PlayerInfos) {
         let tags = BlockTags::new();
         let env = Env {
             level,
@@ -481,11 +486,10 @@ mod tests {
             colliders: &[],
             others: None,
         };
-        let players = PlayerInfos::default();
         let cx = TickContext {
             env: &env,
             teams: &Teams::default(),
-            players: &players,
+            players,
             local: Local {
                 name: "Developer",
                 spectator: false,
@@ -695,5 +699,80 @@ mod tests {
         let far = e.get(8).unwrap();
         assert_eq!(far.position[0], 19.5, "far orb must not drift horizontally");
         assert!(far.position[1] < -59.0, "far orb still falls under gravity");
+    }
+
+    /// The other players as they are in each tick: one that came, moved, died, left or
+    /// became a spectator counts from the next tick on, for every orb.
+    #[test]
+    fn orbs_follow_the_players_there_are_now() {
+        const ORB: i32 = 3;
+        const REMOTE_PLAYER: i32 = 5;
+        let (level, blocks) = world();
+        let mut e = entities();
+        let mut players = PlayerInfos::default();
+        let mut set_mode = |id: i32, game_mode: i32| {
+            players.update(
+                play::PLAYER_INFO_ADD,
+                &[play::PlayerInfoEntry {
+                    uuid: 1000 + id as u128,
+                    name: Some(format!("player{id}")),
+                    game_mode: Some(game_mode),
+                    ..Default::default()
+                }],
+            );
+            players.clone()
+        };
+        let come = |e: &mut Entities, players: &PlayerInfos, id: i32, position: [f64; 3]| {
+            let p = play::AddEntity {
+                entity_id: id,
+                uuid: 1000 + id as u128,
+                entity_type: REMOTE_PLAYER,
+                position,
+                movement: [0.0; 3],
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            };
+            e.add(&p, &types(), players);
+        };
+        // Out of the local player's reach; two orbs beside each other.
+        for id in [10, 11] {
+            add(&mut e, id, ORB, [8.5, -20.0, 8.5], [0.0; 3]);
+            e.get_mut(id).unwrap().no_gravity = true;
+        }
+        let follow = |e: &mut Entities, players: &PlayerInfos| {
+            // They stay where they are: only whom they follow is looked at.
+            for id in [10, 11] {
+                e.get_mut(id).unwrap().set_pos([8.5, -20.0, 8.5]);
+                e.get_mut(id).unwrap().delta = [0.0; 3];
+            }
+            tick_among(e, &level, &blocks, players);
+            let [a, b] = [10, 11].map(|id| e.get(id).unwrap().body().orb_following);
+            assert_eq!(a, b);
+            a
+        };
+        // The first tick does nothing, and there is no one.
+        let now = PlayerInfos::default();
+        assert_eq!(follow(&mut e, &now), None);
+        assert_eq!(follow(&mut e, &now), None);
+        let [_, _, now] = [20, 21, 22].map(|id| set_mode(id, 0));
+        come(&mut e, &now, 20, [4.5, -20.0, 8.5]);
+        come(&mut e, &now, 21, [10.5, -20.0, 8.5]);
+        assert_eq!(follow(&mut e, &now), Some(21));
+        // Another comes nearer: the one followed is kept while it is in reach.
+        come(&mut e, &now, 22, [8.5, -20.0, 9.5]);
+        assert_eq!(follow(&mut e, &now), Some(21));
+        e.get_mut(21).unwrap().health = 0.0;
+        assert_eq!(follow(&mut e, &now), Some(22));
+        let now = set_mode(22, play::SPECTATOR);
+        assert_eq!(follow(&mut e, &now), Some(20));
+        e.remove(20);
+        assert_eq!(follow(&mut e, &now), None);
+        // The same id again, in reach and out of it.
+        come(&mut e, &now, 20, [8.5, -20.0, 4.5]);
+        assert_eq!(follow(&mut e, &now), Some(20));
+        e.get_mut(20).unwrap().set_pos([8.5, -40.0, 4.5]);
+        assert_eq!(follow(&mut e, &now), None);
     }
 }

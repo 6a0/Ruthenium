@@ -58,6 +58,7 @@ pub mod fluid;
 pub mod fov;
 pub mod game_mode_switcher;
 pub mod handoff;
+mod hash;
 pub mod hits;
 pub mod hud;
 pub mod hud_text;
