@@ -588,9 +588,9 @@ impl ToastManager {
             .collect()
     }
 
-    /// `extractRenderState`: each toast in its own layer over whatever `layers` holds
-    /// already (drawn last, `Gui.extractRenderState`), on a screen `size` large. The
-    /// caller leaves it out while the HUD is hidden.
+    /// `extractRenderState`: the toasts in a layer over whatever `layers` holds already
+    /// (drawn last, `Gui.extractRenderState`), on a screen `size` large. The caller
+    /// leaves it out while the HUD is hidden.
     pub fn draw(&mut self, layers: &mut DialogLayers, cx: &ToastDrawContext<'_>, size: [i32; 2]) {
         let drawn = |t: &&Instance| !t.finished && !matches!(t.toast, Toast::System { .. });
         if !self.visible.iter().any(|t| drawn(&t)) {
@@ -603,15 +603,18 @@ impl ToastManager {
         }
         let width = layers.size[0];
         let sprites = &cx.sprites.advancement;
+        // One layer for them all, as their places never overlap (each layer with items
+        // clears the depth); only after words taller than their toast comes another.
+        let mut new_layer = true;
         for t in self.visible.iter().filter(drawn) {
             let (x, y) = (
                 toast_x(width, t.visible_portion),
                 t.slot as i32 * TOAST_HEIGHT,
             );
-            let (layout, stacks) = {
+            if std::mem::take(&mut new_layer) {
                 layers.layer(None);
-                layers.current_and_stacks()
-            };
+            }
+            let (layout, stacks) = layers.current_and_stacks();
             let item = |stacks: &mut Vec<Stack>, stack: &Stack, ix: i32, iy: i32, squeeze| {
                 if stack.is_empty() {
                     return None;
@@ -671,7 +674,9 @@ impl ToastManager {
                         );
                     } else {
                         let alpha = alpha_of((shown - 1500) as f32 / 300.0, 252.0);
-                        let mut ly = TOAST_HEIGHT / 2 - lines.len() as i32 * 9 / 2;
+                        let text_height = lines.len() as i32 * 9;
+                        new_layer = text_height > TOAST_HEIGHT;
+                        let mut ly = TOAST_HEIGHT / 2 - text_height / 2;
                         for line in lines.iter() {
                             layout.styled(
                                 line,
@@ -736,7 +741,12 @@ fn toast_x(width: i32, portion: f32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use ruthenium_assets::font::Glyph;
+    use ruthenium_assets::meta::GuiScaling;
+
     use super::*;
+    use crate::draw::SpriteInfo;
+    use crate::hud::dialog::DialogLayer;
 
     fn display(frame: AdvancementType) -> Arc<Display> {
         Arc::new(Display {
@@ -789,6 +799,59 @@ mod tests {
         m.update(600, 2.0);
         assert_eq!(m.update(10_599, 2.0), []);
         assert_eq!(m.update(10_600, 2.0), [ToastSound::Out]);
+    }
+
+    /// Toasts are drawn in one layer, over what is there already; only over words taller
+    /// than their toast do the ones after it lie in a layer of their own.
+    #[test]
+    fn toasts_share_a_layer_unless_words_go_past_their_toast() {
+        let sprites = HudSprites::with(7, |_| SpriteInfo {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            width: 16,
+            height: 16,
+            scaling: GuiScaling::Stretch,
+        });
+        let font = Font::of_glyphs(('a'..='z').map(|c| (c, Glyph::MISSING)));
+        let cx = ToastDrawContext {
+            sprites: &sprites,
+            font: &font,
+            lang: &(),
+        };
+        let icon = |item| Stack {
+            item,
+            count: 1,
+            ..Stack::empty()
+        };
+        let mut layers = DialogLayers::default();
+        // Each layer the toasts drew: where its icons are.
+        let mut drawn = |lines: usize, at: i64| {
+            let mut m = ToastManager::default();
+            m.add_advancement(Arc::new(Display {
+                title: Arc::new(Tag::String("a".repeat(20 * lines))),
+                icon: icon(1),
+                ..(*display(AdvancementType::Task)).clone()
+            }));
+            m.add_recipe(icon(2), icon(3));
+            m.add_advancement(Arc::new(Display {
+                icon: icon(4),
+                ..(*display(AdvancementType::Goal)).clone()
+            }));
+            for now in [0, 0, 600, 600 + at] {
+                m.update(now, 1.0);
+            }
+            layers.begin();
+            layers.layer(None);
+            m.draw(&mut layers, &cx, [400, 300]);
+            assert_eq!(layers.stacks.len(), 4);
+            let toasts = &layers.layers()[1..];
+            let icons = |l: &DialogLayer| l.layout.items.iter().map(|i| i.y).collect();
+            toasts.iter().map(icons).collect::<Vec<Vec<i32>>>()
+        };
+        assert_eq!(drawn(1, 0), [[8, 29, 40, 72]]);
+        assert_eq!(drawn(3, 2000), [[8, 29, 40, 72]]);
+        // (Its kind shows first, one line.)
+        assert_eq!(drawn(4, 0), [[8, 29, 40, 72]]);
+        assert_eq!(drawn(4, 2000), [vec![8], vec![29, 40, 72]]);
     }
 
     /// Five slots, first free first; one visibility sound an update; a challenge's sound

@@ -85,6 +85,7 @@ use ruthenium_sim::hud_text::{
     CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, ListedPlayer, Overlay, Title,
 };
 
+use super::advancements::progress_tag;
 use super::{
     BLACK, ChatHits, ChatInput, ChatPart, ChatPose, ChatShown, ChatStamps, ChatTip, ChatTooltip,
     EditShown, Heart, HitLine, HudLayout, HudSprites, HudView, ListPing, SuggestDraw, WHITE,
@@ -152,8 +153,12 @@ const CHAT_ICON: i32 = 9 + 4 + 2;
 /// What the Chat module adds to a message (its stamp, how many times it came) is in
 /// `ChatFormatting.GRAY`.
 const CHAT_NOTE: u32 = 0xAA_AAAA;
-/// What was laid out is forgotten after this many frames without it.
-const KEPT_FRAMES: u64 = 256;
+/// What was laid out is forgotten after this many frames without it. One frame frees so
+/// many texts at most (a long chat's all go at once), or this share of those kept if that
+/// is more, as new ones may come faster.
+const KEPT_FRAMES: u64 = 16;
+const FORGOTTEN_A_FRAME: usize = 64;
+const FORGOTTEN_SHARE: usize = 16;
 const LIST_GROUND: u32 = 0x8000_0000;
 const LIST_SLOT: u32 = 0x20FF_FFFF;
 const LIST_SPECTATOR: u32 = 0x90FF_FFFF;
@@ -348,12 +353,19 @@ pub struct HudMemory {
     /// the restricted line for how wide the chat is.
     queue_line: Option<(usize, Arc<Tag>)>,
     restricted_line: Option<(i32, Arc<Tag>)>,
+    /// The last two `advancements.progress` lines and their numbers: a hovered
+    /// advancement's box is sized for one and shows the other.
+    progress_lines: [Option<([i32; 2], Arc<Tag>)>; 2],
+    /// The suggestions' list last drawn, held so that no other is where it is, and how
+    /// wide its widest is.
+    widest: Option<(Arc<[String]>, i32)>,
 }
 
 impl HudMemory {
     /// Lets go of every line laid out (what they say changed: the key bindings).
     pub fn forget_lines(&mut self) {
         self.lines.clear();
+        self.widest = None;
     }
 
     /// Nick Hider's swap of the player's name, or none: the lines are laid out again
@@ -370,7 +382,6 @@ impl HudMemory {
         self.nick.as_ref()
     }
 
-    /// A frame begins: what has not been asked for in a while is let go of.
     /// The chat's pending line (`ChatComponent`'s `chat.queue`, in `QUEUE_EXPAND_TEXT_STYLE`):
     /// how many messages Chat Delay holds back; a click shows the next, and the pointer
     /// over it says so.
@@ -429,12 +440,42 @@ impl HudMemory {
         line
     }
 
+    /// `advancements.progress` of two numbers.
+    pub(super) fn progress_line(&mut self, a: i32, b: i32) -> Arc<Tag> {
+        let mut kept = self.progress_lines.iter().flatten();
+        if let Some((_, line)) = kept.find(|(n, _)| *n == [a, b]) {
+            return line.clone();
+        }
+        let line = progress_tag(a, b);
+        self.progress_lines.swap(0, 1);
+        self.progress_lines[0] = Some(([a, b], line.clone()));
+        line
+    }
+
+    /// How wide the widest of a suggestions' list is: measured once a list, which can be
+    /// every item there is.
+    fn widest(&mut self, texts: &Arc<[String]>, font: &Font) -> i32 {
+        if let Some((of, width)) = &self.widest
+            && Arc::ptr_eq(of, texts)
+        {
+            return *width;
+        }
+        let widths = texts.iter().map(|t| text_width(font, t));
+        let width = widths.max().unwrap_or(0);
+        self.widest = Some((texts.clone(), width));
+        width
+    }
+
+    /// A frame begins: what has not been asked for in a while is let go of.
     pub(super) fn begin(&mut self) {
         self.frame += 1;
-        if self.frame.is_multiple_of(KEPT_FRAMES) {
-            let frame = self.frame;
-            self.lines.retain(|_, k| frame - k.used < KEPT_FRAMES);
-        }
+        let frame = self.frame;
+        let mut left = FORGOTTEN_A_FRAME.max(self.lines.len() / FORGOTTEN_SHARE);
+        self.lines.retain(|_, k| {
+            let goes = left > 0 && frame - k.used >= KEPT_FRAMES;
+            left -= usize::from(goes);
+            !goes
+        });
     }
 
     /// Where the edit box shows `value` from with the caret at `caret`
@@ -2032,12 +2073,7 @@ impl HudLayout {
         // `Mth.clamp` of ints.
         let clamp = |x: i32, lo: i32, hi: i32| if x < lo { lo } else { x.min(hi) };
         if let Some(l) = &suggest.list {
-            let widest = l
-                .texts
-                .iter()
-                .map(|t| text_width(font, t))
-                .max()
-                .unwrap_or(0);
+            let widest = memory.widest(&l.texts, font);
             let shown = l.texts.len().min(place.lines);
             let (rw, rh) = (widest + 1, shown as i32 * SUGGEST_LINE);
             let border = i32::from(place.bordered);
@@ -2566,6 +2602,55 @@ mod tests {
         assert_eq!(m.lines.len(), 1);
     }
 
+    /// No frame lets go of very many texts, and however many come with each frame, those
+    /// kept stay few.
+    #[test]
+    fn old_lines_go_a_few_a_frame_and_as_fast_as_new_ones_come() {
+        let (f, mut m) = (font(), HudMemory::default());
+        let lay = |m: &mut HudMemory, n: usize| {
+            for _ in 0..n {
+                m.lines(&text("a"), Wrap::Single, &f, &());
+            }
+        };
+        // A long chat closes: all of it was last asked for in one frame.
+        lay(&mut m, 500);
+        let shown = text("b");
+        let first = m.lines(&shown, Wrap::Single, &f, &());
+        let mut before = m.lines.len();
+        for _ in 0..KEPT_FRAMES + 8 {
+            m.begin();
+            assert!(before - m.lines.len() <= FORGOTTEN_A_FRAME);
+            before = m.lines.len();
+            assert!(Arc::ptr_eq(&first, &m.lines(&shown, Wrap::Single, &f, &())));
+        }
+        assert_eq!(m.lines.len(), 1);
+        // More new ones come each frame than the few that always may go.
+        let each = 3 * FORGOTTEN_A_FRAME;
+        for _ in 0..200 {
+            m.begin();
+            lay(&mut m, each);
+        }
+        let most = each * (KEPT_FRAMES as usize + FORGOTTEN_SHARE + 1);
+        assert!(m.lines.len() <= most, "{} kept", m.lines.len());
+    }
+
+    #[test]
+    fn an_advancements_progress_is_made_again_only_for_other_numbers() {
+        let mut m = HudMemory::default();
+        let (all, some) = (m.progress_line(5, 5), m.progress_line(2, 5));
+        for _ in 0..3 {
+            assert!(Arc::ptr_eq(&all, &m.progress_line(5, 5)));
+            assert!(Arc::ptr_eq(&some, &m.progress_line(2, 5)));
+        }
+        // Progress comes while the box shows: its new numbers at once, both kept again.
+        let more = m.progress_line(3, 5);
+        assert_eq!(*more, *progress_tag(3, 5));
+        let all = m.progress_line(5, 5);
+        assert_eq!(*all, *progress_tag(5, 5));
+        assert!(Arc::ptr_eq(&more, &m.progress_line(3, 5)));
+        assert!(Arc::ptr_eq(&all, &m.progress_line(5, 5)));
+    }
+
     #[test]
     fn nick_hider_swaps_the_name_in_what_is_laid_out_and_lays_it_out_again() {
         use ruthenium_protocol::text::nick::NickSwap;
@@ -2757,7 +2842,7 @@ mod tests {
             suggestion: Some("ck".into()),
             suggest: SuggestDraw {
                 list: Some(SuggestListDraw {
-                    texts: vec!["tick".into(), "time".into(), "title".into()],
+                    texts: ["tick", "time", "title"].map(String::from).into(),
                     offset: 0,
                     current: 1,
                     range_start: 1,
@@ -2785,7 +2870,7 @@ mod tests {
         // The grey rest after the caret at the end, one to the left of it.
         assert!(texts.contains(&("ck".into(), [22, 228], 1, SUGGEST_GHOST)));
         // Twelve, scrolled: the dotted edges above and below, the lines from the offset.
-        let all: Vec<String> = (0..12).map(|i| format!("s{i}")).collect();
+        let all = (0..12).map(|i| format!("s{i}")).collect();
         input.suggest.list = Some(SuggestListDraw {
             texts: all,
             offset: 1,
@@ -2807,13 +2892,43 @@ mod tests {
         input.text = format!("/{}", "x".repeat(68));
         input.caret = input.text.len();
         input.suggest.list = Some(SuggestListDraw {
-            texts: vec!["abcdefghij".into()],
+            texts: ["abcdefghij".into()].into(),
             range_start: input.text.len(),
             ..SuggestListDraw::default()
         });
         let l = lay_typing(&hud, &input, &mut HudMemory::default());
         let [x, ..] = l.layout.chat_shown.as_ref().unwrap().suggest_list.unwrap();
         assert_eq!(x, 4 + 423 - 60 - 1);
+    }
+
+    /// The box is as wide as the widest of the whole list, in view or not, measured once
+    /// a list: never another list's width, nor another font's.
+    #[test]
+    fn a_suggestions_list_is_measured_once_and_the_next_one_anew() {
+        let mut m = HudMemory::default();
+        let list = |n: usize| -> Arc<[String]> {
+            let long = "a".repeat(n);
+            (0..12).map(|_| "b".into()).chain([long]).collect()
+        };
+        let texts = list(5);
+        assert_eq!(m.widest(&texts, &font()), 30);
+        let wide = |c| {
+            let glyph = Glyph {
+                advance: 7.0,
+                ..Glyph::MISSING
+            };
+            (c, glyph)
+        };
+        let other = Font::of_glyphs(['a', 'b'].map(wide));
+        assert_eq!(m.widest(&texts, &other), 30, "not measured again");
+        m.forget_lines();
+        assert_eq!(m.widest(&texts, &other), 35);
+        // (The list before is held, so the next cannot be where it was.)
+        drop(texts);
+        for n in 6..20 {
+            assert_eq!(m.widest(&list(n), &font()), 6 * n as i32);
+        }
+        assert_eq!(m.widest(&[].into(), &font()), 0);
     }
 
     #[test]
@@ -4907,7 +5022,7 @@ mod tests {
         // The suggestions' tooltip was asked for first: the text's waits.
         input.suggest = SuggestDraw {
             list: Some(SuggestListDraw {
-                texts: vec!["tick".into()],
+                texts: ["tick".into()].into(),
                 offset: 0,
                 current: 0,
                 range_start: 1,

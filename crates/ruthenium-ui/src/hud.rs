@@ -708,7 +708,7 @@ pub struct SuggestDraw {
 /// tooltip at the pointer when the pointer is over a line.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SuggestListDraw {
-    pub texts: Vec<String>,
+    pub texts: Arc<[String]>,
     pub offset: usize,
     pub current: usize,
     pub range_start: usize,

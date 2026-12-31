@@ -2883,9 +2883,9 @@ impl Renderer {
         self.chat_input = input;
     }
 
-    /// How the chat screen's chat was last drawn.
-    pub fn chat_shown(&self) -> Option<ruthenium_ui::hud::ChatShown> {
-        self.hud.as_ref()?.chat_shown().cloned()
+    /// How the chat screen's chat was drawn, if it was since the last call.
+    pub fn take_chat_shown(&mut self) -> Option<ruthenium_ui::hud::ChatShown> {
+        self.hud.as_mut()?.take_chat_shown()
     }
 
     /// How large the game's parts that modules move (the chat, the boss bars, the player

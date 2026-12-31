@@ -1167,25 +1167,35 @@ impl Menu {
     /// The frame's part of the command suggestions: the server's answers matched with
     /// the question waiting (whatever screen is open), the chat screen's list where the
     /// HUD drew it and the pointer over it.
-    fn chat_suggest_frame(&mut self, list: Option<[i32; 4]>) {
+    fn chat_suggest_frame(&mut self) {
         let answers = self.suggest_answers();
         let pointer = self
             .gui_pointer()
             .map(|p| (p.x.floor() as i32, p.y.floor() as i32));
+        let Screen::Chat(chat) = &self.screen else {
+            return;
+        };
+        let list = chat.list_rect;
         if std::env::var_os("RUTHENIUM_SUGGEST_LOG").is_some() && list.is_some() {
             eprintln!(
                 "[suggest] list at {list:?}, pointer {pointer:?} ({:?})",
                 self.mouse
             );
         }
-        self.chat_suggest(|chat, ctx, _| {
-            let Some(ctx) = ctx else { return };
-            for a in answers {
-                let (start, length) = (a.start.max(0) as usize, a.length.max(0) as usize);
-                chat.suggest_answered(start, length, a.entries, ctx);
-            }
-            chat.suggest_frame(list, pointer, ctx);
-        });
+        // (Only then: what they read comes with a copy of every name listed.)
+        if !chat.suggest_is_ready() || !answers.is_empty() {
+            self.chat_suggest(|chat, ctx, _| {
+                let Some(ctx) = ctx else { return };
+                chat.suggest_init(ctx);
+                for a in answers {
+                    let (start, length) = (a.start.max(0) as usize, a.length.max(0) as usize);
+                    chat.suggest_answered(start, length, a.entries, ctx);
+                }
+            });
+        }
+        if let Screen::Chat(chat) = &mut self.screen {
+            chat.suggest_frame(pointer);
+        }
     }
 
     /// Development (`--chat`): the chat opened and `text` typed into it, as typing does.
@@ -2562,6 +2572,7 @@ impl Menu {
     pub fn save_at_exit(&mut self) {
         self.mods_pickers_quit();
         self.save_settings();
+        self.playtime_finish();
     }
 
     /// Saves the settings and the HUD profile if they changed.
@@ -4503,11 +4514,12 @@ impl Menu {
         let now_playing = self.now_playing_frame(now);
         // The chat screen, as the HUD draws it: skip cloning/querying when chat is closed.
         if matches!(self.screen, Screen::Chat(_)) {
-            let shown = renderer.chat_shown();
-            self.chat_suggest_frame(shown.as_ref().and_then(|s| s.suggest_list));
-            if let (Screen::Chat(chat), Some(shown)) = (&mut self.screen, shown) {
+            if let (Screen::Chat(chat), Some(shown)) =
+                (&mut self.screen, renderer.take_chat_shown())
+            {
                 chat.shown(shown);
             }
+            self.chat_suggest_frame();
             self.chat_click_frame();
             if let Screen::Chat(chat) = &self.screen {
                 renderer.set_chat_input(Some(chat.input(now)));

@@ -2299,9 +2299,9 @@ impl Hud {
         atlas_depth
     }
 
-    /// How the chat screen's chat was last drawn.
-    pub fn chat_shown(&self) -> Option<&ChatShown> {
-        self.layout.chat_shown.as_ref()
+    /// How the chat screen's chat was drawn, if it was since the last call.
+    pub fn take_chat_shown(&mut self) -> Option<ChatShown> {
+        self.layout.chat_shown.take()
     }
 
     /// How large the game's parts that modules move were last laid out.

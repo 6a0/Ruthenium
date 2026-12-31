@@ -847,6 +847,11 @@ impl Menu {
         }
     }
 
+    /// Waits until the time played is written: the client closes.
+    pub(super) fn playtime_finish(&mut self) {
+        self.mods.playtime_book.finish();
+    }
+
     /// The frame rate over the last second or so, for the modules that show it.
     pub fn set_fps(&mut self, average: f32, low_1: f32) {
         self.mods.fps = Some(Fps { average, low_1 });
@@ -4440,6 +4445,21 @@ mod tests {
             m.mods.nick_text("Dev was slain by dev".into()),
             "You! was slain by You!"
         );
+    }
+
+    #[test]
+    fn the_time_played_is_in_its_file_once_the_client_closes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = crate::menu::playtime_path(tmp.path());
+        let mut m = menu();
+        m.set_playtime_path(Some(path.clone()));
+        let played = std::time::Duration::from_secs(7);
+        m.mods.playtime_since = Some((1, Instant::now().checked_sub(played).unwrap()));
+        let book = &mut m.mods.playtime_book;
+        book.frame(1, "mc.example.org", Some(std::time::Duration::ZERO));
+        m.save_at_exit();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"mc.example.org\" = 7"), "{text}");
     }
 
     #[test]
