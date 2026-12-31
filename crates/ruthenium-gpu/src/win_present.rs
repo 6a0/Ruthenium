@@ -20,9 +20,11 @@
 
 #![cfg(windows)]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ash::vk;
@@ -40,6 +42,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
     D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED,
     D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext,
@@ -534,7 +537,11 @@ struct D3d11Core {
 }
 
 impl D3d11Core {
-    fn create(luid_bytes: [u8; vk::LUID_SIZE]) -> Result<Self, String> {
+    /// `threading`: how the device may be used from threads, its own or the driver's.
+    fn create(
+        luid_bytes: [u8; vk::LUID_SIZE],
+        threading: D3D11_CREATE_DEVICE_FLAG,
+    ) -> Result<Self, String> {
         let luid = LUID {
             LowPart: u32::from_le_bytes([
                 luid_bytes[0],
@@ -573,15 +580,15 @@ impl D3d11Core {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
-        // SAFETY: creating a single-threaded D3D11 device on the matched DXGI adapter
-        // (`D3D_DRIVER_TYPE_UNKNOWN` is required when passing a non-null adapter); every
-        // D3D11/DXGI/DirectComposition call happens strictly on the main render thread.
+        // SAFETY: creating a D3D11 device on the matched DXGI adapter
+        // (`D3D_DRIVER_TYPE_UNKNOWN` is required when passing a non-null adapter); the
+        // callers keep to what they pass as `threading`.
         unsafe {
             D3D11CreateDevice(
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | threading,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -661,7 +668,7 @@ impl WinComposition {
         generation: u32,
     ) -> Result<Self, String> {
         let dcomp_dll = DcompDll::load()?;
-        let d3d = D3d11Core::create(luid)?;
+        let d3d = D3d11Core::create(luid, D3D11_CREATE_DEVICE_SINGLETHREADED)?;
         let render_fence = SharedFence::create(gpu.clone(), &d3d.device5)?;
 
         let mut factory_raw = ptr::null_mut();
@@ -1082,6 +1089,195 @@ struct DxgiSlot {
     copy_seq: u64,
 }
 
+/// What a [`FlipThread`] owns of its presenter's COM objects.
+struct FlipTarget {
+    context: ID3D11DeviceContext,
+    context4: ID3D11DeviceContext4,
+    render_fence: ID3D11Fence,
+    copy_done_fence: ID3D11Fence,
+    swapchain: IDXGISwapChain3,
+}
+
+// SAFETY: the device is created without `D3D11_CREATE_DEVICE_SINGLETHREADED`, so these
+// free-threaded objects may move between threads. The immediate context allows one thread
+// at a time: the presenter uses it only after `FlipThread::drain`.
+unsafe impl Send for FlipTarget {}
+
+/// One rendered frame on its way to the screen.
+struct FlipJob {
+    source: ID3D11Texture2D,
+    backbuffer: ID3D11Texture2D,
+    render_seq: u64,
+    copy_seq: u64,
+    sync_interval: u32,
+    flags: DXGI_PRESENT,
+}
+
+// SAFETY: as for `FlipTarget`.
+unsafe impl Send for FlipJob {}
+
+#[derive(Default)]
+struct FlipQueue {
+    jobs: VecDeque<FlipJob>,
+    /// A job is taken and not finished.
+    busy: bool,
+    /// The last `copy_seq` whose copy is on its way to the GPU.
+    issued: u64,
+    lost: bool,
+    quit: bool,
+}
+
+#[derive(Default)]
+struct FlipShared {
+    queue: Mutex<FlipQueue>,
+    changed: Condvar,
+}
+
+impl FlipShared {
+    fn lock(&self) -> MutexGuard<'_, FlipQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits while `blocked` holds.
+    fn wait_while(&self, blocked: impl FnMut(&mut FlipQueue) -> bool) -> MutexGuard<'_, FlipQueue> {
+        self.changed
+            .wait_while(self.lock(), blocked)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The thread that copies and flips [`WinDxgi`]'s frames, in the order they came.
+///
+/// Those D3D11 calls can block: on Intel's driver, for 10 to 30 ms several times a minute
+/// inside `Signal` (it seems to wait for a thread of its own), and without that thread for
+/// about one frame in ten inside `Present` (UHD 770, 2026-12-30). Here neither holds up the
+/// next frame's input, recording or submit.
+struct FlipThread {
+    shared: Arc<FlipShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FlipThread {
+    fn start(target: FlipTarget) -> Result<Self, String> {
+        let shared = Arc::new(FlipShared::default());
+        let of_thread = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("flip".to_owned())
+            .spawn(move || run_flips(&target, &of_thread))
+            .map_err(|e| format!("starting the flip thread: {e}"))?;
+        Ok(FlipThread {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Hands a frame over; false once the device is lost.
+    fn push(&self, job: FlipJob) -> bool {
+        let mut queue = self.shared.lock();
+        if queue.lost {
+            return false;
+        }
+        queue.jobs.push_back(job);
+        drop(queue);
+        self.shared.changed.notify_all();
+        true
+    }
+
+    /// Waits until the copy `copy_seq` is on its way to the GPU, so that a semaphore wait
+    /// for it is sure to end; false once the device is lost.
+    fn wait_issued(&self, copy_seq: u64) -> bool {
+        !self
+            .shared
+            .wait_while(|q| !q.lost && q.issued < copy_seq)
+            .lost
+    }
+
+    /// Waits until no frame is queued or being flipped: from then until the next `push` the
+    /// caller may use the immediate context.
+    fn drain(&self) {
+        drop(self.shared.wait_while(|q| q.busy || !q.jobs.is_empty()));
+    }
+}
+
+impl FlipThread {
+    /// Ends the thread once its frames are out, and with it its references to the swapchain
+    /// and the device.
+    fn stop(&mut self) {
+        self.shared.lock().quit = true;
+        self.shared.changed.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for FlipThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// [`FlipThread`]'s loop: ends once asked to and out of jobs.
+fn run_flips(target: &FlipTarget, shared: &FlipShared) {
+    loop {
+        let mut queue = shared.wait_while(|q| q.jobs.is_empty() && !q.quit);
+        let Some(job) = queue.jobs.pop_front() else {
+            return;
+        };
+        queue.busy = true;
+        let lost = queue.lost;
+        drop(queue);
+        let copy_seq = job.copy_seq;
+        let flipped = !lost && flip(target, &job);
+        // Its backbuffer reference goes before anyone waiting for `drain` goes on: DXGI
+        // resizes only without any.
+        drop(job);
+        let mut queue = shared.lock();
+        queue.busy = false;
+        queue.issued = copy_seq;
+        queue.lost |= !flipped;
+        drop(queue);
+        shared.changed.notify_all();
+    }
+}
+
+/// Copies a frame into the backbuffer once Vulkan has rendered it, and flips; false when the
+/// device is lost.
+fn flip(target: &FlipTarget, job: &FlipJob) -> bool {
+    // SAFETY: GPU-side wait for Vulkan's `render_fence`, GPU-side `CopyResource` into the
+    // current DXGI backbuffer, GPU-side signal of `copy_done_fence`, then flip
+    // (`IDXGISwapChain::Present` flushes the D3D11 context automatically). Every object is
+    // live, and the immediate context is this thread's until the queue is drained.
+    unsafe {
+        if let Err(e) = target.context4.Wait(&target.render_fence, job.render_seq) {
+            eprintln!("[gpu] ID3D11DeviceContext4::Wait failed: {e}");
+            return false;
+        }
+        target.context.CopyResource(&job.backbuffer, &job.source);
+        if let Err(e) = target
+            .context4
+            .Signal(&target.copy_done_fence, job.copy_seq)
+        {
+            eprintln!("[gpu] ID3D11DeviceContext4::Signal failed: {e}");
+            return false;
+        }
+        let hr = target.swapchain.Present(job.sync_interval, job.flags);
+        if hr.is_ok() {
+            if hr == DXGI_STATUS_OCCLUDED {
+                // Ensure `copy_done_fence` is flushed even if `Present` short-circuits
+                // while occluded so the next Vulkan frame never hangs waiting on it.
+                target.context.Flush();
+            }
+            return true;
+        }
+        target.context.Flush();
+        if hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET {
+            eprintln!("[gpu] IDXGISwapChain::Present failed: {hr:?}");
+        }
+        false
+    }
+}
+
 /// Windows DXGI flip-discard presenter (`IDXGISwapChain3`) for Windows 10 & 11: promotes
 /// windowed, maximised, and borderless fullscreen into `Hardware Composed: Independent
 /// Flip` with explicit `ALLOW_TEARING` support.
@@ -1099,6 +1295,7 @@ struct WinDxgi {
     swapchain: IDXGISwapChain3,
     swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
     waitable: OwnedHandle,
+    flip: FlipThread,
     buffer_count: u32,
     next_slot: usize,
     extent: vk::Extent2D,
@@ -1120,7 +1317,10 @@ impl WinDxgi {
         want_readable: bool,
         generation: u32,
     ) -> Result<Self, String> {
-        let d3d = D3d11Core::create(luid)?;
+        let d3d = D3d11Core::create(
+            luid,
+            D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+        )?;
         let render_fence = SharedFence::create(gpu.clone(), &d3d.device5)?;
         let copy_done_fence = SharedFence::create(gpu.clone(), &d3d.device5)?;
         // SAFETY: auto-reset event for waiting on `copy_done_fence` during resize/drop.
@@ -1187,6 +1387,14 @@ impl WinDxgi {
         // SAFETY: created with `FRAME_LATENCY_WAITABLE_OBJECT`.
         let waitable = OwnedHandle(unsafe { swapchain.GetFrameLatencyWaitableObject() });
 
+        let flip = FlipThread::start(FlipTarget {
+            context: d3d.context.clone(),
+            context4: d3d.context4.clone(),
+            render_fence: render_fence.d3d_fence.clone(),
+            copy_done_fence: copy_done_fence.d3d_fence.clone(),
+            swapchain: swapchain.clone(),
+        })?;
+
         let mut dxgi = WinDxgi {
             gpu,
             render_fence,
@@ -1199,6 +1407,7 @@ impl WinDxgi {
             swapchain,
             swapchain_flags,
             waitable,
+            flip,
             buffer_count,
             next_slot: 0,
             extent: vk::Extent2D {
@@ -1237,6 +1446,7 @@ impl WinDxgi {
         } else {
             self.buffer_count.saturating_sub(1).clamp(1, 2)
         };
+        self.flip.drain();
         // SAFETY: created with `FRAME_LATENCY_WAITABLE_OBJECT`.
         let _ = unsafe { self.swapchain.SetMaximumFrameLatency(max_latency) };
         self.latency_set_for_vsync = Some(is_vsync);
@@ -1267,6 +1477,7 @@ impl WinDxgi {
     }
 
     fn wait_copy_idle(&self) {
+        self.flip.drain();
         if self.copy_seq == 0 {
             return;
         }
@@ -1330,6 +1541,9 @@ impl WinDxgi {
         let i = self.next_slot % n;
         self.next_slot = (i + 1) % n;
         let slot = &self.buffers[i];
+        if !self.flip.wait_issued(slot.copy_seq) {
+            return WinAcquire::Lost;
+        }
         // Wait only on *this staging slot's* prior D3D11 CopyResource (3 frames old), and
         // skip attaching the cross-API semaphore entirely when the user-mode fence value
         // shows that copy is already complete. Forcing every frame to wait on `self.copy_seq`
@@ -1379,52 +1593,23 @@ impl WinDxgi {
             (PresentPolicy::NoVSync, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (PresentPolicy::NoVSync, false) => (0, DXGI_PRESENT(0)),
         };
-        // SAFETY: GPU-side wait for Vulkan's `render_fence`, GPU-side `CopyResource` into
-        // the cached current DXGI backbuffer, GPU-side signal of `copy_done_fence`, then
-        // flip (`IDXGISwapChain::Present` flushes the D3D11 context automatically).
-        unsafe {
-            if let Err(e) = self
-                .d3d
-                .context4
-                .Wait(&self.render_fence.d3d_fence, render_seq)
-            {
-                eprintln!("[gpu] ID3D11DeviceContext4::Wait failed: {e}");
-                return WinPresentResult::Lost;
-            }
-            let Some(backbuffer) = self.backbuffer.as_ref() else {
-                eprintln!("[gpu] DXGI backbuffer missing during present");
-                return WinPresentResult::Lost;
-            };
-            self.d3d
-                .context
-                .CopyResource(backbuffer, &slot.shared.d3d_texture);
-            self.copy_seq += 1;
-            let copy_seq = self.copy_seq;
-            if let Err(e) = self
-                .d3d
-                .context4
-                .Signal(&self.copy_done_fence.d3d_fence, copy_seq)
-            {
-                eprintln!("[gpu] ID3D11DeviceContext4::Signal failed: {e}");
-                return WinPresentResult::Lost;
-            }
-            slot.copy_seq = copy_seq;
-            let hr = self.swapchain.Present(sync_interval, flags);
-            if hr.is_ok() {
-                if hr == DXGI_STATUS_OCCLUDED {
-                    // Ensure `copy_done_fence` is flushed even if `Present` short-circuits
-                    // while occluded so the next Vulkan frame never hangs waiting on it.
-                    self.d3d.context.Flush();
-                }
-                WinPresentResult::Presented
-            } else if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
-                self.d3d.context.Flush();
-                WinPresentResult::Lost
-            } else {
-                self.d3d.context.Flush();
-                eprintln!("[gpu] IDXGISwapChain::Present failed: {hr:?}");
-                WinPresentResult::Lost
-            }
+        let Some(backbuffer) = self.backbuffer.clone() else {
+            eprintln!("[gpu] DXGI backbuffer missing during present");
+            return WinPresentResult::Lost;
+        };
+        self.copy_seq += 1;
+        slot.copy_seq = self.copy_seq;
+        if self.flip.push(FlipJob {
+            source: slot.shared.d3d_texture.clone(),
+            backbuffer,
+            render_seq,
+            copy_seq: self.copy_seq,
+            sync_interval,
+            flags,
+        }) {
+            WinPresentResult::Presented
+        } else {
+            WinPresentResult::Lost
         }
     }
 
@@ -1442,6 +1627,7 @@ impl WinDxgi {
 impl Drop for WinDxgi {
     fn drop(&mut self) {
         self.wait_copy_idle();
+        self.flip.stop();
         // Release the cached backbuffer and flush deferred D3D11 destruction before
         // `swapchain` drops so the HWND detaches cleanly before a Vulkan swapchain attaches.
         self.backbuffer = None;
