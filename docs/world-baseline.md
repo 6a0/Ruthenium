@@ -849,6 +849,35 @@ The first form of it took the path's rate as the mean of the last 16 frames; one
 
 More frames in flight are no way out: with three or four slots FPS stayed the same at 960×540 (4,385 and 4,021 against 4,402), and the frames' input was older.
 
+### Chat, menus, chunks and plants, 2026-12-31
+
+One night's changes against the build before them (both with the pacing above), on the laptop of the last section: 20 s runs in turn, two of each unless said, 1920×1080 windowed, no VSync. On the NVIDIA GPU the copy to the panel's GPU holds nearly every scene at about 1,440 frames a second, so there a change shows in the main thread's work and in the 1% low.
+
+A busy server is the lobby with a sidebar, a boss bar that moves every tick, effects, and a long line of chat twice a second:
+
+| Busy server | FPS | 1% low | Main thread's work | HUD laid out, mean |
+|---|---:|---:|---:|---:|
+| NVIDIA | 1438 → 1437 | 499 → 736 | 0.58 → 0.14 ms | 438 → 5 µs |
+| NVIDIA, chat open | 664 → 1436 | 541 → 653 | 1.48 → 0.23 ms | 1298 → 86 µs |
+| NVIDIA, chat open with suggestions | 644 → 1437 | 516 → 687 | 1.52 → 0.23 ms | 1337 → 89 µs |
+| NVIDIA, inventory open (idle) | 1437 → 1435 | 528 → 621 | 0.47 → 0.15 ms | 367 → 55 µs |
+| Intel, four runs | 246 → 247 | 167 → 164 | 0.96 → 0.51 ms | 493 → 25 µs |
+
+- **The HUD is kept until something on it changes.** A line of chat that was there, a boss bar, effects, the player list and most packets no longer lay it out again; hidden objectives and unchanged entries do not count as changes. What is laid out costs less: a glyph is found in 3.5 ns instead of 50, and packing the quads of a player list of 80 takes 0.13 ms instead of 2.5. With chat open it is still laid out every frame.
+- **More meshes a frame when frames are far apart.** What a frame hands out and takes in was fixed, and set for 250 frames a second and more, so at 60 a new chunk waited. It now grows with the time between frames, up to four times. The time from a section's chunks being there to the frame that shows it, and from a server's change to its frame, P99 of the fly route:
+
+| Fly | First mesh | Server's change |
+|---|---:|---:|
+| NVIDIA, 60 FPS cap, 16 chunks | 933, 933 → 184, 183 ms | 650, 684 → 167, 134 ms |
+| Intel, 60 FPS cap, 16 chunks | 767, 734 → 84, 117 ms | 784, 783 → 67, 67 ms |
+| Intel, no cap (140 FPS), 12 chunks | 235, 232 → 112, 112 ms | 89, 246 → 22, 21 ms |
+| NVIDIA, no cap, 12 chunks | 11, 21 → 22, 21 ms | 11, 7 → 10, 10 ms |
+
+  The 1% lows at the cap are no lower (53, 55 → 55, 55 and 56, 55 → 56, 55). While the world loads the 8 MiB upload ring now fills on the NVIDIA GPU, and the meshes it refuses wait a frame; the route started after 9.8 and 10.9 s instead of 11.7 and 11.5.
+- **Crossed plants by diagonal, on integrated GPUs only.** Their quads are grouped by the four diagonals, and the two a camera is behind are left out as the six directions are. Three runs of each, of one build with and without: spin 187.4 → 190.2 FPS, walk 148.9 → 151.8, fly 139.1 → 141.4 (GPU 4.53 → 4.44, 5.88 → 5.76 and 6.35 → 6.24 ms). A made-up field of nothing but grass gains nothing (146.6 → 144.8, one of the three runs slow), though it draws 7% fewer quads: there it is not the vertices that take the time.
+- **Smaller ones, timed alone.** Players with capes stay in the player plan (about 0.8 → 0.3 µs a player; the lobby with a cape on everyone: 23 → 13 µs a frame). The first letter typed in the creative search holds the game thread for about 7 ms instead of 50, in the recipe book 8 instead of 27. A torch placed in the open is lit in 0.21 ms instead of 0.54. The paintings' atlas (0.8 to 2.5 ms, 36 to 59 with a pack eight times as fine) is built off the render thread.
+- **No gain, or none to be had here.** The high-priority render thread gave nothing on NVIDIA and was worse on Intel. Leaving out hidden terrain on the NVIDIA GPU at 2560×1600, High and 16 chunks takes 0.04 to 0.14 ms off its frame and puts 0.02 to 0.03 on the main thread; frames a second do not move while the copy holds them, so `auto` stays. Memory is the same in the four scenes it was measured in (spin and fly at 12 chunks and fly at 16 on NVIDIA, the busy lobby on Intel): 360 to 450 MiB resident, each pair within 3% but for one of the 16-chunk runs, where the new build held 8% less.
+
 ### Fullscreen on KWin
 
 Measured the same day at 2560×1600 fullscreen (`--fullscreen --any-drawable`, 20 s, the `base` scene unless said): KWin 6.8.4 never hands the window's buffers to the display itself. A watcher of the CRTC's framebuffer (`DRM_IOCTL_MODE_GETCRTC` in a loop) sees only the compositor's own two buffers, with Ruthenium or with Mesa's `eglgears_wayland -fullscreen`; the surface is opaque (XRGB8888, an opaque region over all of it) and the screen was not dimmed. So the compositor's copy stays in fullscreen too, and what the present mode asks for decides how often it is made:
