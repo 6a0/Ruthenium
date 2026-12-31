@@ -3171,6 +3171,7 @@ impl BlockEntityRenderer {
             .collect();
         quads.sort_by_key(|(translucent, opaque, tint, _)| (*translucent, *opaque, *tint));
         let mut mesh = ItemMesh {
+            quads: Vec::with_capacity(quads.len()),
             block_animated,
             ..ItemMesh::default()
         };

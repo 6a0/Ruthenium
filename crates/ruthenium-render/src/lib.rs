@@ -54,6 +54,31 @@ pub use hud::{HudCacheStats, HudParams, HudStats, MenuItem};
 /// Frames a picture that can be made again goes undrawn before it may be let go of.
 pub(crate) const UNUSED_FRAMES: u64 = 600;
 
+/// How long the images a menu is drawn with are kept once no frame wants them: a menu that
+/// is soon back needs none made.
+const MENU_IMAGES_KEPT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// When images a menu is drawn with were last wanted.
+#[derive(Debug, Default)]
+struct LastWanted(Option<std::time::Instant>);
+
+impl LastWanted {
+    /// Whether this frame has them: `wanted`, or kept for a frame that will want them. On
+    /// a table short of slots they make way at once for what needs those.
+    fn keeps(&mut self, wanted: bool, textures: &TextureTable) -> bool {
+        let short = textures.few_slots() || textures.spare() < block_entity::renderer::KEPT_BACK;
+        self.keeps_at(wanted, short, std::time::Instant::now())
+    }
+
+    fn keeps_at(&mut self, wanted: bool, short: bool, now: std::time::Instant) -> bool {
+        if wanted {
+            self.0 = Some(now);
+        }
+        let lately = |at| now.duration_since(at) < MENU_IMAGES_KEPT;
+        wanted || (!short && self.0.is_some_and(lately))
+    }
+}
+
 /// Which screen [`Renderer::dialog_frame`] lays out: what it shows is made for it alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
@@ -1281,6 +1306,9 @@ pub struct Renderer {
     /// ([`Self::set_menu_items`]).
     icons: Option<backdrop::Icons>,
     menu_icons_wanted: bool,
+    backdrop_wanted: LastWanted,
+    layer_wanted: LastWanted,
+    icons_wanted: LastWanted,
     /// Frames that drew glass shapes into the window without a backdrop to sample.
     glass_fallbacks: u64,
     /// Whether post effects and Glowing outlines are drawn (`--post-effects off`); the
@@ -1536,6 +1564,9 @@ impl Renderer {
             layer: None,
             icons: None,
             menu_icons_wanted: false,
+            backdrop_wanted: LastWanted::default(),
+            layer_wanted: LastWanted::default(),
+            icons_wanted: LastWanted::default(),
             glass_fallbacks: 0,
             post_effects: true,
             outline_regions: true,
@@ -3335,10 +3366,11 @@ impl Renderer {
 
     /// Creates the backdrop's images when shapes are drawn (before the texture table's
     /// `begin_frame`, so this frame's set holds them), remakes them for the swapchain this
-    /// frame draws to when its size or format differs, and frees them when no shapes are
-    /// drawn. Without a swapchain (a minimised window) they stay as they are.
+    /// frame draws to when its size or format differs, and frees them once no shapes have
+    /// been drawn for a while. Without a swapchain (a minimised window) they stay as they
+    /// are.
     fn update_backdrop(&mut self, wanted: bool, surface: Option<SwapchainInfo>) {
-        if !wanted {
+        if !self.backdrop_wanted.keeps(wanted, &self.textures) {
             if let Some(old) = self.backdrop.take() {
                 old.destroy(&mut self.textures);
             }
@@ -3356,6 +3388,9 @@ impl Renderer {
         }
         if let Some(old) = self.backdrop.take() {
             old.destroy(&mut self.textures);
+        }
+        if !wanted {
+            return;
         }
         match backdrop::Backdrop::new(&mut self.textures, s.format, s.extent) {
             Ok(b) => {
@@ -3427,8 +3462,9 @@ impl Renderer {
 
     /// The icons' image, while a menu over the world shows items.
     fn update_icons(&mut self, wanted: bool, surface: Option<SwapchainInfo>) {
+        let kept = self.icons_wanted.keeps(wanted, &self.textures);
         let keep = match (&self.icons, surface) {
-            _ if !wanted => false,
+            _ if !kept => false,
             (Some(i), Some(s)) => i.matches(s.format, s.extent),
             _ => true,
         };
@@ -3458,8 +3494,9 @@ impl Renderer {
     /// The layer's images, as [`Self::update_backdrop`]: there for as long as a menu is
     /// over the world, so that its going needs none made.
     fn update_layer(&mut self, wanted: bool, surface: Option<SwapchainInfo>) {
+        let kept = self.layer_wanted.keeps(wanted, &self.textures);
         let keep = match (&self.layer, surface) {
-            _ if !wanted => false,
+            _ if !kept => false,
             (Some(l), Some(s)) => l.matches(s.format, s.extent),
             _ => true,
         };
@@ -4736,7 +4773,20 @@ impl Renderer {
                     (_, _, Some(_)) => {
                         if let Some(b) = &self.backdrop {
                             let push = b.copy_push(veil.as_ref().filter(|_| world_in_backdrop));
-                            pass.draw(PipelineId::Blur.index(), &push, 3, 1);
+                            // The world's blur is slow on an integrated GPU: not where a
+                            // menu's window, sure to be drawn below, hides all of it.
+                            let room = self.frame_data.capacity() - self.frame_data.used();
+                            let hidden = gui
+                                .filter(|g| {
+                                    world_in_backdrop && layer.is_none() && g.shapes_fit(room)
+                                })
+                                .and_then(|g| backdrop::hidden_by_glass(g.shapes));
+                            for rect in backdrop::around(hidden.unwrap_or_default(), t.extent) {
+                                if pass.set_scissor(rect) {
+                                    pass.draw(PipelineId::Blur.index(), &push, 3, 1);
+                                }
+                            }
+                            pass.reset_scissor();
                         }
                         if let Some(hud) = &mut self.hud {
                             let size = [t.extent.width as f32, t.extent.height as f32];
@@ -4918,6 +4968,23 @@ impl Drop for Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_menus_images_outlast_it_for_a_while() {
+        let start = std::time::Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let mut images = super::LastWanted::default();
+        // Never wanted: none are made.
+        assert!(!images.keeps_at(false, false, at(0)));
+        assert!(images.keeps_at(true, false, at(1)));
+        assert!(images.keeps_at(false, false, at(10)));
+        // Wanted again meanwhile, they are kept from then on.
+        assert!(images.keeps_at(true, false, at(10)));
+        assert!(images.keeps_at(false, false, at(19)));
+        assert!(!images.keeps_at(false, false, at(20)));
+        // Short of slots, only those that are wanted.
+        assert!(images.keeps_at(true, true, at(21)));
+        assert!(!images.keeps_at(false, true, at(21)));
+    }
 
     /// Vanilla's warp of the view (`GameRenderer.renderLevel`, run through JOML by a
     /// private generator): by intensity and angle in degrees, the matrix's rows.

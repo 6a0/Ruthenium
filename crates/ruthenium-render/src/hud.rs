@@ -1639,7 +1639,8 @@ impl Hud {
         let side = ruthenium_sim::map::MAP_SIZE as u32;
         match &mut self.map_picture {
             Some(m) => {
-                if (m.id, m.version) == (id, data.version) || !textures.is_ready(m.texture) {
+                if (m.id, m.version) == (id, data.colours_version) || !textures.is_ready(m.texture)
+                {
                     return;
                 }
                 let region = ruthenium_gpu::ImageRegion {
@@ -1654,7 +1655,7 @@ impl Hud {
                     .update(uploads, m.texture, &[(region, &data.rgba())])
                     .is_ok()
                 {
-                    (m.id, m.version) = (id, data.version);
+                    (m.id, m.version) = (id, data.colours_version);
                 }
             }
             None => {
@@ -1666,7 +1667,7 @@ impl Hud {
                 );
                 self.map_picture = made.ok().map(|texture| MapPicture {
                     id,
-                    version: data.version,
+                    version: data.colours_version,
                     texture,
                 });
             }

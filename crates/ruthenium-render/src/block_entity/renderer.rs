@@ -2949,6 +2949,24 @@ impl CachedSection {
     }
 }
 
+/// Whether a lid that is not shut is in the section or just beside it: the other half of a
+/// double chest opens with it.
+fn has_open_lid(key: SectionKey, lids: &[ruthenium_sim::block_entity::LidRecord]) -> bool {
+    lids.iter().any(|l| {
+        let beside = |i: usize| (-1..=16).contains(&(l.pos[i] - (key[i] << 4)));
+        l.pos[1] >> 4 == key[1] && beside(0) && beside(2)
+    })
+}
+
+/// Whether one of the section's block entities is being broken. (Mostly it is some other
+/// block, whose cracks are not drawn on these models.)
+fn has_breaking(key: SectionKey, list: &SectionEntities, breaking: &[([i32; 3], u8)]) -> bool {
+    breaking.iter().any(|(pos, _)| {
+        let at = pos.map(|c| (c & 15) as u8);
+        pos.map(|c| c >> 4) == key && list.iter().any(|(a, _)| *a == at)
+    })
+}
+
 /// Per-entity cached player appearance, worn armour layers, static non-arm limbs, and
 /// name-tag arena slot so `gather_players` avoids repeated hash-map lookups, texture
 /// readiness checks, and limb trigonometry across frames.
@@ -6019,8 +6037,8 @@ impl BlockEntityRenderer {
         let sec_x = key[0] << 4;
         let sec_y = key[1] << 4;
         let sec_z = key[2] << 4;
-        let has_lids = !frame.lids.is_empty();
-        let has_breaking = marks.is_some() && !frame.breaking.is_empty();
+        let has_lids = has_open_lid(key, &frame.lids);
+        let has_breaking = marks.is_some() && has_breaking(key, list, &frame.breaking);
         let chest_row = usize::from(self.christmas);
         if !has_lids && !has_breaking {
             let cached = self.cached_section(key, list, terrain, column, table, textures);
@@ -18519,6 +18537,43 @@ mod tests {
         assert!(made(&before).made_from(&column, &before));
         assert!(!made(&before).made_from(&column, &after));
         assert!(!made(&before).made_from(&Arc::new((*column).clone()), &before));
+    }
+
+    #[test]
+    fn a_lid_or_cracks_concern_the_sections_they_are_drawn_in_alone() {
+        let lid = |pos| {
+            [ruthenium_sim::block_entity::LidRecord {
+                pos,
+                old: 0.0,
+                now: 0.5,
+            }]
+        };
+        let key = [-1, 4, 2];
+        // In the section, and where the other half of a chest in it would be.
+        for pos in [[-16, 64, 32], [-1, 79, 47], [0, 70, 40], [-17, 70, 40]] {
+            assert!(has_open_lid(key, &lid(pos)), "{pos:?}");
+        }
+        for pos in [[-5, 70, 31], [-5, 70, 48]] {
+            assert!(has_open_lid(key, &lid(pos)), "{pos:?}");
+        }
+        for pos in [[-5, 63, 40], [-5, 80, 40], [1, 70, 40], [-5, 70, 49]] {
+            assert!(!has_open_lid(key, &lid(pos)), "{pos:?}");
+        }
+        assert!(!has_open_lid(key, &[]));
+
+        // A chest at -5, 70, 40.
+        let list = [([11, 6, 8], 7)];
+        assert!(has_breaking(key, &list, &[([-5, 70, 40], 3)]));
+        assert!(has_breaking(
+            key,
+            &list,
+            &[([90, 1, 5], 0), ([-5, 70, 40], 3)]
+        ));
+        // The stone beside it, and the same place in the sections around.
+        for pos in [[-6, 70, 40], [11, 70, 40], [-5, 86, 40], [-5, 70, 24]] {
+            assert!(!has_breaking(key, &list, &[(pos, 3)]), "{pos:?}");
+        }
+        assert!(!has_breaking(key, &[], &[([-5, 70, 40], 3)]));
     }
 
     #[test]
