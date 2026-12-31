@@ -73,6 +73,14 @@ pub enum VrrCapMode {
     Off,
 }
 
+/// What `--route-screen` opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteScreen {
+    /// The chat, with this typed into it.
+    Chat(String),
+    Inventory,
+}
+
 #[derive(Debug)]
 pub struct Options {
     /// VSync on or off for this run, over the saved setting.
@@ -346,6 +354,8 @@ pub struct Options {
     /// Development: with `--route` and `--screenshot`, type this into the chat as the
     /// route ends, and take the picture a few frames later (its suggestions showing).
     pub chat: Option<String>,
+    /// Development: with `--route`, the screen that is open while it is measured.
+    pub route_screen: Option<RouteScreen>,
     /// Whether animated textures play (the default) or hold still.
     pub animations: Option<bool>,
     /// Whether the field of view narrows in water and lava (the default).
@@ -500,6 +510,7 @@ impl Options {
             game_menu: None,
             player_list: None,
             chat: None,
+            route_screen: None,
             animations: None,
             fov_effects: None,
             chat_hover: None,
@@ -653,6 +664,18 @@ impl Options {
                 "--screenshot" => o.screenshot = Some(value("a file")?.into()),
                 "--screenshot-burst" => o.screenshot_burst = Some(value("a folder")?.into()),
                 "--chat" => o.chat = Some(value("the text")?),
+                "--route-screen" => {
+                    let v = value("inventory or chat:<text>")?;
+                    o.route_screen = Some(match v.split_once(':') {
+                        Some(("chat", text)) => RouteScreen::Chat(text.into()),
+                        None if v == "inventory" => RouteScreen::Inventory,
+                        _ => {
+                            return Err(format!(
+                                "--route-screen takes inventory or chat:<text>, not {v:?}"
+                            ));
+                        }
+                    });
+                }
                 "--screenshot-after" => {
                     let v = value("a number of seconds")?;
                     let s: f64 = v
@@ -2411,6 +2434,11 @@ fn run_inner(
                 capturing = !capturing;
                 capture[usize::from(!capturing)] = Some(capture_state(&renderer));
                 if capturing {
+                    match &opts.route_screen {
+                        Some(RouteScreen::Chat(text)) => menu.dev_chat(text),
+                        Some(RouteScreen::Inventory) => menu.dev_inventory(),
+                        None => {}
+                    }
                     renderer.reset_world_latencies();
                     renderer.reset_gpu_zones();
                     renderer.set_gpu_zones_collecting(true);

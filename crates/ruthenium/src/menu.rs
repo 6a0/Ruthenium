@@ -637,6 +637,8 @@ pub struct Menu {
     perspective: ruthenium_sim::perspective::CameraType,
     /// The route played once the session is in the world (`--route`).
     route: Option<RoutePlayer>,
+    /// Whether a screen was opened for the route ([`Self::dev_chat`]) and does not end it.
+    dev_screen: bool,
     /// The key bindings' rows and what the keyboard holds.
     keys: keys::KeysState,
     /// The messages sent, for the chat screen's Up and Down.
@@ -986,6 +988,7 @@ impl Menu {
             tooltip_details: true,
             perspective: ruthenium_sim::perspective::CameraType::FirstPerson,
             route: None,
+            dev_screen: false,
             keys,
             chat_history: ChatHistory::default(),
             chat_drafts: Drafts::default(),
@@ -1198,10 +1201,20 @@ impl Menu {
         }
     }
 
-    /// Development (`--chat`): the chat opened and `text` typed into it, as typing does.
+    /// Development (`--chat`, `--route-screen`): the chat opened and `text` typed into it, as
+    /// typing does.
     pub fn dev_chat(&mut self, text: &str) {
+        self.dev_screen = true;
         self.open_chat(ChatMethod::Message);
         self.chat_suggest(|chat, ctx, _| chat.type_text(text, ctx));
+    }
+
+    /// Development (`--route-screen inventory`): the inventory's key, pressed in the world.
+    pub fn dev_inventory(&mut self) {
+        self.dev_screen = true;
+        if let Some(s) = &self.session {
+            s.inventory_key();
+        }
     }
 
     /// A key on the chat screen (down or repeated).
@@ -2088,7 +2101,7 @@ impl Menu {
         };
         if let Some(s) = &self.session {
             if let Some(r) = &mut self.route {
-                if r.running() && !in_world {
+                if r.running() && !in_world && !self.dev_screen {
                     r.fail("a screen opened over the world while the route played".into());
                 }
                 r.step(s, cached_view.as_deref(), terrain);

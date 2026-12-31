@@ -268,6 +268,8 @@ With no command, opens the game window. Options:
   --chat <text>          with --route and --screenshot: type <text> into the chat as
                          the route ends and take the picture a few frames later
                          (development: a command's suggestions beside vanilla's)
+  --route-screen <screen>  with --route: have `inventory`, or `chat:<text>` with that
+                         text typed, open while the route is measured (development)
   --hud <on|off>         whether the HUD is drawn over the world (on, the default);
                          off, for a picture to hold against another client's without
                          its HUD
