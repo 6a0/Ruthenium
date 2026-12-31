@@ -12,8 +12,14 @@
 //! Which way a quad faces is taken from its corners as packed, not from the model's
 //! face, so a rotated element or a sloping fluid surface is never put in a direction's
 //! group: it goes with the quads that are always drawn.
+//!
+//! Crossed plants stand on the diagonals between the directions, and half of their quads
+//! face away from any camera. Where vertices are what a frame waits for (integrated
+//! GPUs) the mesher groups them by diagonal as well ([`group_diagonals`]), at the front
+//! of the quads that face no one direction, and those the camera is behind are left out
+//! too ([`diagonals_shown`]).
 
-use crate::terrain_vertex::{VERTEX_BYTES, position_of};
+use crate::terrain_vertex::{POSITION_BIAS, POSITION_SCALE, VERTEX_BYTES, position_of};
 
 use super::mesher::STEPS;
 
@@ -28,6 +34,12 @@ pub const SLOTS: [Option<usize>; 7] = [Some(1), Some(5), Some(3), None, Some(2),
 /// computes from the same numbers is not trusted to agree to the last bit.
 const MARGIN: f32 = 1.0 / 256.0;
 
+/// How far off its diagonal a quad may face and still be grouped with it (a slope: about
+/// half a degree). Corners are rounded to position codes, and a plant is moved by its
+/// place, so hardly any faces it exactly; the narrowest stems are off by 1 in 180.
+const SLANT: f32 = 1.0 / SLANT_ONE_IN as f32;
+const SLANT_ONE_IN: i64 = 128;
+
 /// How a mesh's solid and cutout quads are grouped.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Facings {
@@ -38,6 +50,14 @@ pub struct Facings {
     /// axis, the plane of its quads the camera has to be in front of to see any of
     /// them: the lowest for up, south and east, the highest for down, north and west.
     pub planes: [f32; 6],
+    /// Of the cutout quads facing no one direction, how many face south-east, north-east,
+    /// north-west and south-west: the group's first, in this order. It goes round, so
+    /// that the two a camera is behind are together, or are the first and the last. All 0
+    /// if they were not told apart.
+    pub diagonals: [u32; 4],
+    /// For each diagonal, the plane its quads are furthest back in, in blocks: the lowest
+    /// x + z, the lowest x - z, the highest x + z and the highest x - z of their corners.
+    pub diagonal_planes: [f32; 4],
 }
 
 impl Default for Facings {
@@ -47,6 +67,8 @@ impl Default for Facings {
             solid: [0; 7],
             cutout: [0; 7],
             planes: planes_in_blocks(&no_planes()),
+            diagonals: [0; 4],
+            diagonal_planes: diagonal_planes_in_blocks(&NO_DIAGONAL_PLANES),
         }
     }
 }
@@ -148,10 +170,21 @@ pub fn group_with(
         counts[usize::from(slot)] += 1;
         slots.push(slot);
     }
+    put_in_order(layer, scratch, slots, counts);
+}
+
+/// Puts the quads of `layer` in the order of their `slots`, which `counts` counts.
+fn put_in_order<const N: usize>(
+    layer: &mut [u8],
+    scratch: &mut Vec<u8>,
+    slots: &[u8],
+    counts: &[u32; N],
+) {
+    const QUAD: usize = 4 * VERTEX_BYTES;
     if counts.iter().filter(|&&n| n > 0).count() <= 1 {
         return;
     }
-    let mut next = [0usize; 7];
+    let mut next = [0usize; N];
     let mut at = 0;
     for (slot, &n) in counts.iter().enumerate() {
         next[slot] = at;
@@ -167,6 +200,83 @@ pub fn group_with(
         dst[to * QUAD..(to + 1) * QUAD].copy_from_slice(quad);
     }
     layer.copy_from_slice(dst);
+}
+
+/// The diagonal a packed quad faces ([`Facings::diagonals`]); `None` if either of its
+/// triangles is not upright or is more than [`SLANT`] off it.
+fn classify_diagonal(quad: &[u8]) -> Option<usize> {
+    let p = |k: usize| -> [i64; 3] {
+        let v = &quad[k * VERTEX_BYTES..];
+        std::array::from_fn(|i| i64::from(u16::from_le_bytes([v[2 * i], v[2 * i + 1]])))
+    };
+    let faces = |a: [i64; 3], b: [i64; 3], c: [i64; 3]| {
+        let e: [i64; 3] = std::array::from_fn(|i| b[i] - a[i]);
+        let f: [i64; 3] = std::array::from_fn(|i| c[i] - a[i]);
+        let x = e[1] * f[2] - e[2] * f[1];
+        let y = e[2] * f[0] - e[0] * f[2];
+        let z = e[0] * f[1] - e[1] * f[0];
+        let (along, off) = (x.abs() + z.abs(), (x.abs() - z.abs()).abs());
+        if y != 0 || along == 0 || off * SLANT_ONE_IN > along {
+            return None;
+        }
+        Some(match (x > 0, z > 0) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, false) => 2,
+            (false, true) => 3,
+        })
+    };
+    let (a, b, c, d) = (p(0), p(1), p(2), p(3));
+    let first = faces(a, b, c)?;
+    (faces(c, d, a) == Some(first)).then_some(first)
+}
+
+/// Puts the quads that face a diagonal first among `layer`, the quads of a layer that
+/// face no one direction, in the order of [`Facings::diagonals`] and each diagonal's in
+/// the order they were in. Counts them, and gives the planes they are furthest back in.
+pub fn group_diagonals(
+    layer: &mut [u8],
+    scratch: &mut Vec<u8>,
+    slots: &mut Vec<u8>,
+) -> ([u32; 4], [f32; 4]) {
+    let mut counts = [0; 5];
+    let mut planes = NO_DIAGONAL_PLANES;
+    slots.clear();
+    for quad in layer.as_chunks::<{ 4 * VERTEX_BYTES }>().0 {
+        let slot = classify_diagonal(quad).unwrap_or(4);
+        if let Some(plane) = planes.get_mut(slot) {
+            for v in quad.as_chunks::<VERTEX_BYTES>().0 {
+                let x = i32::from(u16::from_le_bytes([v[0], v[1]]));
+                let z = i32::from(u16::from_le_bytes([v[4], v[5]]));
+                let at = if slot % 2 == 0 { x + z } else { x - z };
+                *plane = if slot < 2 {
+                    at.min(*plane)
+                } else {
+                    at.max(*plane)
+                };
+            }
+        }
+        counts[slot] += 1;
+        slots.push(slot as u8);
+    }
+    put_in_order(layer, scratch, slots, &counts);
+    let [se, ne, nw, sw, _] = counts;
+    ([se, ne, nw, sw], diagonal_planes_in_blocks(&planes))
+}
+
+/// The diagonals' planes (in codes) before any quad.
+const NO_DIAGONAL_PLANES: [i32; 4] = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+
+/// As [`planes_in_blocks`], for the diagonals.
+fn diagonal_planes_in_blocks(codes: &[i32; 4]) -> [f32; 4] {
+    std::array::from_fn(|d| match codes[d] {
+        i32::MAX => f32::NEG_INFINITY,
+        i32::MIN => f32::INFINITY,
+        // Both places of a sum are counted from before the section's corner; in a
+        // difference that cancels out.
+        c if d % 2 == 0 => c as f32 / POSITION_SCALE - 2.0 * POSITION_BIAS,
+        c => c as f32 / POSITION_SCALE,
+    })
 }
 
 /// What [`group`]'s planes start from: no quad of any direction yet.
@@ -201,6 +311,26 @@ pub fn shown(planes: &[f32; 6], eye: [f32; 3]) -> u8 {
         | (u8::from(eye[2] >= planes[3] - MARGIN) << 3)
         | (u8::from(eye[0] <= planes[4] + MARGIN) << 4)
         | (u8::from(eye[0] >= planes[5] - MARGIN) << 5)
+}
+
+/// [`diagonals_shown`] with every diagonal.
+pub const ALL_DIAGONALS: u8 = 0b1111;
+
+/// The diagonals whose quads a camera at `eye` (in blocks from the section's corner) can
+/// see the front of, one bit each in the order of [`Facings::diagonals`]. One without
+/// quads counts as seen.
+#[inline]
+pub fn diagonals_shown(planes: &[f32; 4], eye: [f32; 3]) -> u8 {
+    let (sum, difference) = (eye[0] + eye[2], eye[0] - eye[2]);
+    // A quad turned by up to `SLANT` is seen from that much further back for every block
+    // the camera is to its side. Corners are within 8 blocks of the section, so no more
+    // than 32 to the side of its middle (x + z = 16, x - z = 0).
+    let margin = |side: f32| MARGIN + SLANT * (side.abs() + 32.0);
+    let (across, along) = (margin(difference), margin(sum - 16.0));
+    u8::from(sum >= planes[0] - across)
+        | (u8::from(difference >= planes[1] - along) << 1)
+        | (u8::from(sum <= planes[2] + across) << 2)
+        | (u8::from(difference <= planes[3] + along) << 3)
 }
 
 /// Hidden quads a run is drawn through rather than broken in two: discrete GPUs cull
@@ -241,10 +371,10 @@ const SHOWN_TO_SLOT_MASK: [u8; 64] = {
 };
 
 /// Stack-allocated runs of quads to draw for one layer (at most 4 disjoint runs out of
-/// 7 slots: slots 0, 2, 4, 6).
+/// 7 slots: slots 0, 2, 4, 6; and 6 with the diagonals' 4 slots more).
 #[derive(Clone, Copy, Debug)]
 pub struct Runs {
-    items: [(u32, u32); 4],
+    items: [(u32, u32); 6],
     idx: u8,
     len: u8,
 }
@@ -284,10 +414,37 @@ pub fn runs(counts: &[u32; 7], shown: u8) -> Runs {
 #[inline]
 pub fn runs_with(counts: &[u32; 7], shown: u8, drawn_through: u32) -> Runs {
     let slot_mask = SHOWN_TO_SLOT_MASK[(shown & 0x3F) as usize];
-    let mut items = [(0u32, 0u32); 4];
-    if slot_mask == 0x7F {
-        let total =
-            counts[0] + counts[1] + counts[2] + counts[3] + counts[4] + counts[5] + counts[6];
+    runs_of(counts, u16::from(slot_mask), drawn_through)
+}
+
+/// Like [`runs_with`], for a cutout layer whose quads facing no one direction start with
+/// `diagonals` ([`Facings::diagonals`]), of which those in `diagonals_shown` are drawn.
+#[inline]
+pub fn runs_with_diagonals(
+    counts: &[u32; 7],
+    diagonals: &[u32; 4],
+    shown: u8,
+    diagonals_shown: u8,
+    drawn_through: u32,
+) -> Runs {
+    if diagonals_shown == ALL_DIAGONALS {
+        return runs_with(counts, shown, drawn_through);
+    }
+    let [up, east, south, slanted, north, west, down] = *counts;
+    let [se, ne, nw, sw] = *diagonals;
+    let other = slanted - (se + ne + nw + sw);
+    let counts = [up, east, south, se, ne, nw, sw, other, north, west, down];
+    let slots = u16::from(SHOWN_TO_SLOT_MASK[(shown & 0x3F) as usize]);
+    let mask = (slots & 0b111) | (u16::from(diagonals_shown) << 3) | ((slots & !0b111) << 4);
+    runs_of(&counts, mask, drawn_through)
+}
+
+/// The runs of the groups `counts` that `slot_mask` has a bit for.
+#[inline]
+fn runs_of<const N: usize>(counts: &[u32; N], slot_mask: u16, drawn_through: u32) -> Runs {
+    let mut items = [(0u32, 0u32); 6];
+    if slot_mask == (1 << N) - 1 {
+        let total = counts.iter().sum();
         let len = if total > 0 {
             items[0] = (0, total);
             1
@@ -303,9 +460,9 @@ pub fn runs_with(counts: &[u32; 7], shown: u8, drawn_through: u32) -> Runs {
         let mut start = u32::MAX;
         let mut end = 0u32;
         let mut s = 0usize;
-        while s < 7 {
+        while s < N {
             let n = counts[s];
-            if n > 0 && (slot_mask & (1u8 << s)) != 0 {
+            if n > 0 && (slot_mask & (1u16 << s)) != 0 {
                 if start == u32::MAX {
                     start = first;
                 }
@@ -325,20 +482,20 @@ pub fn runs_with(counts: &[u32; 7], shown: u8, drawn_through: u32) -> Runs {
     let mut len = 0u8;
     let mut slot = 0usize;
     let mut first = 0u32;
-    while slot < 7 {
+    while slot < N {
         // Skip leading hidden or empty slots.
-        while slot < 7 && (counts[slot] == 0 || (slot_mask & (1u8 << slot)) == 0) {
+        while slot < N && (counts[slot] == 0 || (slot_mask & (1u16 << slot)) == 0) {
             first += counts[slot];
             slot += 1;
         }
-        if slot == 7 {
+        if slot == N {
             break;
         }
         let start = first;
         let mut end = first;
-        while slot < 7 {
+        while slot < N {
             let n = counts[slot];
-            if n > 0 && (slot_mask & (1u8 << slot)) != 0 {
+            if n > 0 && (slot_mask & (1u16 << slot)) != 0 {
                 first += n;
                 end = first;
                 slot += 1;
@@ -347,14 +504,14 @@ pub fn runs_with(counts: &[u32; 7], shown: u8, drawn_through: u32) -> Runs {
             // Hidden quads up to the next drawn group: drawn through if few.
             let mut next = slot;
             let mut hidden = 0u32;
-            while next < 7 && (counts[next] == 0 || (slot_mask & (1u8 << next)) == 0) {
+            while next < N && (counts[next] == 0 || (slot_mask & (1u16 << next)) == 0) {
                 hidden += counts[next];
                 next += 1;
             }
-            if hidden > drawn_through || next == 7 {
-                // Skip past trailing hidden slots when `next == 7` or break for a new run.
-                if next == 7 {
-                    slot = 7;
+            if hidden > drawn_through || next == N {
+                // Skip past trailing hidden slots when `next == N` or break for a new run.
+                if next == N {
+                    slot = N;
                 }
                 break;
             }
@@ -403,27 +560,63 @@ mod tests {
         quad(corners)
     }
 
-    /// Whether a camera at `eye` sees the front of a packed quad's first triangle, by the
-    /// sign of its normal against the way to the eye, computed in f64.
-    fn front(quad: &[u8], eye: [f32; 3]) -> bool {
+    /// How far a camera at `eye` is in front of either of a packed quad's triangles (less
+    /// than 0: behind both), by their normals against the way to the eye, in f64.
+    fn ahead(quad: &[u8], eye: [f32; 3]) -> f64 {
         let p = |k: usize| -> [f64; 3] {
             let v = &quad[k * VERTEX_BYTES..];
             std::array::from_fn(|i| {
                 f64::from(position_of(u16::from_le_bytes([v[2 * i], v[2 * i + 1]])))
             })
         };
-        let (a, b, c) = (p(0), p(1), p(2));
-        let (e, f) = (
-            [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
-            [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
-        );
-        let n = [
-            e[1] * f[2] - e[2] * f[1],
-            e[2] * f[0] - e[0] * f[2],
-            e[0] * f[1] - e[1] * f[0],
-        ];
-        let to_eye = std::array::from_fn::<f64, 3, _>(|i| f64::from(eye[i]) - a[i]);
-        n[0] * to_eye[0] + n[1] * to_eye[1] + n[2] * to_eye[2] > 0.0
+        let ahead = |[a, b, c]: [[f64; 3]; 3]| {
+            let (e, f) = (
+                [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+                [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+            );
+            let n = [
+                e[1] * f[2] - e[2] * f[1],
+                e[2] * f[0] - e[0] * f[2],
+                e[0] * f[1] - e[1] * f[0],
+            ];
+            let to_eye = std::array::from_fn::<f64, 3, _>(|i| f64::from(eye[i]) - a[i]);
+            let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if length == 0.0 {
+                return f64::NEG_INFINITY;
+            }
+            (n[0] * to_eye[0] + n[1] * to_eye[1] + n[2] * to_eye[2]) / length
+        };
+        ahead([p(0), p(1), p(2)]).max(ahead([p(2), p(3), p(0)]))
+    }
+
+    /// Whole numbers that look random, the same ones every run.
+    fn numbers(seed: u32) -> impl FnMut() -> u32 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        }
+    }
+
+    /// An upright quad around `at`, `half` blocks to each side of it, whose front looks
+    /// `degrees` from south to east; its upper edge is `lean` further ahead.
+    fn upright(at: [f32; 3], half: f32, degrees: f32, lean: f32) -> Vec<u8> {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let corner = |side: f32, up: f32| {
+            [
+                at[0] + side * half * cos + up * lean * sin,
+                at[1] + up,
+                at[2] - side * half * sin + up * lean * cos,
+            ]
+        };
+        quad([
+            corner(-1.0, 1.0),
+            corner(-1.0, 0.0),
+            corner(1.0, 0.0),
+            corner(1.0, 1.0),
+        ])
     }
 
     #[test]
@@ -538,13 +731,7 @@ mod tests {
     fn a_hidden_group_has_only_quads_seen_from_behind() {
         // Faces in every direction at many places, cameras all round and close to the
         // planes: whatever `shown` leaves out faces away from the camera.
-        let mut state = 0x2545_f491_u32;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state
-        };
+        let mut next = numbers(0x2545_f491);
         let mut layer = Vec::new();
         for _ in 0..300 {
             let d = (next() % 6) as usize;
@@ -572,7 +759,7 @@ mod tests {
                         &layer[i as usize * 4 * VERTEX_BYTES..(i as usize + 1) * 4 * VERTEX_BYTES];
                     if !drawn {
                         hidden += 1;
-                        assert!(!front(q, eye), "a quad facing {eye:?} left out");
+                        assert!(ahead(q, eye) <= 0.0, "a quad facing {eye:?} left out");
                     }
                 }
                 first += n;
@@ -582,6 +769,186 @@ mod tests {
             hidden > 100_000,
             "the test hid too little to mean anything: {hidden}"
         );
+    }
+
+    #[test]
+    fn upright_quads_near_a_diagonal_are_grouped_by_it() {
+        let at = [3.1, 4.0, 5.2];
+        for (diagonal, degrees) in [45.0f32, 135.0, 225.0, 315.0].into_iter().enumerate() {
+            let of = |half, off, lean| classify_diagonal(&upright(at, half, degrees + off, lean));
+            // A plant's half, a flower's stem, and what rounding may leave of an angle.
+            assert_eq!(of(0.636, 0.0, 0.0), Some(diagonal));
+            assert_eq!(of(1.0 / 32.0, 0.0, 0.0), Some(diagonal));
+            assert_eq!(of(0.636, 0.4, 0.0), Some(diagonal));
+            // Turned further, or leaning.
+            assert_eq!(of(0.636, 0.6, 0.0), None);
+            assert_eq!(of(0.636, -0.6, 0.0), None);
+            assert_eq!(of(0.636, 0.0, 0.01), None);
+        }
+        assert_eq!(classify_diagonal(&face(5, [1.0; 3])), None);
+        // Upright on a diagonal, but folded: its triangles face away from each other.
+        let bow = quad([
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+        ]);
+        assert_eq!(classify_diagonal(&bow), None);
+        // A triangle, with two corners in one place, has no second way to face.
+        let triangle = quad([
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+        ]);
+        assert_eq!(classify_diagonal(&triangle), None);
+    }
+
+    #[test]
+    fn a_hidden_diagonal_has_only_quads_seen_from_behind() {
+        const QUAD: usize = 4 * VERTEX_BYTES;
+        let mut next = numbers(0x1b87_3593);
+        let mut part = move || (next() >> 8) as f32 / (1u32 << 24) as f32;
+        let (mut far, mut far_hidden) = (0, 0);
+        for _ in 0..4000 {
+            // Few quads, so that the planes are close to them: plants moved by their
+            // place, stems, models larger than a block, quads turned off the diagonal or
+            // leaning, one or both sides of each.
+            let mut layer = Vec::new();
+            for _ in 0..1 + (part() * 6.0) as usize {
+                let at = [part() * 17.0 - 0.5, part() * 15.0, part() * 17.0 - 0.5];
+                let half = [1.0 / 32.0, 0.25, 0.636, 3.0][(part() * 4.0) as usize];
+                let off = [0.0, 0.0, 0.3, -0.3, 0.45, 2.0][(part() * 6.0) as usize];
+                let lean = if part() < 0.1 { 0.3 } else { 0.0 };
+                let degrees = 45.0 + 90.0 * (part() * 4.0).floor() + off;
+                let mut front = upright(at, half, degrees, lean);
+                if part() < 0.5 {
+                    // Cut the other way.
+                    front.rotate_left(VERTEX_BYTES);
+                }
+                layer.extend(front);
+                if part() < 0.7 {
+                    layer.extend(upright(at, half, degrees + 180.0, -lean));
+                }
+            }
+            let original = layer.clone();
+            let (counts, planes) = group_diagonals(&mut layer, &mut Vec::new(), &mut Vec::new());
+            // The same quads, each diagonal's together and in their order, the others last.
+            let slot = |q: &[u8; QUAD]| classify_diagonal(q).unwrap_or(4);
+            let mut sorted = original.as_chunks::<QUAD>().0.to_vec();
+            sorted.sort_by_key(slot);
+            assert_eq!(layer.as_chunks::<QUAD>().0, sorted);
+            for (d, &n) in counts.iter().enumerate() {
+                assert_eq!(n as usize, sorted.iter().filter(|q| slot(q) == d).count());
+            }
+
+            for _ in 0..40 {
+                // Anywhere in and around the section, far away, or up to 500 blocks along
+                // a quad's plane and next to nothing before or behind it.
+                let (is_far, eye) = match (part() * 3.0) as usize {
+                    0 => (
+                        false,
+                        std::array::from_fn(|_| (part() * 160.0).floor() / 4.0 - 12.0),
+                    ),
+                    1 => {
+                        let (sin, cos) = (part() * std::f32::consts::TAU).sin_cos();
+                        let away = 60.0 + part() * 400.0;
+                        (
+                            true,
+                            [8.0 + sin * away, part() * 80.0 - 40.0, 8.0 + cos * away],
+                        )
+                    }
+                    _ => {
+                        let q = &sorted[(part() * sorted.len() as f32) as usize];
+                        let p = |k: usize, axis: usize| {
+                            let at = k * VERTEX_BYTES + 2 * axis;
+                            position_of(u16::from_le_bytes([q[at], q[at + 1]]))
+                        };
+                        // Two corners across from each other.
+                        let (x, z) = (p(2, 0) - p(0, 0), p(2, 2) - p(0, 2));
+                        let length = x.hypot(z);
+                        let along = (part() - 0.5) * 1000.0 / length;
+                        let before = [0.0, 1e-3, 1e-2, 0.1, 1.0][(part() * 5.0) as usize]
+                            * (part() - 0.5).signum()
+                            / length;
+                        (
+                            false,
+                            [
+                                p(0, 0) + x * along + z * before,
+                                p(0, 1),
+                                p(0, 2) + z * along - x * before,
+                            ],
+                        )
+                    }
+                };
+                let shown = diagonals_shown(&planes, eye);
+                for q in &sorted {
+                    let d = slot(q);
+                    if is_far && d < 4 {
+                        far += 1;
+                    }
+                    if d < 4 && shown & (1 << d) == 0 {
+                        far_hidden += u32::from(is_far);
+                        assert!(
+                            ahead(q, eye) < -f64::from(MARGIN) / 2.0,
+                            "a quad {} before {eye:?} left out",
+                            ahead(q, eye)
+                        );
+                    }
+                }
+            }
+        }
+        // From afar all but the quads close to edge-on: half of all are seen from behind.
+        assert!(
+            far > 100_000 && f64::from(far_hidden) > 0.45 * f64::from(far),
+            "{far_hidden} of {far} left out"
+        );
+    }
+
+    #[test]
+    fn the_diagonals_runs_cover_what_is_shown_and_little_else() {
+        let mut next = numbers(0x9e37_79b9);
+        for _ in 0..200_000 {
+            let mut count = || [0, 1, 9, 16, 17, 70][(next() >> 8) as usize % 6];
+            let split: [u32; 11] = std::array::from_fn(|_| count());
+            let [up, east, south, se, ne, nw, sw, other, north, west, down] = split;
+            let slanted = se + ne + nw + sw + other;
+            let counts = [up, east, south, slanted, north, west, down];
+            let (shown, diagonals) = ((next() >> 8) as u8 & 0x3f, (next() >> 8) as u8 & 0xf);
+            // By quad: whether it is of a group that is drawn.
+            let drawn: Vec<bool> = split
+                .iter()
+                .enumerate()
+                .flat_map(|(slot, &n)| {
+                    let on = match slot {
+                        3..7 => diagonals & (1 << (slot - 3)) != 0,
+                        7 => true,
+                        _ => {
+                            let direction = SLOTS[if slot < 3 { slot } else { slot - 4 }];
+                            shown & (1 << direction.expect("not the middle one")) != 0
+                        }
+                    };
+                    std::iter::repeat_n(on, n as usize)
+                })
+                .collect();
+            for through in [DRAWN_THROUGH_IGPU, DRAWN_THROUGH, u32::MAX] {
+                let runs =
+                    runs_with_diagonals(&counts, &[se, ne, nw, sw], shown, diagonals, through);
+                let mut end = 0;
+                for (i, (start, n)) in runs.enumerate() {
+                    assert!(n > 0 && start >= end, "runs are apart and in order");
+                    assert!(
+                        i == 0 || start - end > through,
+                        "too few hidden to stop for"
+                    );
+                    assert!(!drawn[end as usize..start as usize].contains(&true));
+                    end = start + n;
+                    // It neither starts nor ends with quads that are hidden.
+                    assert!(drawn[start as usize] && drawn[end as usize - 1]);
+                }
+                assert!(!drawn[end as usize..].contains(&true));
+            }
+        }
     }
 
     #[test]

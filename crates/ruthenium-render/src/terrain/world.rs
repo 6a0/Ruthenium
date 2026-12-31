@@ -1485,10 +1485,27 @@ struct Visible {
     /// can be seen from the camera.
     solid: [u32; 7],
     cutout: [u32; 7],
+    /// Its cutout quads that face each diagonal ([`Facings::diagonals`]).
+    diagonals: [u32; 4],
     /// Its translucent draw metadata, if any.
     translucent: Option<VisibleTranslucent>,
     page: u16,
     shown: u8,
+    diagonals_shown: u8,
+}
+
+impl Visible {
+    /// The runs of its cutout quads to draw ([`facing::runs_with`]).
+    #[inline]
+    fn cutout_runs(&self, drawn_through: u32) -> facing::Runs {
+        facing::runs_with_diagonals(
+            &self.cutout,
+            &self.diagonals,
+            self.shown,
+            self.diagonals_shown,
+            drawn_through,
+        )
+    }
 }
 
 /// What the terrain is doing, for the debug text and the logs.
@@ -2394,6 +2411,7 @@ impl WorldRenderer {
                 biome_blend: 2,
                 cutout_leaves: true,
                 greedy_merge: true,
+                group_diagonals: is_igpu,
             },
             colour_maps: assets.colour_maps,
             environment: None,
@@ -4265,6 +4283,7 @@ impl WorldRenderer {
         let tracker_revision = self.tracker.revision();
         let camera = self.camera;
         let face_culling = self.face_culling;
+        let diagonal_culling = face_culling && self.options.group_diagonals;
         let steady = self.visible_cache.is_some_and(|c| {
             c.tracker_revision == tracker_revision
                 && c.draws == self.draws
@@ -4454,6 +4473,11 @@ impl WorldRenderer {
                     } else {
                         0b11_1111
                     };
+                    let diagonals_shown = if diagonal_culling {
+                        facing::diagonals_shown(&mesh.facings.diagonal_planes, eye)
+                    } else {
+                        facing::ALL_DIAGONALS
+                    };
                     if can_sort
                         && let Some(t) = &mesh.translucent
                         && !t.sorting
@@ -4549,6 +4573,7 @@ impl WorldRenderer {
                         cutout_quads: mesh.cutout_quads,
                         solid: mesh.facings.solid,
                         cutout: mesh.facings.cutout,
+                        diagonals: mesh.facings.diagonals,
                         translucent: mesh.translucent.as_ref().map(|t| VisibleTranslucent {
                             index_count: t.index_count,
                             indices: t.indices,
@@ -4557,6 +4582,7 @@ impl WorldRenderer {
                         }),
                         page,
                         shown,
+                        diagonals_shown,
                     });
                 });
             self.visible_animated = visible_animated;
@@ -5037,16 +5063,22 @@ impl WorldRenderer {
                         };
                         self.cutout_items.push((group, v.page, instance as u32));
                     }
-                    let (groups, layer_first) = if layer == 0 {
+                    let (runs, layer_first) = if layer == 0 {
                         if v.solid_quads == 0 {
                             continue;
                         }
-                        (&v.solid, v.first_vertex)
+                        (
+                            facing::runs_with(&v.solid, v.shown, self.drawn_through),
+                            v.first_vertex,
+                        )
                     } else {
                         if !use_cutout_order && v.cutout_quads == 0 {
                             continue;
                         }
-                        (&v.cutout, v.first_vertex + v.solid_quads * 4)
+                        (
+                            v.cutout_runs(self.drawn_through),
+                            v.first_vertex + v.solid_quads * 4,
+                        )
                     };
                     let section_nofog = match nofog_mode {
                         NoFogMode::Never => false,
@@ -5067,7 +5099,7 @@ impl WorldRenderer {
                     } else {
                         pipeline
                     };
-                    for (start, quads) in facing::runs_with(groups, v.shown, self.drawn_through) {
+                    for (start, quads) in runs {
                         let mut quads = quads;
                         let mut first_vertex = layer_first + start * 4;
                         if bound_page != Some(v.page) {
@@ -5511,7 +5543,7 @@ impl WorldRenderer {
                     let rest_layer = if section_nofog { 3u8 } else { 1u8 };
                     let layer_first = v.first_vertex + v.solid_quads * 4;
                     let mut cutout_run_quads = 0u32;
-                    for (start, run) in facing::runs_with(&v.cutout, v.shown, u32::MAX) {
+                    for (start, run) in v.cutout_runs(u32::MAX) {
                         if bound != Some((v.page, section_nofog)) {
                             bound = Some((v.page, section_nofog));
                             let next = self.commands.len() as u32;
@@ -6265,7 +6297,7 @@ impl WorldRenderer {
                     min: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[0][i]),
                     max: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[1][i]),
                     quads: facing::runs_with(&v.solid, v.shown, self.drawn_through)
-                        .chain(facing::runs_with(&v.cutout, v.shown, self.drawn_through))
+                        .chain(v.cutout_runs(self.drawn_through))
                         .map(|run| run.1)
                         .sum(),
                 }
@@ -6926,6 +6958,7 @@ mod tests {
                     biome_blend: 2,
                     cutout_leaves: true,
                     greedy_merge: false,
+                    group_diagonals: false,
                 },
                 biomes: Arc::new(BiomeTints::default()),
                 camera: [0.0; 3],
@@ -6968,6 +7001,7 @@ mod tests {
                 biome_blend: 4,
                 cutout_leaves: true,
                 greedy_merge: false,
+                group_diagonals: false,
             },
             biomes: Arc::new(BiomeTints::default()),
             camera: [0.0; 3],
@@ -7021,6 +7055,7 @@ mod tests {
                     biome_blend: 2,
                     cutout_leaves: true,
                     greedy_merge: false,
+                    group_diagonals: false,
                 },
                 biomes: Arc::new(BiomeTints::default()),
                 camera: [0.0; 3],
@@ -7076,6 +7111,7 @@ mod tests {
             cutout_quads: 0,
             solid: [0; 7],
             cutout: [0; 7],
+            diagonals: [0; 4],
             translucent: Some(VisibleTranslucent {
                 index_count: 6,
                 indices: IndexRange {
@@ -7088,6 +7124,7 @@ mod tests {
             }),
             page: buf as u16,
             shown: 0,
+            diagonals_shown: 0,
         };
         // Back-to-front order: [0: sea/B, 1: sea/A, 2: sea/B, 3: non-coplanar/A, 4: sea/B, 5: lake/A, 6: sea/A]
         let visible = vec![
@@ -7205,9 +7242,11 @@ mod tests {
                 cutout_quads: 0,
                 solid: [0; 7],
                 cutout: [0; 7],
+                diagonals: [0; 4],
                 translucent: None,
                 page: 0,
                 shown: 0,
+                diagonals_shown: 0,
             };
             let fast = screen_aabb(&v, &view.view_projection, view.offset);
             let want = naive(&v, &view.view_projection, view.offset);

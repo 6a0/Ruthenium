@@ -2197,6 +2197,7 @@ mod tests {
                 biome_blend: 2,
                 cutout_leaves: true,
                 greedy_merge: false,
+                group_diagonals: false,
             };
             let mut done = Vec::new();
             while let Some(job) = self.t.next_job(&world.scene, self.camera) {
@@ -2341,6 +2342,7 @@ mod tests {
                 biome_blend: 2,
                 cutout_leaves: true,
                 greedy_merge: false,
+                group_diagonals: false,
             },
             &BiomeTints::default(),
         );
@@ -2396,6 +2398,7 @@ mod tests {
                     biome_blend: 2,
                     cutout_leaves: true,
                     greedy_merge: false,
+                    group_diagonals: false,
                 },
                 &BiomeTints::default(),
             )
