@@ -1802,7 +1802,8 @@ impl GuiItems {
 pub(crate) enum AtlasItemResult {
     /// Model or texture still streaming, or empty stack: draw live and retry next frame.
     Pending,
-    /// Uses translucency, glint, or animated block sprite: draw live and keep uncached while unchanged.
+    /// Uses translucency, glint, or animated block sprite, or shows nothing: draw live and
+    /// keep uncached while unchanged.
     Uncacheable,
     /// Static opaque/cutout 3D model ready to bake into the persistent hotbar slot atlas.
     Static(GuiItems),
@@ -11685,7 +11686,7 @@ impl BlockEntityRenderer {
                 && let Some(profile) = &stack.c.profile
             {
                 let source = self.item_head_source(profile);
-                let Some(look) = self.item_head_look(&source, textures) else {
+                let Some(look) = self.noted_look(&source, textures) else {
                     return;
                 };
                 (skin_layer(&look), look.body, false)
@@ -12256,7 +12257,7 @@ impl BlockEntityRenderer {
             Special::PlayerHead => {
                 let (layer, t) = if let Some(profile) = &c.profile {
                     let source = self.item_head_source(profile);
-                    let Some(look) = self.item_head_look(&source, textures) else {
+                    let Some(look) = self.noted_look(&source, textures) else {
                         return;
                     };
                     (skin_layer(&look), look.body)
@@ -12456,9 +12457,10 @@ impl BlockEntityRenderer {
         Arc::clone(source)
     }
 
-    /// The look of a head that is an item; one whose skin is still on its way is noted
-    /// ([`Self::note_unsettled`]), so that its default is not kept for good.
-    fn item_head_look(
+    /// The look of a head that is an item, or of a face in a GUI; one whose skin is still
+    /// on its way is noted ([`Self::note_unsettled`]), so that its default is not kept for
+    /// good.
+    fn noted_look(
         &mut self,
         source: &Arc<SkinSource>,
         textures: &TextureTable,
@@ -12978,6 +12980,14 @@ impl BlockEntityRenderer {
         self.skins.revision()
     }
 
+    /// Whether every skin stays that was wanted once. Past the cap those not wanted for
+    /// longest go: what is kept with a face in it has to be gathered again, to want it.
+    /// (With a budget they go sooner, but then none counts as settled.)
+    #[inline]
+    pub fn skins_under_cap(&self) -> bool {
+        self.skins.is_under_cap()
+    }
+
     /// Whether a glyph page texture has strictly binary (`{0, 255}`) alpha values.
     pub fn page_binary_alpha(&self, tex: u32) -> bool {
         self.pages.page_binary_alpha(tex)
@@ -13056,7 +13066,9 @@ impl BlockEntityRenderer {
                 AtlasItemResult::Uncacheable
             }
         } else {
-            AtlasItemResult::Pending
+            // (An empty or unknown model, or one without room among the meshes: gathered
+            // live it shows as soon as there is room.)
+            AtlasItemResult::Uncacheable
         };
         self.instances.clear();
         self.sorted.clear();
@@ -13258,7 +13270,8 @@ impl BlockEntityRenderer {
 
     /// What the HUD draws over its items: its quads, with its texts and the faces each
     /// where it belongs between them. A glyph whose picture has not arrived yet is left
-    /// out. Returns how many of the quads are glyphs'.
+    /// out, and a face whose skin has not is noted ([`Self::unsettled`]). Returns how many
+    /// of the quads are glyphs'.
     pub fn gui_over(
         &mut self,
         layout: &HudLayout,
@@ -13268,7 +13281,7 @@ impl BlockEntityRenderer {
         let mut glyphs = 0;
         weave(layout, false, out, |piece, out| match piece {
             Woven::Face(face) => {
-                if let Some(look) = self.skins.look(&face.skin, textures) {
+                if let Some(look) = self.noted_look(&face.skin, textures) {
                     out.extend(face_quads(face, look.body));
                 }
             }

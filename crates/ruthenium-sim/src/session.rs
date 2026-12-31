@@ -11814,6 +11814,99 @@ mod tests {
         assert!(bumps(&mut r, false, gone(7)));
     }
 
+    /// The player list is drawn from frame to frame as it was until the revision says that
+    /// it changed: with everything that is on it, and when it comes and goes.
+    #[test]
+    fn what_the_player_list_shows_bumps_hud_revision() {
+        let mut r = start(None);
+        let held = || FrameInput {
+            player_list: true,
+            ..FrameInput::default()
+        };
+        let mut before = r.frame(5);
+        let mut changed = |r: &mut Rig, input: FrameInput| {
+            let after = r.frame_with(1, input);
+            assert_eq!(after.ticks, before.ticks, "the packet alone");
+            let changed = after.hud.texts.players != before.hud.texts.players;
+            let bumped = after.hud_revision != before.hud_revision;
+            before = after;
+            (changed, bumped)
+        };
+        assert_eq!(changed(&mut r, held()), (true, true));
+        assert_eq!(changed(&mut r, held()), (false, false));
+        let entry = || play::PlayerInfoEntry {
+            uuid: 9,
+            name: Some("Kai".into()),
+            listed: Some(true),
+            ..Default::default()
+        };
+        // (An objective is not on the list until it is put there.)
+        r.packet(play::Clientbound::SetObjective {
+            name: "o".into(),
+            method: 0,
+            display_name: Some(Tag::String("Points".into())),
+            hearts: false,
+            number_format: None,
+        });
+        assert_eq!(changed(&mut r, held()), (false, false));
+        let packets = [
+            play::Clientbound::PlayerInfoUpdate {
+                actions: play::PLAYER_INFO_ADD,
+                entries: vec![entry()],
+            },
+            play::Clientbound::PlayerInfoUpdate {
+                actions: play::PLAYER_INFO_GAME_MODE,
+                entries: vec![play::PlayerInfoEntry {
+                    game_mode: Some(play::SPECTATOR),
+                    ..entry()
+                }],
+            },
+            play::Clientbound::PlayerInfoUpdate {
+                actions: 0,
+                entries: vec![play::PlayerInfoEntry {
+                    latency: Some(500),
+                    show_hat: Some(true),
+                    ..entry()
+                }],
+            },
+            play::Clientbound::TabList {
+                header: Tag::String("top".into()),
+                footer: Tag::String("end".into()),
+            },
+            play::Clientbound::SetPlayerTeam {
+                name: "t".into(),
+                method: 0,
+                parameters: Some(play::TeamParameters {
+                    display_name: Tag::String("Team".into()),
+                    prefix: Tag::String("[T] ".into()),
+                    suffix: Tag::String(String::new()),
+                    name_tag_visibility: 0,
+                    collision_rule: 0,
+                    color: None,
+                    options: 0,
+                }),
+                players: vec!["Kai".into()],
+            },
+            play::Clientbound::SetDisplayObjective {
+                slot: 0,
+                objective: "o".into(),
+            },
+            play::Clientbound::SetScore {
+                owner: "Kai".into(),
+                objective: "o".into(),
+                score: 3,
+                display: None,
+                number_format: None,
+            },
+            play::Clientbound::PlayerInfoRemove { ids: vec![9] },
+        ];
+        for (i, packet) in packets.into_iter().enumerate() {
+            r.packet(packet);
+            assert_eq!(changed(&mut r, held()), (true, true), "{i}");
+        }
+        assert_eq!(changed(&mut r, FrameInput::default()), (true, true));
+    }
+
     #[test]
     fn steady_survival_ticks_do_not_bump_hud_revision() {
         let mut r = at_rest(None);

@@ -66,7 +66,9 @@ pub use self::parts::{
 };
 pub use self::saturation::{SaturationRim, SaturationStyle, saturation_flashes};
 use self::text::Words;
-pub use self::text::{HudFace, HudMemory, HudText, TextLine, overlay_holds, title_holds};
+pub use self::text::{
+    HudFace, HudMemory, HudText, TextLine, boss_width, overlay_holds, title_holds,
+};
 use crate::draw::{DrawList, SpriteInfo, Sprites};
 
 const WHITE: u32 = 0xFFFF_FFFF;

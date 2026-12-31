@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Fast non-cryptographic FxHash-style hasher for internal HUD lookup caches (`lines`, `healths`).
 #[derive(Default)]
@@ -82,7 +83,7 @@ use ruthenium_protocol::nbt::{Compound, Tag};
 use ruthenium_protocol::text::{Lang, Style, StyledText};
 use ruthenium_sim::avatar::SkinSource;
 use ruthenium_sim::hud_text::{
-    CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, ListedPlayer, Overlay, Title,
+    BossBar, CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, ListedPlayer, Overlay, Title,
 };
 
 use super::advancements::progress_tag;
@@ -1060,9 +1061,7 @@ impl HudLayout {
         for bar in v.hud.texts.bosses.iter() {
             let x = v.width / 2 - 91;
             let (color, notches) = (usize::from(bar.color), usize::from(bar.overlay));
-            let progress = bar.progress(v.now);
-            // `Mth.lerpDiscrete`.
-            let full = mth::floor_f32(progress * 181.0) + i32::from(progress > 0.0);
+            let full = boss_width(bar, v.now);
             let bg_covers = s
                 .boss_progress_covers_bg
                 .get(color)
@@ -2318,6 +2317,13 @@ fn overlay_alpha(overlay: &Overlay, partial: f32) -> i32 {
     ((t * 255.0 / 20.0) as i32).min(255)
 }
 
+/// How many of a boss bar's 182 units are full at `now` (`Mth.lerpDiscrete`): all that is
+/// drawn of its progress.
+pub fn boss_width(bar: &BossBar, now: Instant) -> i32 {
+    let progress = bar.progress(now);
+    mth::floor_f32(progress * 181.0) + i32::from(progress > 0.0)
+}
+
 /// Whether the message over the hotbar looks the same from frame to frame: it neither
 /// fades yet nor goes round the rainbow.
 pub fn overlay_holds(overlay: &Overlay, partial: f32) -> bool {
@@ -3517,6 +3523,23 @@ mod tests {
         assert_eq!(full(0.0), [182, 182]);
         assert_eq!(full(0.001), [182, 182, 1, 1]);
         assert_eq!(full(1.0), [182, 182, 182, 182]);
+        // A bar is drawn otherwise when `boss_width` changes and only then: whoever keeps
+        // the HUD from frame to frame goes by it.
+        let drawn = |thousandths: u16| {
+            let bosses = Arc::new(vec![bar(1, "", f32::from(thousandths) / 1000.0, 0, 1)]);
+            let width = boss_width(&bosses[0], Instant::now());
+            let l = lay(HudTexts {
+                bosses,
+                ..HudTexts::default()
+            });
+            (width, l.layout.over.quads().to_vec())
+        };
+        let mut before = drawn(0);
+        for thousandths in 1..=1000 {
+            let after = drawn(thousandths);
+            assert_eq!(before.0 == after.0, before.1 == after.1, "{thousandths}");
+            before = after;
+        }
         // A third of the height is the most they take: 80 of 240.
         let many = (0..9).map(|i| bar(i, "n", 0.0, 0, 0)).collect();
         let l = lay(HudTexts {
