@@ -10,35 +10,25 @@
 pub struct SuffixArray {
     /// The element of each string added (`list`).
     list: Vec<usize>,
+    /// The strings' characters, a -1 after each string's.
     chars: Vec<i32>,
-    word_starts: Vec<usize>,
-    suffix_to_t: Vec<usize>,
-    offsets: Vec<usize>,
+    /// The string each of `chars` is of.
+    strings: Vec<u32>,
+    /// Where each suffix starts in `chars`, in the array's order (`generate`).
+    suffixes: Vec<u32>,
     max_string_length: usize,
 }
 
-/// The sort's state: `lefts`, `rights` and `reverse` move together.
-struct Sorting {
-    lefts: Vec<i32>,
-    rights: Vec<i32>,
-    reverse: Vec<usize>,
-}
+/// The sort's state: each suffix with its rank, which alone is compared.
+struct Sorting(Vec<(u32, u32)>);
 
 impl Sorting {
     fn compare(&self, a: usize, b: usize) -> std::cmp::Ordering {
-        if self.lefts[a] == self.lefts[b] {
-            self.rights[a].cmp(&self.rights[b])
-        } else {
-            self.lefts[a].cmp(&self.lefts[b])
-        }
+        self.0[a].0.cmp(&self.0[b].0)
     }
 
     fn swap(&mut self, a: usize, b: usize) {
-        if a != b {
-            self.lefts.swap(a, b);
-            self.rights.swap(a, b);
-            self.reverse.swap(a, b);
-        }
+        self.0.swap(a, b);
     }
 
     /// fastutil's `Arrays.med3`.
@@ -166,6 +156,19 @@ impl Sorting {
     }
 }
 
+/// The suffixes sorted by rank (a counting sort: a rank is how many suffixes are lower,
+/// so the place of the first that has it).
+fn by_rank(ranks: &[u32], suffixes: impl Iterator<Item = usize>) -> Vec<u32> {
+    let mut place: Vec<u32> = (0..ranks.len() as u32).collect();
+    let mut sorted = vec![0; ranks.len()];
+    for s in suffixes {
+        let p = &mut place[ranks[s] as usize];
+        sorted[*p as usize] = s as u32;
+        *p += 1;
+    }
+    sorted
+}
+
 impl SuffixArray {
     pub fn new() -> SuffixArray {
         SuffixArray::default()
@@ -174,62 +177,80 @@ impl SuffixArray {
     /// `add`: one of an element's strings.
     pub fn add(&mut self, element: usize, text: &[u16]) {
         self.max_string_length = self.max_string_length.max(text.len());
-        let index = self.list.len();
-        self.list.push(element);
-        self.word_starts.push(self.chars.len());
-        for (i, &c) in text.iter().enumerate() {
-            self.suffix_to_t.push(index);
-            self.offsets.push(i);
-            self.chars.push(i32::from(c));
-        }
-        self.suffix_to_t.push(index);
-        self.offsets.push(text.len());
+        self.chars.extend(text.iter().map(|&c| i32::from(c)));
         self.chars.push(-1);
+        self.strings
+            .resize(self.chars.len(), self.list.len() as u32);
+        self.list.push(element);
     }
 
     /// `generate`: the suffixes sorted by their first characters, doubling while twice
     /// the count is below the longest string (so not always by all of them).
+    ///
+    /// Vanilla sorts them all anew at each doubling, with a quick sort that leaves those
+    /// alike so far in an order of its own. A search sees that order only where they go
+    /// on differently: only then is its last sort done here too.
     pub fn generate(&mut self) {
         let char_count = self.chars.len();
-        let mut positions = self.chars.clone();
-        let mut s = Sorting {
-            lefts: vec![0; char_count],
-            rights: vec![0; char_count],
-            reverse: vec![0; char_count],
-        };
         let max = char_count.min(self.max_string_length);
+        // (Never sorted, all of them are the first: vanilla's too.)
+        self.suffixes = vec![0; char_count];
+        if max > 2 {
+            let ranks;
+            (self.suffixes, ranks) = self.sort(max);
+            let text = |s: u32| self.chars[s as usize..].iter().take_while(|&&c| c != -1);
+            let alike = |a: u32, b: u32| ranks[a as usize] == ranks[b as usize];
+            let mut pairs = self.suffixes.windows(2);
+            if pairs.any(|w| alike(w[0], w[1]) && !text(w[0]).eq(text(w[1]))) {
+                let mut s = Sorting(ranks.into_iter().zip(0..).collect());
+                s.quick_sort(0, char_count);
+                self.suffixes = s.0.into_iter().map(|(_, s)| s).collect();
+            }
+        }
+    }
+
+    /// The suffixes sorted as far as `generate` goes, and how many are lower than each.
+    fn sort(&self, max: usize) -> (Vec<u32>, Vec<u32>) {
+        let char_count = self.chars.len();
+        // By the first character: the ends (-1) come first.
+        let mut lower = vec![0; 0x1_0002];
+        for &c in &self.chars {
+            lower[(c + 2) as usize] += 1;
+        }
+        for c in 1..lower.len() {
+            lower[c] += lower[c - 1];
+        }
+        let mut ranks: Vec<u32> = (self.chars.iter())
+            .map(|&c| lower[(c + 1) as usize])
+            .collect();
+        let mut sorted = by_rank(&ranks, 0..char_count);
         let mut count = 1;
         while count * 2 < max {
-            for i in 0..char_count {
-                s.lefts[i] = positions[i];
-                s.rights[i] = if i + count < char_count {
-                    positions[i + count]
+            // In the order of their second halves (none, the lowest, near the end), then by
+            // their first.
+            let second = (sorted.iter()).filter_map(|&s| (s as usize).checked_sub(count));
+            sorted = by_rank(&ranks, (char_count - count..char_count).chain(second));
+            let halves = |s: usize| (ranks[s], ranks.get(s + count));
+            let mut next = vec![0; char_count];
+            for i in 1..char_count {
+                let (s, before) = (sorted[i] as usize, sorted[i - 1] as usize);
+                next[s] = if halves(s) == halves(before) {
+                    next[before]
                 } else {
-                    -2
+                    i as u32
                 };
-                s.reverse[i] = i;
             }
-            s.quick_sort(0, char_count);
-            for i in 0..char_count {
-                if i > 0 && s.lefts[i] == s.lefts[i - 1] && s.rights[i] == s.rights[i - 1] {
-                    positions[s.reverse[i]] = positions[s.reverse[i - 1]];
-                } else {
-                    positions[s.reverse[i]] = i as i32;
-                }
-            }
+            ranks = next;
             count *= 2;
         }
-        // (Never sorted, `reverse` is all zeros: vanilla's too.)
-        self.suffix_to_t = s.reverse.iter().map(|&i| self.suffix_to_t[i]).collect();
-        self.offsets = s.reverse.iter().map(|&i| self.offsets[i]).collect();
+        (sorted, ranks)
     }
 
     fn compare(&self, text: &[u16], index: usize) -> std::cmp::Ordering {
         use std::cmp::Ordering::*;
-        let start = self.word_starts[self.suffix_to_t[index]];
-        let offset = self.offsets[index];
+        let start = self.suffixes[index] as usize;
         for (i, &c) in text.iter().enumerate() {
-            let p = self.chars[start + offset + i];
+            let p = self.chars[start + i];
             if p == -1 {
                 return Greater;
             }
@@ -248,7 +269,7 @@ impl SuffixArray {
     /// them, in their order.
     pub fn search(&self, text: &[u16]) -> Vec<usize> {
         use std::cmp::Ordering::*;
-        let suffix_count = self.suffix_to_t.len();
+        let suffix_count = self.suffixes.len();
         let (mut low, mut high) = (0, suffix_count);
         while low < high {
             let mid = low + (high - low) / 2;
@@ -271,12 +292,13 @@ impl SuffixArray {
                 high = mid;
             }
         }
-        let mut adds: Vec<usize> = self.suffix_to_t[lower..low].to_vec();
+        let string = |&s: &u32| self.strings[s as usize];
+        let mut adds: Vec<u32> = self.suffixes[lower..low].iter().map(string).collect();
         adds.sort_unstable();
         adds.dedup();
         let mut out: Vec<usize> = Vec::with_capacity(adds.len());
         for t in adds {
-            let e = self.list[t];
+            let e = self.list[t as usize];
             if !out.contains(&e) {
                 out.push(e);
             }
@@ -287,6 +309,10 @@ impl SuffixArray {
 
 /// UTF-16 units of `s` as `toLowerCase(Locale.ROOT)` makes it.
 pub fn lower(s: &str) -> Vec<u16> {
+    if s.is_ascii() {
+        let lower = |c: u8| u16::from(c.to_ascii_lowercase());
+        return s.bytes().map(lower).collect();
+    }
     s.to_lowercase().encode_utf16().collect()
 }
 
@@ -487,12 +513,9 @@ pub fn search_line(line: &str) -> Option<Vec<u16>> {
         }
         stripped.push(c);
     }
-    let units: Vec<u16> = stripped.encode_utf16().collect();
-    let trimmed = java_trim(&units);
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(lower(&String::from_utf16_lossy(trimmed)))
+    // (As `java_trim` does.)
+    let trimmed = stripped.trim_matches(|c| c <= ' ');
+    (!trimmed.is_empty()).then(|| lower(trimmed))
 }
 
 #[cfg(test)]
@@ -537,6 +560,84 @@ mod tests {
         );
         assert_eq!(search_line("   "), None);
         assert_eq!(search_line("\u{a7}zx"), Some(lower("\u{a7}zx")));
+        // (Java's `trim`: controls go, a no-break space stays.)
+        let line = "\t\u{a0}\u{c9}PÉE Ab\u{1}\n";
+        let units: Vec<u16> = "\u{a0}épée ab".encode_utf16().collect();
+        assert_eq!(search_line(line), Some(units));
+    }
+
+    /// The array as vanilla leaves it: the quick sort at every doubling.
+    fn vanilla(a: &SuffixArray) -> SuffixArray {
+        let n = a.chars.len();
+        let mut positions = a.chars.clone();
+        let mut suffixes = vec![0; n];
+        let mut count = 1;
+        while count * 2 < n.min(a.max_string_length) {
+            let half = |i: usize| positions.get(i).copied().unwrap_or(-2);
+            let pairs: Vec<(i32, i32)> = (0..n).map(|i| (half(i), half(i + count))).collect();
+            let mut ranks = pairs.clone();
+            ranks.sort();
+            ranks.dedup();
+            let rank = |p| ranks.binary_search(p).unwrap() as u32;
+            let mut s = Sorting(pairs.iter().map(rank).zip(0..).collect());
+            s.quick_sort(0, n);
+            for i in 0..n {
+                let (rank, at) = s.0[i];
+                positions[at as usize] = match i.checked_sub(1).map(|i| s.0[i]) {
+                    Some((r, before)) if r == rank => positions[before as usize],
+                    _ => i as i32,
+                };
+            }
+            suffixes = s.0.iter().map(|&(_, s)| s).collect();
+            count *= 2;
+        }
+        SuffixArray {
+            suffixes,
+            ..a.clone()
+        }
+    }
+
+    /// Strings of few letters, some all beginning alike, and searches of any length:
+    /// what is found is what vanilla's array gives, also where that is not all there is.
+    #[test]
+    fn searches_find_what_a_quick_sort_at_every_doubling_finds() {
+        let mut seed = 0x5EA4_C402_u64;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) % n as u64) as usize
+        };
+        let mut missed = 0;
+        for case in 0..1000 {
+            let letters = 1 + next(4);
+            let longest = next(70);
+            let alike = next(2) * next(longest + 1);
+            let mut text = |alike: usize, len: usize| -> Vec<u16> {
+                (0..len)
+                    .map(|i| 97 + if i < alike { 0 } else { next(letters) as u16 })
+                    .collect()
+            };
+            let strings: Vec<Vec<u16>> = (0..case % 60)
+                .map(|i| text(alike, (i * 7) % (longest + 1)))
+                .collect();
+            let mut a = SuffixArray::new();
+            for (i, s) in strings.iter().enumerate() {
+                a.add(i / 2, s);
+            }
+            a.generate();
+            let want = vanilla(&a);
+            for i in 0..40 {
+                let q = text(alike * (i % 2), 1 + (i * 11) % (longest + 1));
+                let found = a.search(&q);
+                assert_eq!(found, want.search(&q), "case {case}: {q:?}");
+                let there = |s: &Vec<u16>| s.windows(q.len()).any(|w| w == q);
+                missed += (strings.iter().enumerate())
+                    .filter(|(i, s)| there(s) && !found.contains(&(i / 2)))
+                    .count();
+            }
+        }
+        assert!(missed > 0, "no search saw the quick sort's order");
     }
 }
 

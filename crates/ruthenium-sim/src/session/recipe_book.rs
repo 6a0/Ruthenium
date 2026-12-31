@@ -17,6 +17,8 @@ use crate::menu::creative::search::{self, FullTextTree};
 use crate::recipe_book::component::{BookKind, BookView, Env, RecipeBook};
 use crate::recipe_book::{ClientRecipeBook, Resolve};
 
+type Language = Arc<HashMap<String, String>>;
+
 /// The recipe book as drawn: the widget's view, and the tooltip of the recipe button or
 /// the ghost slot under the pointer.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,8 +34,9 @@ pub(super) struct RecipeBooks {
     /// The widget of the screen open, if it has one.
     pub(super) screen: Option<RecipeBook>,
     /// The recipe search tree (`SessionSearchTrees.updateRecipes`), for the book's
-    /// generation and the language it was made in.
-    search: Option<(u64, usize, Arc<FullTextTree>)>,
+    /// generation and the language it was made in (held, so that no later one gets its
+    /// address).
+    search: Option<(u64, Language, Arc<FullTextTree>)>,
     /// The book took the key whose bindings come next.
     swallow_key: bool,
     /// When the last frame drew the book (its slots' items turn with the time).
@@ -62,7 +65,7 @@ fn plain_line(
 impl Game {
     /// Runs `f` on the book's widget (if a screen with one is open) with what it reads;
     /// then sends what it sent.
-    fn with_recipe_book<R>(
+    pub(super) fn with_recipe_book<R>(
         &mut self,
         f: impl FnOnce(&mut RecipeBook, &mut Env<'_>) -> R,
     ) -> Option<R> {
@@ -75,7 +78,6 @@ impl Game {
             .collect();
         let item_tags = self.containers.work.item_tags();
         let language = self.containers.work.language.clone();
-        let lang_id = Arc::as_ptr(&language) as usize;
         let RecipeBooks {
             book,
             screen,
@@ -87,10 +89,10 @@ impl Game {
         let mut find = |book: &ClientRecipeBook, text: &str| -> HashSet<usize> {
             let fresh = search
                 .as_ref()
-                .is_some_and(|(g, l, _)| *g == book.generation && *l == lang_id);
+                .is_some_and(|(g, l, _)| *g == book.generation && Arc::ptr_eq(l, &language));
             if !fresh {
                 let tree = recipe_search_tree(book, &resolve, &language);
-                *search = Some((book.generation, lang_id, Arc::new(tree)));
+                *search = Some((book.generation, language.clone(), Arc::new(tree)));
             }
             let Some((_, _, tree)) = search.as_ref() else {
                 return HashSet::new();

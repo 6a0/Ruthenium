@@ -27,6 +27,59 @@ fn open(r: &mut Rig, id: i32, name: &str) {
     assert!(r.game.container_screen_open());
 }
 
+/// The recipe book's search reads the language in use, also when it changed twice since
+/// the last search (a new one may take the address of one that went).
+#[test]
+fn the_recipe_search_follows_the_language() {
+    use ruthenium_data::v26_3::registries::DataComponentType;
+    use ruthenium_protocol::item::{Component, ComponentPatch, ItemStack};
+    use ruthenium_protocol::recipe::{
+        RecipeBookAddEntry, RecipeDisplay, RecipeDisplayEntry, SlotDisplay,
+    };
+    let kind = DataComponentType::CustomName.id() as i32;
+    let mut data = Vec::new();
+    let name = translation("the.name", Vec::new());
+    ruthenium_protocol::nbt::write_network(&mut data, &name).unwrap();
+    let named = ItemStack {
+        item: Item::Stick.id() as i32,
+        count: 1,
+        patch: ComponentPatch {
+            added: vec![(kind, Component::Other { kind, data })],
+            ..ComponentPatch::default()
+        },
+    };
+    let mut r = start(None);
+    r.packet(play::Clientbound::RecipeBookAdd {
+        entries: vec![RecipeBookAddEntry {
+            contents: RecipeDisplayEntry {
+                id: 0,
+                display: RecipeDisplay::Stonecutter {
+                    input: SlotDisplay::Empty,
+                    result: SlotDisplay::ItemStack(named),
+                    station: SlotDisplay::Empty,
+                },
+                group: None,
+                category: 0,
+                crafting_requirements: None,
+            },
+            flags: 0,
+        }],
+        replace: true,
+    });
+    open(&mut r, 1, "minecraft:crafting");
+    for i in 0..100 {
+        let name = format!("name{i}");
+        for name in ["", &name] {
+            let language = HashMap::from([("the.name".into(), name.into())]);
+            r.game.containers.work.language = Arc::new(language);
+        }
+        let found = r
+            .game
+            .with_recipe_book(|_, env| (env.search)(env.book, &name));
+        assert_eq!(found.unwrap().len(), 1, "{name}");
+    }
+}
+
 /// The menus' packets sent.
 fn sent(r: &mut Rig) -> Vec<Vec<u8>> {
     let menus = [
