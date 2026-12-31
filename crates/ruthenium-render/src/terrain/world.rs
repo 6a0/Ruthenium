@@ -1263,6 +1263,30 @@ const DISCRETIONARY_STAGE_BYTES: u64 = 512 << 10;
 /// Per-frame discretionary translucent re-sort placement caps during steady gameplay.
 const DISCRETIONARY_SORT_CAP: usize = 4;
 const DISCRETIONARY_SORT_BYTES: u64 = 64 << 10;
+/// The mesh caps above, [`JOBS_PER_WORKER`] and [`MAX_PENDING`] are for frames this far
+/// apart at most. Frames further apart (VSync, a slow GPU) take more each: a worker needs
+/// some 0.5 ms for a mesh and would wait for the next frame, and the chunks with it.
+const SHORT_FRAME: Duration = Duration::from_millis(4);
+const MAX_SHARES: usize = 4;
+
+/// The usual time between frames.
+#[derive(Debug, Default)]
+struct FrameSpacing {
+    last: Option<Instant>,
+    apart: Duration,
+}
+
+impl FrameSpacing {
+    /// How many short frames' meshes the frame at `now` takes. One long frame changes little.
+    fn shares(&mut self, now: Instant) -> usize {
+        if let Some(last) = self.last.replace(now) {
+            let apart = now.saturating_duration_since(last).min(8 * SHORT_FRAME);
+            self.apart = (self.apart * 7 + apart) / 8;
+        }
+        let shares = self.apart.as_secs_f64() / SHORT_FRAME.as_secs_f64();
+        (shares.round() as usize).clamp(1, MAX_SHARES)
+    }
+}
 
 /// Where a result is between its worker and the screen.
 enum Stage {
@@ -1614,6 +1638,7 @@ pub(crate) struct WorldRenderer {
     /// Latches once the initial join/reload mesh queue drains so discretionary streaming
     /// budgets only engage during steady gameplay and never slow initial world loads.
     initial_load_done: bool,
+    frame_spacing: FrameSpacing,
     lightmap: Option<TextureId>,
     lightmap_inputs: LightmapInputs,
     /// CPU copy of the 16×16 lightmap texels as packed `0x00BB_GGRR` (indexed by `(sky << 4) | block`)
@@ -2256,6 +2281,7 @@ impl WorldRenderer {
             last_animated_mask: 0,
             has_drawn_terrain: false,
             initial_load_done: false,
+            frame_spacing: FrameSpacing::default(),
             lightmap: None,
             lightmap_inputs: LightmapInputs::default(),
             lightmap_rgb: lightmap_rgb_from(&LightmapInputs::default().texels()),
@@ -2981,11 +3007,14 @@ impl WorldRenderer {
         }
 
         let budget_active = self.initial_load_done && uploads.phase() == UploadPhase::Gameplay;
-        let byte_cap = if self.pool.is_direct() {
-            DISCRETIONARY_DIRECT_BYTES
-        } else {
-            DISCRETIONARY_STAGE_BYTES
-        };
+        let shares = self.frame_spacing.shares(Instant::now());
+        let mesh_cap = DISCRETIONARY_MESH_CAP * shares;
+        let byte_cap = shares as u64
+            * if self.pool.is_direct() {
+                DISCRETIONARY_DIRECT_BYTES
+            } else {
+                DISCRETIONARY_STAGE_BYTES
+            };
         // Pass 1: advance urgent player edits and every already-in-flight entry first so
         // edits never wait and finished worker-staging reservations are released before
         // new `Stage::Waiting` meshes ask for room.
@@ -3025,8 +3054,7 @@ impl WorldRenderer {
         } else {
             let mut disc_count = 0usize;
             let mut disc_bytes = 0u64;
-            while disc_count == 0 || (disc_count < DISCRETIONARY_MESH_CAP && disc_bytes < byte_cap)
-            {
+            while disc_count == 0 || (disc_count < mesh_cap && disc_bytes < byte_cap) {
                 let best = self
                     .pending
                     .iter()
@@ -3075,7 +3103,7 @@ impl WorldRenderer {
             self.initial_load_done = true;
         }
 
-        let limit = self.workers.thread_count() * JOBS_PER_WORKER;
+        let limit = self.workers.thread_count() * JOBS_PER_WORKER * shares;
         self.work_batch.clear();
         loop {
             let urgent_waiting = self.tracker.has_urgent();
@@ -3085,9 +3113,9 @@ impl WorldRenderer {
                 limit
             };
             let pending_cap = if urgent_waiting {
-                MAX_PENDING + URGENT_HEADROOM
+                MAX_PENDING * shares + URGENT_HEADROOM
             } else {
-                MAX_PENDING
+                MAX_PENDING * shares
             };
             let queued = self.workers.jobs_out() + self.work_batch.len();
             if queued >= job_cap || queued + self.pending.len() >= pending_cap {
@@ -6671,6 +6699,30 @@ mod tests {
         // A section the results do not reach is left as it is.
         assert_eq!(o.learn(&[boxed(9, 2, 5, true)]), (0, 0));
         assert_eq!(o.hidden[2], 6);
+    }
+
+    #[test]
+    fn frames_further_apart_take_more_meshes_each() {
+        let after = |frames: &[u64]| {
+            let (mut s, mut now) = (FrameSpacing::default(), Instant::now());
+            let mut shares = s.shares(now);
+            for ms in frames {
+                now += Duration::from_millis(*ms);
+                shares = s.shares(now);
+            }
+            shares
+        };
+        assert_eq!(after(&[]), 1);
+        assert_eq!(after(&[1; 50]), 1);
+        // 240, 144 and 60 Hz, and slower than that.
+        assert_eq!(after(&[4; 50]), 1);
+        assert_eq!(after(&[7; 50]), 2);
+        assert_eq!(after(&[16; 50]), 4);
+        assert_eq!(after(&[200; 50]), 4);
+        // A single long frame is not the usual one.
+        let mut frames = [1; 50];
+        frames[49] = 100;
+        assert_eq!(after(&frames), 1);
     }
 
     #[test]
