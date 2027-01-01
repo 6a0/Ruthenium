@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use crate::wire::{Reader, WireError};
+use crate::wire::{ENTRY, Reader, WireError};
 
 /// Bits per entry of a global palette (`Mth.ceillog2` of the registry's size).
 pub fn global_bits(count: usize) -> u32 {
@@ -349,13 +349,15 @@ impl From<Vec<u8>> for Sections {
 }
 
 impl Sections {
-    /// Reads a raw buffer now (the connection thread).
-    pub fn read(&mut self, biome_bits: u32) {
+    /// Reads a raw buffer now (the connection thread). Returns about what the sections
+    /// take in memory besides the buffer's bytes.
+    pub fn read(&mut self, biome_bits: u32) -> usize {
         let Sections::Raw(data) = self else {
-            return;
+            return 0;
         };
         let mut r = Reader::new(data);
-        let mut sections = Vec::with_capacity(32);
+        // (A section is at least 8 bytes.)
+        let mut sections = Vec::with_capacity(data.len().div_ceil(8).min(32));
         let mut error = None;
         while r.remaining() > 0 {
             match read_section(&mut r, biome_bits) {
@@ -366,11 +368,13 @@ impl Sections {
                 }
             }
         }
+        let taken = sections.len() * ENTRY;
         *self = Sections::Read {
             biome_bits,
             sections,
             error,
         };
+        taken
     }
 
     /// The first `n` sections (`replaceWithPacketData`: one for each of the level's;
@@ -422,13 +426,14 @@ impl From<Vec<u8>> for Biomes {
 }
 
 impl Biomes {
-    /// Reads a raw buffer now (the connection thread).
-    pub fn read(&mut self, biome_bits: u32) {
+    /// Reads a raw buffer now (the connection thread), as [`Sections::read`].
+    pub fn read(&mut self, biome_bits: u32) -> usize {
         let Biomes::Raw(data) = self else {
-            return;
+            return 0;
         };
         let mut r = Reader::new(data);
-        let mut biomes = Vec::with_capacity(32);
+        // (A container is at least 2 bytes.)
+        let mut biomes = Vec::with_capacity(data.len().div_ceil(2).min(32));
         let mut error = None;
         while r.remaining() > 0 {
             match read_biomes(&mut r, biome_bits) {
@@ -439,11 +444,13 @@ impl Biomes {
                 }
             }
         }
+        let taken = biomes.len() * ENTRY;
         *self = Biomes::Read {
             biome_bits,
             biomes,
             error,
         };
+        taken
     }
 
     /// The first `n` containers (`replaceBiomes`: one for each of the chunk's sections),

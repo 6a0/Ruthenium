@@ -1,14 +1,16 @@
 //! The events on their way from the connection's thread to the game thread, in order,
 //! and how much of them is waiting.
 //!
-//! What waits is weighed: the bytes of its packets, and for each packet about what its
-//! event takes besides, so that many small ones count too. Once [`Limits::waiting`] waits,
-//! the connection reads no more, and the server is held back by TCP, until the game thread
-//! has taken half of it. An event is never refused or split: what is being handled when the
-//! limit is reached still goes in, so the last event does too.
+//! What waits is weighed: the bytes of its packets (after decompression), about what
+//! they are read into besides (`Reader::taken`: an empty slot of an inventory is one byte
+//! sent and eighty here), and for each packet what its event takes, so that many small
+//! ones count too. Once [`Limits::waiting`] waits, the connection reads no more, and the
+//! server is held back by TCP, until the game thread has taken half of it. An event is
+//! never refused or split: what is being handled when the limit is reached still goes in,
+//! so the last event does too.
 //!
-//! The weight is that of the packets as sent (after decompression). What they are decoded
-//! into can take several times as much memory, a tag of many tiny entries most of all.
+//! The weight is an estimate. Lists grow by doubling, so what waits can take up to about
+//! twice as much memory (`tests/taken.rs` of the protocol crate measures it).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,7 +20,7 @@ use tokio::sync::Notify;
 
 use super::Event;
 
-/// What a packet weighs besides its bytes.
+/// What a packet weighs besides its bytes and what they are read into.
 pub(super) const PACKET: usize = size_of::<Event>();
 
 const MIB: usize = 1 << 20;
@@ -94,7 +96,8 @@ pub(super) fn channel(limits: Limits) -> (EventSender, Events) {
 }
 
 impl EventSender {
-    /// Hands on an event of packets of `bytes` bytes. It always goes in.
+    /// Hands on an event of packets that weigh `bytes`, apart from [`PACKET`]. It always
+    /// goes in.
     pub fn send(&self, event: Event, bytes: usize) {
         let weight = PACKET + bytes;
         self.waiting.weight.fetch_add(weight, Ordering::SeqCst);
@@ -129,7 +132,7 @@ impl EventSender {
 pub struct Budget(usize);
 
 impl Budget {
-    /// The weight a frame may take: over two hundred thousand small packets or a thousand
+    /// The weight a frame may take: over two hundred thousand small packets or hundreds of
     /// chunks, which no frame finds waiting but after a long stall. A server that sends
     /// without end still lets every frame come to its end.
     pub const FRAME: usize = 64 * MIB;

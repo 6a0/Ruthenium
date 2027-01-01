@@ -519,6 +519,12 @@ pub mod configuration {
 
     impl Clientbound {
         pub fn decode(id: u32, body: &[u8]) -> Result<Clientbound, WireError> {
+            Clientbound::decode_weighed(id, body).map(|(p, _)| p)
+        }
+
+        /// The packet, and about what it takes in memory besides its bytes
+        /// ([`Reader::taken`]).
+        pub fn decode_weighed(id: u32, body: &[u8]) -> Result<(Clientbound, usize), WireError> {
             use cfg::Clientbound as C;
             let mut r = Reader::new(body);
             let p = match C::from_id(id).ok_or(WireError::Invalid("packet id"))? {
@@ -577,7 +583,7 @@ pub mod configuration {
                 C::CodeOfConduct => Clientbound::CodeOfConduct(r.string(MAX_STRING)?.to_owned()),
             };
             r.finish()?;
-            Ok(p)
+            Ok((p, r.taken()))
         }
 
         /// Whether the protocol switches after this packet (`Packet.isTerminal`).
@@ -2063,20 +2069,26 @@ pub mod play {
     impl Clientbound {
         /// Reads a chunk's sections, or chunks' biomes, out of their buffers, with the
         /// biome registry's palette width (the connection thread, as the packet comes:
-        /// [`crate::chunk`]). Other packets are left as they are.
-        pub fn read_sections(&mut self, biome_bits: u32) {
+        /// [`crate::chunk`]). Other packets are left as they are. Returns about what was
+        /// read takes in memory besides its bytes.
+        pub fn read_sections(&mut self, biome_bits: u32) -> usize {
             match self {
                 Clientbound::LevelChunk { sections, .. } => sections.read(biome_bits),
                 Clientbound::ChunksBiomes { chunks } => {
-                    for (_, _, biomes) in chunks {
-                        biomes.read(biome_bits);
-                    }
+                    let read = chunks.iter_mut().map(|(_, _, b)| b.read(biome_bits));
+                    read.sum()
                 }
-                _ => {}
+                _ => 0,
             }
         }
 
         pub fn decode(id: u32, body: &[u8]) -> Result<Clientbound, WireError> {
+            Clientbound::decode_weighed(id, body).map(|(p, _)| p)
+        }
+
+        /// The packet, and about what it takes in memory besides its bytes
+        /// ([`Reader::taken`]).
+        pub fn decode_weighed(id: u32, body: &[u8]) -> Result<(Clientbound, usize), WireError> {
             use pl::Clientbound as C;
             let mut r = Reader::new(body);
             let p = match C::from_id(id).ok_or(WireError::Invalid("packet id"))? {
@@ -2439,6 +2451,7 @@ pub mod play {
                         if field == 255 {
                             break;
                         }
+                        r.take_up(wire::ENTRY)?;
                         let kind = r.varint()?;
                         match DataValue::read(&mut r, kind)? {
                             Some(v) => values.push((field, v)),
@@ -2653,6 +2666,7 @@ pub mod play {
                     let mut slots = Vec::new();
                     loop {
                         let slot = r.u8()?;
+                        r.take_up(wire::ENTRY)?;
                         slots.push((slot & 127, ItemStack::read_optional(&mut r)?));
                         if slot & 128 == 0 {
                             break;
@@ -2882,7 +2896,7 @@ pub mod play {
                 }
             };
             r.finish()?;
-            Ok(p)
+            Ok((p, r.taken()))
         }
 
         pub fn is_terminal(&self) -> bool {

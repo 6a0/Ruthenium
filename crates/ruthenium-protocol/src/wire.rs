@@ -30,6 +30,8 @@ pub enum WireError {
     /// A value its field can't hold: an identifier with bad characters, an id out of
     /// range, NBT that doesn't parse.
     Invalid(&'static str),
+    /// More than [`MAX_TAKEN`] once read.
+    TooMuch,
 }
 
 impl fmt::Display for WireError {
@@ -42,6 +44,7 @@ impl fmt::Display for WireError {
             WireError::BadUtf8 => f.write_str("string is not UTF-8"),
             WireError::TrailingBytes(n) => write!(f, "{n} byte(s) left over after the packet"),
             WireError::Invalid(what) => write!(f, "bad {what}"),
+            WireError::TooMuch => write!(f, "takes more than {MAX_TAKEN} bytes once read"),
         }
     }
 }
@@ -222,16 +225,47 @@ pub fn split_frame(buf: &[u8]) -> Result<Option<(&[u8], usize)>, WireError> {
     Ok(buf.get(n..n + len).map(|f| (f, n + len)))
 }
 
+/// About what an entry of a list takes in memory besides its bytes: some of a single byte
+/// (an empty item stack, a component without a value) are read into this much.
+pub const ENTRY: usize = 128;
+
+/// The most one packet may take in memory besides its bytes, as [`Reader::taken`] counts
+/// it: half a million entries. The most a vanilla server sends at once, every recipe to a
+/// player who knows them all, takes 5 MiB; a packet of 8 MiB could be read into a gigabyte.
+pub const MAX_TAKEN: usize = 64 << 20;
+
 /// Reads fields from a packet's bytes.
 #[derive(Debug, Clone)]
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+    taken: usize,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(buf: &'a [u8]) -> Reader<'a> {
-        Reader { buf, pos: 0 }
+        Reader {
+            buf,
+            pos: 0,
+            taken: 0,
+        }
+    }
+
+    /// About how much memory what was read takes besides its bytes: [`ENTRY`] for each
+    /// entry of a list or of NBT, and what readers added with [`Reader::take_up`].
+    pub fn taken(&self) -> usize {
+        self.taken
+    }
+
+    /// Counts `bytes` more of memory for what is read, and fails once that is more than
+    /// [`MAX_TAKEN`]. [`Reader::count`] and [`Reader::nbt`] do so themselves; a reader that
+    /// repeats without a count, nests, or keeps a second copy of its bytes has to.
+    pub fn take_up(&mut self, bytes: usize) -> Result<(), WireError> {
+        self.taken = self.taken.saturating_add(bytes);
+        if self.taken > MAX_TAKEN {
+            return Err(WireError::TooMuch);
+        }
+        Ok(())
     }
 
     pub fn remaining(&self) -> usize {
@@ -340,7 +374,8 @@ impl<'a> Reader<'a> {
         Err(WireError::VarIntTooLong)
     }
 
-    /// A list or map length of at most `max` (`ByteBufCodecs.readCount`).
+    /// A list or map length of at most `max` (`ByteBufCodecs.readCount`), its entries
+    /// counted as [`Reader::taken`].
     pub fn count(&mut self, max: usize) -> Result<usize, WireError> {
         let n = self.varint()?;
         if n < 0 {
@@ -350,6 +385,7 @@ impl<'a> Reader<'a> {
         if n > max {
             return Err(WireError::TooLong { len: n, max });
         }
+        self.take_up(n.saturating_mul(ENTRY))?;
         Ok(n)
     }
 
@@ -364,9 +400,14 @@ impl<'a> Reader<'a> {
 
     /// One NBT tag as the network sends it (`None` for the end tag, vanilla's null).
     pub fn nbt(&mut self) -> Result<Option<crate::nbt::Tag>, WireError> {
-        let (tag, used) = crate::nbt::read_network(&self.buf[self.pos..])
-            .map_err(|_| WireError::Invalid("NBT"))?;
+        let most = MAX_TAKEN - self.taken.min(MAX_TAKEN);
+        let read = crate::nbt::read_network_within(&self.buf[self.pos..], most);
+        let (tag, used, taken) = read.map_err(|e| match e {
+            crate::nbt::NbtError::TooMuch => WireError::TooMuch,
+            _ => WireError::Invalid("NBT"),
+        })?;
         self.pos += used;
+        self.take_up(taken)?;
         Ok(tag)
     }
 

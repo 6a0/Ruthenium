@@ -180,7 +180,9 @@ impl ComponentPatch {
             let mut start = r.clone();
             let c = read_component(r, kind, depth)?;
             if !matches!(c, Component::Other { .. }) {
+                // (At every depth, what is nested in it once more.)
                 let used = start.remaining() - r.remaining();
+                r.take_up(wire::ENTRY + used)?;
                 raw.push((kind, start.bytes(used)?.into()));
             }
             added.push((kind, c));
@@ -1395,6 +1397,7 @@ fn read_holder_set(r: &mut Reader<'_>) -> Result<HolderSet, WireError> {
         0 => Ok(HolderSet::Tag(r.identifier()?)),
         n if n > 0 => {
             let n = (n - 1) as usize;
+            r.take_up(n.saturating_mul(wire::ENTRY))?;
             let mut ids = Vec::with_capacity(n.min(256));
             for _ in 0..n {
                 ids.push(r.varint()?);

@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::wire::{ENTRY, MAX_TAKEN};
+
 const MAX_DEPTH: usize = 512;
 /// A compound with more entries than this finds them through an index. Most have a few,
 /// for which looking through them is quicker.
@@ -214,6 +216,8 @@ pub enum NbtError {
     BadString,
     /// A string longer than 65535 bytes in modified UTF-8.
     StringTooLong(usize),
+    /// The network's entries would take too much memory.
+    TooMuch,
 }
 
 impl fmt::Display for NbtError {
@@ -226,6 +230,7 @@ impl fmt::Display for NbtError {
             NbtError::NegativeLength(n) => write!(f, "negative length {n}"),
             NbtError::BadString => f.write_str("malformed modified UTF-8"),
             NbtError::StringTooLong(n) => write!(f, "string of {n} bytes is too long"),
+            NbtError::TooMuch => f.write_str("too many entries"),
         }
     }
 }
@@ -234,7 +239,7 @@ impl std::error::Error for NbtError {}
 
 /// Reads a file's root compound (its name is dropped, as vanilla does).
 pub fn read(bytes: &[u8]) -> Result<Compound, NbtError> {
-    let mut r = In { buf: bytes, pos: 0 };
+    let mut r = In::new(bytes, usize::MAX);
     let ty = r.u8()?;
     if ty != COMPOUND {
         return Err(NbtError::NotCompound(ty));
@@ -249,14 +254,24 @@ pub fn read(bytes: &[u8]) -> Result<Compound, NbtError> {
 /// Reads one tag as the network sends it (`FriendlyByteBuf.readNbt` and
 /// `NbtIo.readAnyTag` since 1.20.2): a type byte and its payload, with no name. The end
 /// tag (a lone zero) is vanilla's "no tag" and reads as `None`. Returns the bytes used.
+/// Refuses what would take more than [`MAX_TAKEN`] in memory.
 pub fn read_network(bytes: &[u8]) -> Result<(Option<Tag>, usize), NbtError> {
-    let mut r = In { buf: bytes, pos: 0 };
+    read_network_within(bytes, MAX_TAKEN).map(|(tag, used, _)| (tag, used))
+}
+
+/// [`read_network`], refusing what takes more than `most` ([`ENTRY`] for each entry of a
+/// list or compound); how much it takes comes last.
+pub(crate) fn read_network_within(
+    bytes: &[u8],
+    most: usize,
+) -> Result<(Option<Tag>, usize, usize), NbtError> {
+    let mut r = In::new(bytes, most);
     let ty = r.u8()?;
     if ty == END {
-        return Ok((None, 1));
+        return Ok((None, 1, 0));
     }
     let tag = r.payload(ty, 0)?;
-    Ok((Some(tag), r.pos))
+    Ok((Some(tag), r.pos, r.taken))
 }
 
 /// Writes `tag` as the network sends it: a type byte and its payload, no name.
@@ -276,9 +291,30 @@ pub fn write(root: &Compound) -> Result<Vec<u8>, NbtError> {
 struct In<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// What the entries read take, and the most they may.
+    taken: usize,
+    most: usize,
 }
 
 impl In<'_> {
+    fn new(buf: &[u8], most: usize) -> In<'_> {
+        In {
+            buf,
+            pos: 0,
+            taken: 0,
+            most,
+        }
+    }
+
+    /// Counts `n` entries more.
+    fn entries(&mut self, n: usize) -> Result<(), NbtError> {
+        self.taken = self.taken.saturating_add(n.saturating_mul(ENTRY));
+        if self.taken > self.most {
+            return Err(NbtError::TooMuch);
+        }
+        Ok(())
+    }
+
     fn take(&mut self, n: usize) -> Result<&[u8], NbtError> {
         let b = self
             .buf
@@ -335,6 +371,7 @@ impl In<'_> {
                 if elem == END && n > 0 {
                     return Err(NbtError::UnknownType(END));
                 }
+                self.entries(n)?;
                 let mut items = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
                     let t = self.payload(elem, depth + 1)?;
@@ -349,6 +386,7 @@ impl In<'_> {
                     if t == END {
                         break;
                     }
+                    self.entries(1)?;
                     let name = self.string()?;
                     let value = self.payload(t, depth + 1)?;
                     c.put(&name, value);

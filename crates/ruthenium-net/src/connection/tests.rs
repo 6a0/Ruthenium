@@ -930,9 +930,7 @@ where
     let port = listener.local_addr().unwrap().port();
     let done = rt.spawn(server(listener, port));
     let c = Connection::open_with(options(port, Auth::Offline), SMALL).unwrap();
-    let finish = Event::Configuration(cfg::Clientbound::Finish);
-    while c.events().recv_timeout(Duration::from_secs(20)).unwrap() != finish {}
-    c.switch(Protocol::Play, cfg::finish_configuration());
+    play_on(&c);
     let start = std::time::Instant::now();
     while !c.events().waiting().1 {
         assert!(start.elapsed() < Duration::from_secs(20), "never held back");
@@ -1151,4 +1149,57 @@ fn a_bundle_may_not_weigh_too_much() {
             .collect();
         assert_eq!(got, held);
     }
+}
+
+/// What a packet is read into counts, not only its bytes: both of these are far below the
+/// limits of [`SMALL`] as sent, and above them once read.
+#[test]
+fn what_a_packet_is_read_into_is_weighed() {
+    let slots: Body = (pl::Clientbound::ContainerSetContent, |o| {
+        o.extend([1, 0]);
+        wire::write_varint(o, 700);
+        o.extend([0; 701]);
+    });
+    let biomes: Body = (pl::Clientbound::ChunksBiomes, |o| {
+        wire::write_varint(o, 1);
+        wire::write_i64(o, 0);
+        wire::write_byte_array(o, &[0; 1400]);
+    });
+    for (id, body) in [slots, biomes] {
+        // One holds the server back...
+        let (c, rt, done) = held_back(move |l, port| async move {
+            let mut s = into_play(&l, port).await;
+            s.send(id.id(), body).await;
+            while s.try_recv().await.is_some() {}
+        });
+        assert!(c.events().waiting().0 >= SMALL.waiting);
+        c.close();
+        rt.block_on(done).unwrap();
+        // ... and is too much for a bundle.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        rt.spawn(async move {
+            let mut s = into_play(&listener, port).await;
+            s.send(pl::Clientbound::BundleDelimiter.id(), |_| {}).await;
+            s.send(id.id(), body).await;
+            while s.try_recv().await.is_some() {}
+        });
+        let c = Connection::open_with(options(port, Auth::Offline), SMALL).unwrap();
+        play_on(&c);
+        let got: Vec<Event> = c.events().iter().collect();
+        let reason = Reason::Local(Local::Protocol("Too much data in a bundle".into()));
+        assert_eq!(closed(&got).reason, reason);
+    }
+}
+
+/// A packet and what writes its body.
+type Body = (pl::Clientbound, fn(&mut Vec<u8>));
+
+/// Takes the events up to the end of the configuration, and goes into play.
+fn play_on(c: &Connection) {
+    let finish = Event::Configuration(cfg::Clientbound::Finish);
+    while c.events().recv_timeout(Duration::from_secs(20)).unwrap() != finish {}
+    c.read_sections(TEST_BIOME_BITS);
+    c.switch(Protocol::Play, cfg::finish_configuration());
 }

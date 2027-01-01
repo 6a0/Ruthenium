@@ -432,7 +432,7 @@ impl Remote {
         self.event_of(event, 0);
     }
 
-    /// [`Remote::event`], of packets that were `bytes` bytes.
+    /// [`Remote::event`], of packets that weigh `bytes`.
     pub fn event_of(&self, event: Event, bytes: usize) {
         self.events.send(event, bytes);
     }
@@ -484,8 +484,8 @@ struct Net<'a> {
     /// After a terminal packet, until the game thread switches the protocol.
     paused: bool,
     events: &'a EventSender,
-    /// The bytes of the packet being handled, or of the packets of the bundle being
-    /// handed on, for the weight of the events made of them.
+    /// What the packet being handled weighs, its bytes and what it takes besides them once
+    /// read, or the packets of the bundle being handed on, for the events made of them.
     handled: usize,
     /// The login has seen the server's hello.
     hello_seen: bool,
@@ -587,7 +587,9 @@ impl Net<'_> {
         match self.state {
             State::Login => self.login(options, id, body).await,
             State::After(Protocol::Configuration) => {
-                let p = configuration::Clientbound::decode(id, body).map_err(protocol)?;
+                let (p, taken) =
+                    configuration::Clientbound::decode_weighed(id, body).map_err(protocol)?;
+                self.handled += taken;
                 match p {
                     configuration::Clientbound::Common(Common::KeepAlive { id }) => {
                         self.send(&configuration::keep_alive(id)).await
@@ -603,9 +605,11 @@ impl Net<'_> {
                 }
             }
             State::After(Protocol::Play) => {
-                let mut p = play::Clientbound::decode(id, body).map_err(protocol)?;
+                let (mut p, taken) =
+                    play::Clientbound::decode_weighed(id, body).map_err(protocol)?;
+                self.handled += taken;
                 if let Some(bits) = self.biome_bits {
-                    p.read_sections(bits);
+                    self.handled += p.read_sections(bits);
                 }
                 let bundle_error = |m: &str| Err(Reason::Local(Local::Protocol(m.into())));
                 if let Some(bundle) = &mut self.bundle {
@@ -616,7 +620,7 @@ impl Net<'_> {
                         if bundle.packets.len() >= BUNDLE_SIZE_LIMIT {
                             return bundle_error("Too many packets in a bundle");
                         }
-                        bundle.weight += queue::PACKET + packet.len();
+                        bundle.weight += queue::PACKET + self.handled;
                         if bundle.weight > self.bundle_limit {
                             return bundle_error("Too much data in a bundle");
                         }

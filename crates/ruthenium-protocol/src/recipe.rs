@@ -4,7 +4,7 @@
 //! and settings (`RecipeDisplayEntry`, `RecipeDisplay`, `RecipeBookSettings`).
 
 use crate::item::{self, HolderSet, ItemStack, TrimPart};
-use crate::wire::{Reader, WireError};
+use crate::wire::{ENTRY, Reader, WireError};
 
 /// How deep displays may nest (a composite of composites...).
 const MAX_DEPTH: u32 = 16;
@@ -51,6 +51,8 @@ fn read_display(r: &mut Reader<'_>, depth: u32) -> Result<SlotDisplay, WireError
     if depth >= MAX_DEPTH {
         return Err(WireError::Invalid("slot display nested too deeply"));
     }
+    // (Most hold others without a count.)
+    r.take_up(ENTRY)?;
     let inner = |r: &mut Reader<'_>| read_display(r, depth + 1).map(Box::new);
     Ok(match r.varint()? {
         0 => SlotDisplay::Empty,
