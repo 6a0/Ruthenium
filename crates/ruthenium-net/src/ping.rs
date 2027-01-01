@@ -29,7 +29,7 @@ use ruthenium_data::v26_3::packets::{handshake, status};
 use ruthenium_data::v26_3::version::PROTOCOL_VERSION;
 use ruthenium_protocol::status::{MAX_RESPONSE, ServerStatus};
 use ruthenium_protocol::wire::{self, Reader, WireError};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -40,6 +40,10 @@ use crate::resolve::Resolver;
 /// Netty's default connect timeout and vanilla's read timeout (`Connection.java`).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a server may take over a whole exchange once connected, however it splits its
+/// answers up. Vanilla has no such end, and a server that sends a byte now and then keeps
+/// it waiting for ever. A ping waits for two answers, and each may take [`READ_TIMEOUT`].
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How many servers are asked at the same time: all that show in most windows. Vanilla
 /// asks five (`ServerSelectionList.THREAD_POOL`). Each has two lookups under way at once;
 /// with 32 servers, a router that takes 50 lookups at a time refused most of them.
@@ -206,12 +210,27 @@ impl Drop for Pinger {
 
 async fn ping(resolver: &Resolver, input: &str, mut report: impl FnMut(PingEvent)) {
     let address = ServerAddress::parse(input);
-    let Some(socket) = resolver.resolve(&address).await else {
-        report(PingEvent::Failed(PingError::UnknownHost));
-        return;
-    };
+    match resolver.resolve(&address).await {
+        Some(socket) => ask(|| connect(socket), &address, report).await,
+        None => report(PingEvent::Failed(PingError::UnknownHost)),
+    }
+}
+
+/// Runs an exchange for [`EXCHANGE_TIMEOUT`] at most.
+async fn in_time<T>(exchange: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    tokio::time::timeout(EXCHANGE_TIMEOUT, exchange)
+        .await
+        .map_err(|_| "timed out".to_owned())?
+}
+
+/// Pings the server that `connect` opens a connection to.
+async fn ask<S: AsyncRead + AsyncWrite + Unpin, C: Future<Output = Result<S, String>>>(
+    connect: impl Fn() -> C,
+    address: &ServerAddress,
+    mut report: impl FnMut(PingEvent),
+) {
     // (No legacy ping for a server that can't be connected to, as in vanilla.)
-    let stream = match connect(socket).await {
+    let stream = match connect().await {
         Ok(s) => s,
         Err(e) => {
             report(PingEvent::Failed(PingError::Connection(e)));
@@ -219,17 +238,19 @@ async fn ping(resolver: &Resolver, input: &str, mut report: impl FnMut(PingEvent
         }
     };
     let mut answered = false;
-    let done = exchange(stream, &address, |e| {
+    let done = in_time(exchange(stream, address, |e| {
         answered = true;
         report(e);
-    })
+    }))
     .await;
     let Err(e) = done else { return };
     if answered {
         report(PingEvent::NoPong);
     } else {
         report(PingEvent::Failed(PingError::Connection(e)));
-        if let Ok(Some(legacy)) = legacy_ping(socket, &address).await {
+        if let Ok(stream) = connect().await
+            && let Ok(Some(legacy)) = in_time(legacy_ping(stream, address)).await
+        {
             report(PingEvent::Legacy(legacy));
         }
     }
@@ -298,10 +319,9 @@ async fn connect(socket: std::net::SocketAddr) -> Result<TcpStream, String> {
 
 /// The legacy ping: what the server answers, if it answers in kind.
 async fn legacy_ping(
-    socket: std::net::SocketAddr,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
     address: &ServerAddress,
 ) -> Result<Option<LegacyStatus>, String> {
-    let mut stream = connect(socket).await?;
     stream
         .write_all(&legacy_request(&address.host_ascii(), address.port()))
         .await
@@ -324,7 +344,7 @@ async fn legacy_ping(
 }
 
 async fn exchange(
-    mut stream: TcpStream,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
     address: &ServerAddress,
     mut report: impl FnMut(PingEvent),
 ) -> Result<(), String> {
@@ -387,7 +407,10 @@ fn handshake_packet(host: &str, port: u16) -> Vec<u8> {
 }
 
 /// Reads until `buf` starts with a whole frame, then takes it off.
-async fn next_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Vec<u8>, String> {
+async fn next_frame(
+    stream: &mut (impl AsyncRead + Unpin),
+    buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, String> {
     loop {
         if let Some((frame, used)) = wire::split_frame(buf).map_err(wire_error)? {
             let frame = frame.to_vec();
@@ -409,6 +432,7 @@ async fn next_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::DuplexStream;
     use tokio::net::TcpListener;
 
     #[test]
@@ -464,6 +488,83 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(matches!(&got[0], (7, PingEvent::Status(s)) if s.description.plain() == "Hi"));
         assert!(matches!(got[1], (7, PingEvent::Pong(_))));
+    }
+
+    /// The events of a ping, how long it took, and the server's ends of its connections as
+    /// `serve` gets them. In memory, on a clock that jumps to the next thing to happen.
+    async fn asked<F: Future<Output = ()>>(
+        serve: impl FnOnce(mpsc::UnboundedReceiver<DuplexStream>) -> F,
+    ) -> (Vec<PingEvent>, Duration) {
+        let (tx, connections) = mpsc::unbounded_channel();
+        let connect = || async {
+            let (ours, theirs) = tokio::io::duplex(4096);
+            tx.send(theirs).map_err(|e| e.to_string())?;
+            Ok(ours)
+        };
+        let address = ServerAddress::parse("127.0.0.1");
+        let mut got = Vec::new();
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            biased;
+            () = ask(connect, &address, |e| got.push(e)) => {}
+            () = async { tokio::join!(serve(connections), tokio::time::sleep(HOUR)); } => {
+                panic!("the ping goes on");
+            }
+        }
+        (got, start.elapsed())
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// Sends `start`, then a byte every 20 seconds for as long as it is read.
+    async fn trickle(mut s: DuplexStream, start: &[u8]) {
+        let mut more = s.write_all(start).await;
+        while more.is_ok() {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            more = s.write_all(&[0]).await;
+        }
+    }
+
+    /// A server that keeps sending, but never a whole answer, is given up on, in the
+    /// status ping as in the legacy one.
+    #[tokio::test(start_paused = true)]
+    async fn a_trickling_server_is_given_up_on() {
+        let (got, took) = asked(async |mut connections| {
+            let status = connections.recv().await.unwrap();
+            let legacy = async {
+                // An answer of 4096 units.
+                trickle(connections.recv().await.unwrap(), &[0xFF, 0x10, 0]).await;
+            };
+            // A frame of 1000 bytes.
+            tokio::join!(trickle(status, &[0xE8, 0x07, 0]), legacy);
+        })
+        .await;
+        let timed_out = PingError::Connection("timed out".into());
+        assert_eq!(got, [PingEvent::Failed(timed_out)]);
+        assert_eq!(took.as_secs(), 2 * EXCHANGE_TIMEOUT.as_secs());
+    }
+
+    /// One that takes almost the read timeout for each answer still gets there.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_server_has_time_for_both_answers() {
+        let (got, _) = asked(async |mut connections| {
+            let mut s = connections.recv().await.unwrap();
+            let mut buf = Vec::new();
+            next_frame(&mut s, &mut buf).await.unwrap();
+            next_frame(&mut s, &mut buf).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            let mut body = Vec::new();
+            wire::write_string(&mut body, r#"{"description":"Hi"}"#);
+            s.write_all(&wire::frame(0, &body)).await.unwrap();
+            let ping = next_frame(&mut s, &mut buf).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            s.write_all(&wire::frame(1, &ping[1..])).await.unwrap();
+        })
+        .await;
+        assert!(
+            matches!(got[..], [PingEvent::Status(_), PingEvent::Pong(_)]),
+            "{got:?}"
+        );
     }
 
     /// The events of `pinger` until `n` came or ten seconds passed.
