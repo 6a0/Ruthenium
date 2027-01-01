@@ -6,9 +6,13 @@
 //! writes them: as compounds that wrap each element under the empty name, unwrapped
 //! again on reading (`nbt/ListTag.java`).
 
+use std::collections::HashMap;
 use std::fmt;
 
 const MAX_DEPTH: usize = 512;
+/// A compound with more entries than this finds them through an index. Most have a few,
+/// for which looking through them is quicker.
+const INDEX_ABOVE: usize = 32;
 
 const END: u8 = 0;
 const BYTE: u8 = 1;
@@ -67,9 +71,31 @@ impl Tag {
 }
 
 /// A compound's entries, in file order. Names are unique; [`Compound::put`] replaces.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct Compound {
     entries: Vec<(String, Tag)>,
+    /// Where each name's entry is, once there are more than [`INDEX_ABOVE`]: otherwise
+    /// putting in many would look through all the earlier ones for each. The map's hasher
+    /// is seeded at random, so names can't be chosen to collide.
+    index: Option<Box<Index>>,
+}
+
+/// Apart from the compound, so that the many without one stay small.
+#[derive(Clone)]
+struct Index(HashMap<String, usize>);
+
+impl PartialEq for Compound {
+    fn eq(&self, other: &Compound) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl fmt::Debug for Compound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Compound")
+            .field("entries", &self.entries)
+            .finish()
+    }
 }
 
 impl Compound {
@@ -77,14 +103,36 @@ impl Compound {
         Compound::default()
     }
 
+    /// Where the entry of this name is.
+    fn position(&self, name: &str) -> Option<usize> {
+        if let Some(index) = &self.index {
+            return index.0.get(name).copied();
+        }
+        let found = self.entries.iter().position(|(n, _)| n == name);
+        #[cfg(test)]
+        tests::looked_at(found.map_or(self.entries.len(), |i| i + 1));
+        found
+    }
+
     pub fn get(&self, name: &str) -> Option<&Tag> {
-        self.entries.iter().find(|(n, _)| n == name).map(|(_, t)| t)
+        self.position(name).map(|i| &self.entries[i].1)
     }
 
     pub fn put(&mut self, name: &str, tag: Tag) {
-        match self.entries.iter_mut().find(|(n, _)| n == name) {
-            Some(e) => e.1 = tag,
-            None => self.entries.push((name.to_owned(), tag)),
+        if let Some(i) = self.position(name) {
+            self.entries[i].1 = tag;
+            return;
+        }
+        if let Some(index) = &mut self.index {
+            index.0.insert(name.to_owned(), self.entries.len());
+        }
+        self.entries.push((name.to_owned(), tag));
+        if self.index.is_none() && self.entries.len() > INDEX_ABOVE {
+            #[cfg(test)]
+            tests::looked_at(self.entries.len());
+            let places = self.entries.iter().enumerate();
+            let places = places.map(|(i, (n, _))| (n.clone(), i)).collect();
+            self.index = Some(Box::new(Index(places)));
         }
     }
 
@@ -94,7 +142,9 @@ impl Compound {
 
     /// Takes an entry out, keeping the others in their order.
     pub fn remove(&mut self, name: &str) -> Option<Tag> {
-        let i = self.entries.iter().position(|(n, _)| n == name)?;
+        let i = self.position(name)?;
+        // The entries behind it move up; the next new name makes the index again.
+        self.index = None;
         Some(self.entries.remove(i).1)
     }
 
@@ -303,6 +353,8 @@ impl In<'_> {
                     let value = self.payload(t, depth + 1)?;
                     c.put(&name, value);
                 }
+                // Only good for putting more in: not worth its memory from here on.
+                c.index = None;
                 Tag::Compound(c)
             }
             INT_ARRAY => {
@@ -477,6 +529,93 @@ pub fn encode_mutf8(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static LOOKED_AT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts entries a compound went through one by one.
+    pub(super) fn looked_at(entries: usize) {
+        LOOKED_AT.set(LOOKED_AT.get() + entries);
+    }
+
+    /// Reading or putting in many entries goes through the earlier ones only while they
+    /// are few.
+    #[test]
+    fn many_names_cost_no_search_each() {
+        const MANY: usize = 20_000;
+        let most = MANY + INDEX_ABOVE * (INDEX_ABOVE + 2);
+        let mut c = Compound::new();
+        LOOKED_AT.set(0);
+        for i in 0..MANY {
+            c.put(&format!("k{i}"), Tag::Int(i as i32));
+        }
+        assert!(LOOKED_AT.get() <= most, "put: {}", LOOKED_AT.get());
+        let bytes = write(&c).unwrap();
+        LOOKED_AT.set(0);
+        let back = read(&bytes).unwrap();
+        assert!(LOOKED_AT.get() <= most, "read: {}", LOOKED_AT.get());
+        assert!(back == c);
+        assert_eq!(back.len(), MANY);
+    }
+
+    /// Order, replacing and removing are the same with the index as without.
+    #[test]
+    fn large_compounds_work_as_small_ones() {
+        for n in [5, INDEX_ABOVE, INDEX_ABOVE + 1, 200] {
+            let name = |i: usize| format!("k{i}");
+            let mut c = Compound::new();
+            let mut want: Vec<(String, Tag)> = Vec::new();
+            for i in 0..n {
+                c.put(&name(i), Tag::Int(i as i32));
+                want.push((name(i), Tag::Int(i as i32)));
+            }
+            // A name that is there keeps its place.
+            for i in [0, 3, n - 1] {
+                c.put(&name(i), Tag::Byte(1));
+                want[i].1 = Tag::Byte(1);
+            }
+            assert_eq!(c.remove("none"), None);
+            assert_eq!(c.remove(&name(1)), Some(Tag::Int(1)));
+            want.remove(1);
+            assert_eq!(c.get(&name(1)), None);
+            assert_eq!(c.get(&name(2)), Some(&Tag::Int(2)));
+            // One removed comes back at the end, and what is behind the gap is still found.
+            c.put(&name(1), Tag::Int(7));
+            want.push((name(1), Tag::Int(7)));
+            c.put(&name(4), Tag::Int(8));
+            want[3].1 = Tag::Int(8);
+            let copy = c.clone();
+            for c in [&c, &copy] {
+                assert_eq!(c.len(), want.len());
+                assert!(c.iter().eq(want.iter().map(|(n, t)| (n.as_str(), t))));
+                for (n, t) in &want {
+                    assert_eq!(c.get(n), Some(t));
+                }
+            }
+            // How it was made makes no difference to what it equals.
+            let back = read(&write(&c).unwrap()).unwrap();
+            assert_eq!(back, c);
+        }
+    }
+
+    /// A name sent twice keeps its first place and its last value, however many there are.
+    #[test]
+    fn a_repeated_name_replaces() {
+        for n in [3_u16, 300] {
+            let mut bytes = vec![COMPOUND, 0, 0];
+            for (i, v) in (0..n).map(|i| (i, 1)).chain([(1, 2)]) {
+                bytes.extend([BYTE, 0, 2]);
+                bytes.extend([b'a' + (i / 26) as u8, b'a' + (i % 26) as u8]);
+                bytes.push(v);
+            }
+            bytes.push(END);
+            let c = read(&bytes).unwrap();
+            assert_eq!(c.len(), usize::from(n));
+            assert_eq!(c.iter().nth(1), Some(("ab", &Tag::Byte(2))));
+        }
+    }
 
     #[test]
     fn modified_utf8_matches_java() {
