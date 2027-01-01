@@ -81,8 +81,8 @@ impl GameSuggest {
     }
 
     /// `handleCommands`.
-    pub fn set_tree(&mut self, tree: &CommandTree) {
-        self.tree = Arc::new(tree.clone());
+    pub fn set_tree(&mut self, tree: Arc<CommandTree>) {
+        self.tree = tree;
         self.dirty = true;
     }
 
@@ -156,17 +156,30 @@ impl GameSuggest {
         self.refresh_sounds(sound.events());
         let revs = (players.rev(), teams.rev());
         let selectors = permission_level >= 2;
-        let unchanged = !self.dirty
-            && revs == self.revs
-            && lock(&self.shared)
-                .data
+        // The data as it is, unless more than the players, the teams or the level changed.
+        let last = (lock(&self.shared).data.clone()).filter(|_| !self.dirty);
+        if revs == self.revs
+            && last
                 .as_ref()
-                .is_some_and(|d| d.source.selectors == selectors);
-        if unchanged {
+                .is_some_and(|d| d.source.selectors == selectors)
+        {
             return;
         }
         self.dirty = false;
         self.revs = revs;
+        // (Some thousands of names, and players and teams come and go often.)
+        let (registries, tags) = match &last {
+            Some(d) => (d.source.registries.clone(), d.source.tags.clone()),
+            None => (
+                Arc::new(
+                    registries
+                        .iter()
+                        .map(|(r, e)| (r.clone(), e.iter().map(|x| x.id.clone()).collect()))
+                        .collect(),
+                ),
+                Arc::new(self.tags.clone()),
+            ),
+        };
         let source = Source {
             players: players.iter().map(|(_, p)| p.name.clone()).collect(),
             custom_completions: self.completions.custom_completions.clone(),
@@ -174,13 +187,8 @@ impl GameSuggest {
             levels: self.levels.clone(),
             selectors,
             deny_restricted: false,
-            registries: Arc::new(
-                registries
-                    .iter()
-                    .map(|(r, e)| (r.clone(), e.iter().map(|x| x.id.clone()).collect()))
-                    .collect(),
-            ),
-            tags: Arc::new(self.tags.clone()),
+            registries,
+            tags,
             sounds: self
                 .sounds
                 .as_ref()
@@ -193,10 +201,13 @@ impl GameSuggest {
                 .collect(),
             target: Target::None,
         };
-        lock(&self.shared).data = Some(Arc::new(SuggestData {
+        let data = Arc::new(SuggestData {
             tree: self.tree.clone(),
             source,
-        }));
+        });
+        // (Freed after the lock, which the chat screen takes every frame.)
+        let old = lock(&self.shared).data.replace(data);
+        drop(old);
     }
 
     /// The session goes back to configuration: the play listener's data goes.
@@ -276,6 +287,48 @@ mod tests {
         s.refresh_sounds(Some((2, events(r#"{"b":{}}"#))));
         assert!(s.dirty);
         assert_eq!(*s.sounds.as_ref().unwrap().1, ["custom:b"]);
+    }
+
+    /// Players and teams that come and go leave the registries and the tags as they are;
+    /// what changes those has them made again.
+    #[test]
+    fn registries_and_tags_are_made_again_only_when_they_change() {
+        use crate::entity::{PlayerInfos, Teams};
+        let registry = |id: &str| {
+            let entry = RegistryEntry {
+                id: id.into(),
+                data: None,
+            };
+            vec![("minecraft:x".to_owned(), vec![entry])]
+        };
+        let tags = |ids: &[i32]| RegistryTags {
+            registry: "minecraft:x".into(),
+            tags: vec![("minecraft:t".into(), ids.to_vec())],
+        };
+        let mut s = GameSuggest::default();
+        let sync = |s: &mut GameSuggest, teams: &Teams, registries: &[_]| {
+            let sound = ruthenium_audio::SoundHandle::off();
+            s.sync(&PlayerInfos::default(), teams, registries, 0, &sound);
+            lock(&s.shared).data.clone().unwrap().source.clone()
+        };
+        let mut teams = Teams::default();
+        s.set_tags(&[tags(&[1])]);
+        let first = sync(&mut s, &teams, &registry("a"));
+        teams.apply("red", 0, None, &[]);
+        let joined = sync(&mut s, &teams, &registry("a"));
+        assert_eq!(joined.teams, ["red"]);
+        assert!(Arc::ptr_eq(&joined.registries, &first.registries));
+        assert!(Arc::ptr_eq(&joined.tags, &first.tags));
+        // New tags in play, with a team's change in the same frame.
+        s.set_tags(&[tags(&[1, 2])]);
+        teams.apply("red", 1, None, &[]);
+        let tagged = sync(&mut s, &teams, &registry("a"));
+        assert!(tagged.teams.is_empty());
+        assert_eq!(tagged.tags[0].1, [("minecraft:t".to_owned(), vec![1, 2])]);
+        // A new configuration may have other registries.
+        s.reset();
+        let configured = sync(&mut s, &teams, &registry("b"));
+        assert_eq!(configured.registries[0].1, ["b"]);
     }
 
     /// The data handed to the chat screen has the sounds and the five post effects.

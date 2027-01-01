@@ -61,6 +61,10 @@ With no command, opens the game window. Options:
                          VSync when a VRR display is detected)
   --present-timing <on|off>
                          use VK_EXT_present_timing when supported (default on)
+  --present-backend <auto|comp|dxgi|vulkan>
+                         Windows presentation path: auto (on Intel GPUs in a window
+                         DXGI flip-discard, else Win11 Composition; otherwise Vulkan
+                         WSI), dxgi, comp, or vulkan (other platforms always use vulkan)
   --anti-lag <on|off>    use VK_AMD_anti_lag when supported (default on)
   --quality-tier <auto|low|balanced|high>
                          graphics quality tier for this run (default: saved preset,
@@ -264,6 +268,8 @@ With no command, opens the game window. Options:
   --chat <text>          with --route and --screenshot: type <text> into the chat as
                          the route ends and take the picture a few frames later
                          (development: a command's suggestions beside vanilla's)
+  --route-screen <screen>  with --route: have `inventory`, or `chat:<text>` with that
+                         text typed, open while the route is measured (development)
   --hud <on|off>         whether the HUD is drawn over the world (on, the default);
                          off, for a picture to hold against another client's without
                          its HUD

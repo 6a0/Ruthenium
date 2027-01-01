@@ -6,10 +6,10 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use ruthenium_data::v26_3::registries::DataComponentType as Kind;
+use ruthenium_data::v26_3::registries::{DataComponentType as Kind, MobEffect};
 use ruthenium_protocol::item::Component;
 
-use crate::effect::Effect;
+use crate::effect::{Effect, INFINITE};
 use crate::hud_text::HudTexts;
 use crate::item::Stack;
 use crate::player::LocalPlayer;
@@ -31,6 +31,9 @@ pub(crate) const TICKS_TO_FREEZE: i32 = 140;
 /// `ClientboundUpdateMobEffectPacket`'s flags.
 const EFFECT_AMBIENT: u8 = 1;
 const EFFECT_SHOW_ICON: u8 = 4;
+/// Effects with more ticks left than this are not ordered by them
+/// (`MobEffectInstance.compareTo`).
+pub(crate) const EFFECT_ORDER_CUT_OFF: i32 = 32147;
 
 /// The name a stack shows (`getHoverName`), as far as two stacks of one item can
 /// differ in it: its own name and its item's name where the stack says them.
@@ -173,6 +176,16 @@ pub struct HudEffect {
     pub duration: i32,
     pub ambient: bool,
     pub show_icon: bool,
+}
+
+impl HudEffect {
+    /// Whether it looks another way each tick: the icon of one that is not ambient fades
+    /// in and out over its last 200 ticks (`Hud.java:514`), and Regeneration's wave goes
+    /// over the `hearts`, where they show.
+    pub fn animates(&self, hearts: bool) -> bool {
+        let fades = !self.ambient && self.duration != INFINITE && self.duration <= 200;
+        fades || hearts && self.id == MobEffect::Regeneration.id() as i32
+    }
 }
 
 impl From<&Effect> for HudEffect {
@@ -793,6 +806,26 @@ mod tests {
         assert_eq!(record.pop[0], 3);
         assert_eq!(record.selected, 1);
         assert_eq!(record.slots[0].item, 6);
+    }
+
+    #[test]
+    fn an_effect_animates_as_its_icon_fades_and_regeneration_over_the_hearts() {
+        let effect = |id: MobEffect, duration, ambient| HudEffect {
+            id: id.id() as i32,
+            amplifier: 0,
+            duration,
+            ambient,
+            show_icon: true,
+        };
+        let speed = |duration, ambient| effect(MobEffect::Speed, duration, ambient);
+        for hearts in [false, true] {
+            assert!(speed(200, false).animates(hearts) && speed(0, false).animates(hearts));
+            assert!(!speed(201, false).animates(hearts));
+            assert!(!speed(INFINITE, false).animates(hearts));
+            assert!(!speed(100, true).animates(hearts));
+            let wave = effect(MobEffect::Regeneration, INFINITE, true);
+            assert_eq!(wave.animates(hearts), hearts);
+        }
     }
 
     #[test]

@@ -73,6 +73,14 @@ pub enum VrrCapMode {
     Off,
 }
 
+/// What `--route-screen` opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteScreen {
+    /// The chat, with this typed into it.
+    Chat(String),
+    Inventory,
+}
+
 #[derive(Debug)]
 pub struct Options {
     /// VSync on or off for this run, over the saved setting.
@@ -172,6 +180,9 @@ pub struct Options {
     /// `--handover after|<µs>`: how an overlapping frame is handed to the GPU, instead of
     /// what suits the driver (`ruthenium_gpu::Handover`; development).
     pub handover: Option<ruthenium_gpu::Handover>,
+    /// `--pacing on|off`: whether frames start further apart where the display path takes
+    /// fewer than the GPU draws (`FrameLoop::set_pacing`; on unless said).
+    pub pacing: bool,
     /// Benchmarks: draw only the background, no menus (an empty window's cost).
     pub empty_window: bool,
     /// Benchmarks: write a CSV line per frame here at exit.
@@ -195,6 +206,9 @@ pub struct Options {
     pub swapchain_images: Option<u32>,
     /// Override Vulkan present mode when supported (`immediate`, `mailbox`, `fifo`).
     pub present_mode: Option<ruthenium_gpu::vk::PresentModeKHR>,
+    /// Presentation backend (`auto`, `comp`, `dxgi`, `vulkan`; Windows flip-model interop
+    /// vs standard Vulkan WSI).
+    pub present_backend: ruthenium_gpu::PresentBackendChoice,
     /// Development: pretend the window's surface offers only sRGB formats.
     pub pretend_srgb: PretendSrgb,
     /// Development: with `--screenshot`, resize the window to this size in points once
@@ -340,6 +354,8 @@ pub struct Options {
     /// Development: with `--route` and `--screenshot`, type this into the chat as the
     /// route ends, and take the picture a few frames later (its suggestions showing).
     pub chat: Option<String>,
+    /// Development: with `--route`, the screen that is open while it is measured.
+    pub route_screen: Option<RouteScreen>,
     /// Whether animated textures play (the default) or hold still.
     pub animations: Option<bool>,
     /// Whether the field of view narrows in water and lava (the default).
@@ -421,6 +437,7 @@ impl Options {
             frames_ahead: None,
             overlap: None,
             handover: None,
+            pacing: true,
             empty_window: false,
             frame_log: None,
             slow_frame_ms: None,
@@ -431,6 +448,7 @@ impl Options {
             gpu_spin: None,
             swapchain_images: None,
             present_mode: None,
+            present_backend: ruthenium_gpu::PresentBackendChoice::Auto,
             pretend_srgb: PretendSrgb::Never,
             screenshot_resize: None,
             texture_slots: None,
@@ -492,6 +510,7 @@ impl Options {
             game_menu: None,
             player_list: None,
             chat: None,
+            route_screen: None,
             animations: None,
             fov_effects: None,
             chat_hover: None,
@@ -581,6 +600,11 @@ impl Options {
                     "off" => o.overlap = Some(false),
                     v => return Err(format!("--overlap: not on or off: {v}")),
                 },
+                "--pacing" => match value("on or off")?.as_str() {
+                    "on" => o.pacing = true,
+                    "off" => o.pacing = false,
+                    v => return Err(format!("--pacing: not on or off: {v}")),
+                },
                 "--handover" => {
                     let v = value("after, or microseconds before the end")?;
                     o.handover = Some(match v.as_str() {
@@ -591,6 +615,20 @@ impl Options {
                             })?,
                         )),
                     });
+                }
+                "--present-backend" => {
+                    let v = value("auto, comp, dxgi or vulkan")?;
+                    o.present_backend = match v.as_str() {
+                        "auto" => ruthenium_gpu::PresentBackendChoice::Auto,
+                        "comp" | "composition" => ruthenium_gpu::PresentBackendChoice::Composition,
+                        "dxgi" => ruthenium_gpu::PresentBackendChoice::Dxgi,
+                        "vulkan" | "wsi" => ruthenium_gpu::PresentBackendChoice::Vulkan,
+                        _ => {
+                            return Err(format!(
+                                "--present-backend: not auto, comp, dxgi or vulkan: {v}"
+                            ));
+                        }
+                    };
                 }
                 "--empty-window" => o.empty_window = true,
                 "--frame-log" => o.frame_log = Some(value("a file")?.into()),
@@ -626,6 +664,18 @@ impl Options {
                 "--screenshot" => o.screenshot = Some(value("a file")?.into()),
                 "--screenshot-burst" => o.screenshot_burst = Some(value("a folder")?.into()),
                 "--chat" => o.chat = Some(value("the text")?),
+                "--route-screen" => {
+                    let v = value("inventory or chat:<text>")?;
+                    o.route_screen = Some(match v.split_once(':') {
+                        Some(("chat", text)) => RouteScreen::Chat(text.into()),
+                        None if v == "inventory" => RouteScreen::Inventory,
+                        _ => {
+                            return Err(format!(
+                                "--route-screen takes inventory or chat:<text>, not {v:?}"
+                            ));
+                        }
+                    });
+                }
                 "--screenshot-after" => {
                     let v = value("a number of seconds")?;
                     let s: f64 = v
@@ -1606,6 +1656,7 @@ fn run_inner(
     let mut applied: Settings = menu.settings().clone();
     let mut applied_settings_rev = menu.settings_revision();
     let mut last_keys_ptr: usize = 0;
+    let _render_thread_boost = ruthenium_platform::boost_render_thread();
     let mut platform = Platform::init(env!("CARGO_PKG_VERSION"))
         .map_err(crate::cannot_draw::CannotDraw::platform)?;
     menu.set_key_names(Box::new(ruthenium_platform::key_name));
@@ -1690,10 +1741,13 @@ fn run_inner(
         .flatten();
     let gpu_display = gpu.caps().name.clone();
     let gpu_name = gpu_display.to_uppercase();
-    let mut renderer = Renderer::new(
+    let mut renderer = Renderer::new_with_window(
         gpu,
         window.pixel_size(),
         policy(applied.vsync),
+        window.win32_hwnd(),
+        opts.present_backend,
+        applied.fullscreen,
         cache_dir.as_deref(),
     )
     .map_err(|e| crate::cannot_draw::CannotDraw::gpu(Box::new(e)))?;
@@ -1945,6 +1999,7 @@ fn run_inner(
     if let Some(handover) = opts.handover {
         renderer.frames_mut().set_handover(handover);
     }
+    renderer.frames_mut().set_pacing(opts.pacing);
 
     let mut sleeper = Sleeper::new();
     let mut deadline = Instant::now();
@@ -2379,6 +2434,11 @@ fn run_inner(
                 capturing = !capturing;
                 capture[usize::from(!capturing)] = Some(capture_state(&renderer));
                 if capturing {
+                    match &opts.route_screen {
+                        Some(RouteScreen::Chat(text)) => menu.dev_chat(text),
+                        Some(RouteScreen::Inventory) => menu.dev_inventory(),
+                        None => {}
+                    }
                     renderer.reset_world_latencies();
                     renderer.reset_gpu_zones();
                     renderer.set_gpu_zones_collecting(true);
@@ -2455,6 +2515,14 @@ fn run_inner(
                     menu.set_fullscreen(on);
                 }
             }
+            // Switch the Windows auto presenter only after SDL confirms the fullscreen
+            // transition and updates the HWND size, so we never build an intermediate
+            // fullscreen Vulkan swapchain at the old windowed dimensions.
+            let cur_size = window.pixel_size();
+            if cur_size.0 > 0 && cur_size.1 > 0 {
+                renderer.frames_mut().resize(cur_size);
+            }
+            renderer.frames_mut().set_fullscreen(on);
         }
         let settings_rev = menu.settings_revision();
         if settings_rev != applied_settings_rev {
@@ -2715,13 +2783,16 @@ fn run_inner(
                 text_shown = Some(t_gui);
             }
             menu.debug_set_refresh(refresh_hz);
-            let gui = menu.frame_at(
-                &mut renderer,
-                window.pixel_size(),
-                window.size(),
-                t_gui,
-                |rgba| window.set_icon(rgba, crate::menu::ICON_SIZE),
-            );
+            let frame_px = window.pixel_size();
+            // Keep the swapchain's pending resize in lockstep with the pixel size handed to
+            // `menu.frame_at` so a size change can never lay out the UI at the new GUI scale
+            // one frame before the swapchain resizes (which visibly pops the UI larger).
+            if fullscreen_pending.is_none() && frame_px.0 > 0 && frame_px.1 > 0 {
+                renderer.frames_mut().resize(frame_px);
+            }
+            let gui = menu.frame_at(&mut renderer, frame_px, window.size(), t_gui, |rgba| {
+                window.set_icon(rgba, crate::menu::ICON_SIZE)
+            });
             if opts.screenshot.is_some()
                 && opts.route.is_none()
                 && input.is_none()

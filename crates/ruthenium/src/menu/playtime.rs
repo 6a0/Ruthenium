@@ -10,14 +10,16 @@
 //! in the world, `Player.tick`) goes on counting.
 //!
 //! What the session has added is written about once a minute and when the session ends
-//! or the client closes. Each write reads the file again and adds to what it holds, so
-//! two clients at once add up instead of undoing each other; the file is written beside
-//! itself and moved into place, the last good one kept as `playtime.toml_old`, and a
-//! file that cannot be read is replaced by that one (or by nothing) without stopping the
-//! game.
+//! or the client closes, by a thread, as the disk can take longer than a frame: one write
+//! at a time, and the client waits for the last. Each write reads the file again and adds
+//! to what it holds, so two clients at once add up instead of undoing each other; the
+//! file is written beside itself and moved into place, the last good one kept as
+//! `playtime.toml_old`, and a file that cannot be read is replaced by that one (or by
+//! nothing) without stopping the game.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How long a session's time may go unwritten.
@@ -100,13 +102,30 @@ fn read(path: &Path) -> BTreeMap<String, u64> {
         .unwrap_or_default()
 }
 
+/// Adds `owed` to what the file holds now (another client may have added to it): the
+/// new totals, or `None` if they could not be written.
+fn add_to(path: &Path, owed: &BTreeMap<String, u64>) -> Option<BTreeMap<String, u64>> {
+    let mut totals = read(path);
+    for (key, add) in owed {
+        let total = totals.entry(key.clone()).or_insert(0);
+        *total = total.saturating_add(*add);
+    }
+    match crate::settings::write_atomically(path, &to_toml(&totals)) {
+        Ok(()) => Some(totals),
+        Err(e) => {
+            eprintln!("[ruthenium] could not save {}: {e}", path.display());
+            None
+        }
+    }
+}
+
 /// The session being counted.
 #[derive(Debug)]
 struct Counted {
     /// Its number (see `Packs::session_number`).
     session: u64,
     key: String,
-    /// How much of its time is in the totals already.
+    /// How much of its time is in the totals or owed to them already.
     saved: Duration,
 }
 
@@ -117,6 +136,11 @@ pub(super) struct PlaytimeBook {
     path: Option<PathBuf>,
     /// The totals as last read or written; `None` until first needed.
     totals: Option<BTreeMap<String, u64>>,
+    /// What is not in `totals` yet: being written, or not written for an error, or all
+    /// there is without a file.
+    owed: BTreeMap<String, u64>,
+    /// The write of `owed` under way ([`add_to`]).
+    writing: Option<JoinHandle<Option<BTreeMap<String, u64>>>>,
     current: Option<Counted>,
     /// The last session that ended: its time is all counted.
     ended: Option<u64>,
@@ -147,18 +171,49 @@ impl PlaytimeBook {
                 saved: Duration::ZERO,
             });
         }
+        // (Read before the first write: after it, what is owed may be in the file.)
+        let path = self.path.as_deref();
+        self.totals
+            .get_or_insert_with(|| path.map(read).unwrap_or_default());
+        if self.writing.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.written();
+        }
         let c = self.current.as_ref()?;
         if played.saturating_sub(c.saved) >= SAVE_EVERY {
             self.save(played);
         }
         let c = self.current.as_ref()?;
         let unsaved = played.saturating_sub(c.saved);
-        let path = self.path.as_deref();
-        let totals = self
-            .totals
-            .get_or_insert_with(|| path.map(read).unwrap_or_default());
-        let total = totals.get(c.key.as_str()).copied().unwrap_or(0);
+        let of = |all: &BTreeMap<String, u64>| all.get(&c.key).copied().unwrap_or(0);
+        let total = self.totals.as_ref().map_or(0, of) + of(&self.owed);
         Some(Duration::from_secs(total) + unsaved)
+    }
+
+    /// Takes in the write under way, if there is one, once it is done.
+    fn written(&mut self) {
+        let Some(writing) = self.writing.take() else {
+            return;
+        };
+        // (Else it is still owed, and goes with the next.)
+        if let Ok(Some(totals)) = writing.join() {
+            self.totals = Some(totals);
+            self.owed.clear();
+        }
+    }
+
+    /// Begins to write what is owed.
+    fn write(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let owed = self.owed.clone();
+        let spawned = std::thread::Builder::new()
+            .name("playtime".into())
+            .spawn(move || add_to(&path, &owed));
+        match spawned {
+            Ok(w) => self.writing = Some(w),
+            Err(e) => eprintln!("[ruthenium] no thread to save the playtime: {e}"),
+        }
     }
 
     /// Writes the whole seconds the session counted has added since the last write,
@@ -173,19 +228,24 @@ impl PlaytimeBook {
         }
         c.saved += Duration::from_secs(add);
         let key = c.key.clone();
-        // What the file holds now (another client may have added to it).
-        let mut totals = match &self.path {
-            Some(p) => read(p),
-            None => self.totals.take().unwrap_or_default(),
-        };
-        let total = totals.entry(key).or_insert(0);
-        *total = total.saturating_add(add);
-        if let Some(p) = &self.path
-            && let Err(e) = crate::settings::write_atomically(p, &to_toml(&totals))
+        // (The write before, as a rule, was done long ago.)
+        self.written();
+        let owed = self.owed.entry(key).or_insert(0);
+        *owed = owed.saturating_add(add);
+        self.write();
+    }
+
+    /// Waits until what is owed is written (the client closes); what an error kept from
+    /// the file is tried once more.
+    pub(super) fn finish(&mut self) {
+        self.written();
+        if let Some(path) = &self.path
+            && !self.owed.is_empty()
+            && let Some(totals) = add_to(path, &self.owed)
         {
-            eprintln!("[ruthenium] could not save {}: {e}", p.display());
+            self.totals = Some(totals);
+            self.owed.clear();
         }
-        self.totals = Some(totals);
     }
 
     /// The session counted ended with `played` in its world (`None`: it never got
@@ -289,11 +349,13 @@ mod tests {
             Some(Duration::from_millis(61_500)),
         );
         assert_eq!(shown, Some(Duration::from_millis(161_500)));
+        book.written();
         let file = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((file["mc.example.org"], file["other"]), (161, 7));
         // Another client adds meanwhile: its time is kept, ours added to it.
         std::fs::write(&path, "[servers]\n\"mc.example.org\" = 1000\n").unwrap();
         book.end(Some(secs(90)));
+        book.written();
         let file = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(file["mc.example.org"], 1029);
         // The session's end counts no more, though its frames go on a moment.
@@ -305,6 +367,7 @@ mod tests {
             Some(secs(1030))
         );
         book.end(Some(secs(3)));
+        book.finish();
         // A new client reads it all back.
         let mut again = PlaytimeBook::new(Some(path.clone()));
         assert_eq!(
@@ -321,16 +384,92 @@ mod tests {
             Some(secs(4))
         );
         again.end(Some(secs(4)));
+        again.finish();
         let file = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(file["new.example.org"], 4);
         // A session that never reached its world writes nothing.
         let mut none = PlaytimeBook::new(Some(path.clone()));
         none.frame(9, "x.example.org", None);
         none.end(None);
+        none.finish();
         assert!(
             !parse(&std::fs::read_to_string(&path).unwrap())
                 .unwrap()
                 .contains_key("x.example.org")
         );
+    }
+
+    fn on_a(path: &Path) -> Option<u64> {
+        read(path).get("a").copied()
+    }
+
+    #[test]
+    fn a_slow_write_is_shown_as_counted_and_the_next_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = playtime_path(dir.path());
+        crate::settings::write_atomically(&path, "[servers]\n\"a\" = 100\n").unwrap();
+        let secs = Duration::from_secs;
+        let mut book = PlaytimeBook::new(Some(path.clone()));
+        assert_eq!(book.frame(1, "a", Some(secs(0))), Some(secs(100)));
+        // A minute's write that has not come to the file.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        book.current.as_mut().unwrap().saved = secs(60);
+        book.owed.insert("a".into(), 60);
+        let (to, owed) = (path.clone(), book.owed.clone());
+        book.writing = Some(std::thread::spawn(move || {
+            wait.recv().unwrap();
+            add_to(&to, &owed)
+        }));
+        for played in [60, 61, 119] {
+            let shown = book.frame(1, "a", Some(secs(played)));
+            assert_eq!(shown, Some(secs(100 + played)));
+        }
+        assert!(book.writing.is_some());
+        assert_eq!(on_a(&path), Some(100));
+        go.send(()).unwrap();
+        // The session ends with that write under way: both are in the file, once each.
+        book.end(Some(secs(125)));
+        book.finish();
+        assert_eq!(on_a(&path), Some(225));
+        assert!(book.owed.is_empty() && book.writing.is_none());
+        assert_eq!(book.frame(2, "a", Some(secs(1))), Some(secs(226)));
+        // Nothing owed: closing writes nothing more.
+        book.finish();
+        assert_eq!(on_a(&path), Some(225));
+    }
+
+    #[test]
+    fn what_could_not_be_written_goes_with_the_next_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = playtime_path(dir.path());
+        let secs = Duration::from_secs;
+        // A file where the folder should be.
+        std::fs::write(path.parent().unwrap(), "").unwrap();
+        let mut book = PlaytimeBook::new(Some(path.clone()));
+        book.frame(1, "a", Some(secs(0)));
+        assert_eq!(book.frame(1, "a", Some(secs(60))), Some(secs(60)));
+        book.written();
+        assert_eq!(book.frame(1, "a", Some(secs(61))), Some(secs(61)));
+        assert_eq!(on_a(&path), None);
+        std::fs::remove_file(path.parent().unwrap()).unwrap();
+        book.end(Some(secs(70)));
+        book.written();
+        assert_eq!(on_a(&path), Some(70));
+        // Also when nothing comes after it but the client's end.
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path.parent().unwrap(), "").unwrap();
+        book.frame(2, "a", Some(secs(0)));
+        book.end(Some(secs(5)));
+        book.written();
+        std::fs::remove_file(path.parent().unwrap()).unwrap();
+        book.finish();
+        assert_eq!(on_a(&path), Some(5));
+        // Without a file the time is kept in memory.
+        let mut book = PlaytimeBook::new(None);
+        book.frame(1, "a", Some(secs(0)));
+        assert_eq!(book.frame(1, "a", Some(secs(60))), Some(secs(60)));
+        book.end(Some(secs(90)));
+        book.finish();
+        assert_eq!(book.frame(2, "a", Some(secs(2))), Some(secs(92)));
     }
 }

@@ -60,15 +60,12 @@ impl Screenshot {
             .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
             .image(target.image)
             .subresource_range(COLOR_RANGE)];
-        let to_present = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::NONE)
-            .dst_stage_mask(vk::PipelineStageFlags2::NONE)
-            .dst_access_mask(vk::AccessFlags2::NONE)
-            .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-            .image(target.image)
-            .subresource_range(COLOR_RANGE)];
+        let to_present = [target.release_barrier(
+            gpu.queue_family,
+            vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::NONE,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        )];
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,

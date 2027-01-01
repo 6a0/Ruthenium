@@ -587,7 +587,7 @@ static SAD: LazyLock<Arc<Tag>> = LazyLock::new(|| translated("advancements.sad_l
 static DONE: LazyLock<Arc<Tag>> = LazyLock::new(|| translated("gui.done", Vec::new()));
 
 /// `advancements.progress` of two numbers.
-fn progress_tag(a: i32, b: i32) -> Arc<Tag> {
+pub(super) fn progress_tag(a: i32, b: i32) -> Arc<Tag> {
     translated(
         "advancements.progress",
         vec![Tag::String(a.to_string()), Tag::String(b.to_string())],
@@ -1231,7 +1231,7 @@ pub fn advancement_box(
         .max(80);
     let progress_width = if requirements > 1 {
         let n = requirements as i32;
-        let tag = progress_tag(n, n);
+        let tag = memory.progress_line(n, n);
         memory.lines(&tag, Wrap::Single, font, lang)[0].width + 8
     } else {
         0
@@ -1290,7 +1290,8 @@ impl Hover<'_> {
         let description_height = 6 + description_text;
         let left_side = self.screen[0] + xo + w.x + width + 26 >= self.screen_width;
         let progress = w.progress.and_then(|p| p.text).map(|(a, b)| {
-            memory.lines(&progress_tag(a, b), Wrap::Single, self.font, self.lang)[0].clone()
+            let tag = memory.progress_line(a, b);
+            memory.lines(&tag, Wrap::Single, self.font, self.lang)[0].clone()
         });
         let progress_width = progress.as_ref().map_or(0, |p| p.width);
         let top_side = title_bottom + description_height >= ADVANCEMENT_INSIDE[3];

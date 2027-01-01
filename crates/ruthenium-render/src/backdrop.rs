@@ -5,8 +5,8 @@
 
 use ruthenium_gpu::{Encoder, Error, Pipelines, TextureId, TextureTable, vk};
 
-use crate::Background;
 use crate::pipelines::PipelineId;
+use crate::{Background, BackgroundPart};
 
 #[derive(Debug, Clone, Copy)]
 struct Target {
@@ -84,6 +84,40 @@ pub(crate) fn glass_bounds(
         max_y = max_y.max((y1 + pad).min(fh));
     }
     (max_x > min_x && max_y > min_y).then_some([min_x, min_y, max_x, max_y])
+}
+
+/// The pixels `[x0, y0, x1, y1]` that the largest glass shape hides wholly: what shows
+/// through glass is read from the backdrop's images, and never from what is drawn under it.
+pub(crate) fn hidden_by_glass(shapes: &[ruthenium_ui::modern::Shape]) -> Option<[i32; 4]> {
+    shapes
+        .iter()
+        .filter(|s| s.glass && s.image.is_none() && s.ring <= 0.0)
+        .filter(|s| s.clip == ruthenium_ui::Clip::NONE)
+        .map(|s| {
+            // Within its smoothed edges, and between its rounded corners.
+            let [x0, y0, x1, y1] = s.rect;
+            let ends = s.radius.max(0.0) + 1.0;
+            [
+                (x0 + 1.0).ceil() as i32,
+                (y0 + ends).ceil() as i32,
+                (x1 - 1.0).floor() as i32,
+                (y1 - ends).floor() as i32,
+            ]
+        })
+        .filter(|[x0, y0, x1, y1]| x0 < x1 && y0 < y1)
+        .max_by_key(|[x0, y0, x1, y1]| i64::from(x1 - x0) * i64::from(y1 - y0))
+}
+
+/// All of a target but `hole`, as rectangles that share no pixel (some may be empty).
+pub(crate) fn around(hole: [i32; 4], target: vk::Extent2D) -> [[i32; 4]; 4] {
+    let [x0, y0, x1, y1] = hole;
+    let (w, h) = (target.width as i32, target.height as i32);
+    [
+        [0, 0, w, y0],
+        [0, y0, x0, y1],
+        [x1, y0, w, y1],
+        [0, y1, w, h],
+    ]
 }
 
 /// Computes per-pass quarter-res scissor rectangles `(downsample, horiz, vert)` for
@@ -423,18 +457,24 @@ impl Backdrop {
         if self.ready(background) {
             return;
         }
-        let mut pass = encoder.texture_pass(pipelines, textures, self.scene.id);
-        // SAFETY: the push constants are background.frag's, which reads no frame data;
-        // the texture it names is the starfield.
-        unsafe {
-            pass.draw(
-                PipelineId::Background.index(),
-                &background.push_constants(stars),
-                3,
-                1,
-            )
-        };
-        pass.finish();
+        // The nebula into the small image, which the blur below draws over, then all of it.
+        for (dst, part) in [
+            (&self.b, BackgroundPart::Nebula),
+            (&self.scene, BackgroundPart::Over(self.b.id)),
+        ] {
+            let mut pass = encoder.texture_pass(pipelines, textures, dst.id);
+            // SAFETY: the push constants are background.frag's, which reads no frame data;
+            // the textures it names are the starfield and the nebula's, drawn just before.
+            unsafe {
+                pass.draw(
+                    PipelineId::Background.index(),
+                    &background.push_constants(stars, part),
+                    3,
+                    1,
+                )
+            };
+            pass.finish();
+        }
         self.blur(encoder, pipelines, textures, None);
         self.drawn = Some(*background);
     }
@@ -585,6 +625,84 @@ mod tests {
         // No glass shapes returns None.
         let flat_only = make([0.0, 0.0, 500.0, 500.0], false, 0.0);
         assert!(glass_bounds(&[flat_only], full).is_none());
+    }
+
+    #[test]
+    fn only_what_glass_covers_wholly_is_left_out_of_the_copy() {
+        let target = vk::Extent2D {
+            width: 90,
+            height: 70,
+        };
+        let window = ruthenium_ui::modern::Shape {
+            rect: [9.6, 8.3, 78.2, 61.9],
+            fill: [0.0, 0.0, 0.0, 0.46],
+            radius: 12.5,
+            glass: true,
+            highlight: 0.6,
+            refraction: 6.0,
+            bevel: 4.0,
+            image: None,
+            ring: 0.0,
+            paint: None,
+            clip: ruthenium_ui::Clip::NONE,
+        };
+        let pill = ruthenium_ui::modern::Shape {
+            rect: [20.0, 20.0, 40.0, 30.0],
+            radius: 5.0,
+            ..window
+        };
+        // `shape.frag`'s coverage at a pixel's middle.
+        let coverage = |x: i32, y: i32| {
+            let [x0, y0, x1, y1] = window.rect;
+            let q = [
+                (x as f32 + 0.5 - (x0 + x1) / 2.0).abs() - (x1 - x0) / 2.0 + window.radius,
+                (y as f32 + 0.5 - (y0 + y1) / 2.0).abs() - (y1 - y0) / 2.0 + window.radius,
+            ];
+            let d = q[0].max(0.0).hypot(q[1].max(0.0)) + q[0].max(q[1]).min(0.0) - window.radius;
+            (0.5 - d).clamp(0.0, 1.0)
+        };
+        let hole = hidden_by_glass(&[pill, window, pill]).unwrap();
+        let within = |[x0, y0, x1, y1]: [i32; 4], x: i32, y: i32| {
+            (x0..x1).contains(&x) && (y0..y1).contains(&y)
+        };
+        for (x, y) in (0..70).flat_map(|y| (0..90).map(move |x| (x, y))) {
+            let copied = around(hole, target)
+                .into_iter()
+                .filter(|r| within(*r, x, y))
+                .count();
+            let hidden = within(hole, x, y);
+            assert_eq!(copied, usize::from(!hidden), "{x}, {y}");
+            assert!(!hidden || coverage(x, y) == 1.0, "{x}, {y}");
+        }
+        // With nothing hidden the first draw left is the whole target.
+        let whole: Vec<_> = around([0; 4], target)
+            .into_iter()
+            .filter(|[x0, y0, x1, y1]| x0 < x1 && y0 < y1)
+            .collect();
+        assert_eq!(whole, [[0, 0, 90, 70]]);
+
+        // What lies under these shows, at least in part.
+        let clip = |clip| ruthenium_ui::modern::Shape { clip, ..window };
+        let shown = [
+            clip(ruthenium_ui::Clip {
+                opacity: 0.99,
+                ..ruthenium_ui::Clip::NONE
+            }),
+            clip(ruthenium_ui::Clip::rect([0.0, 0.0, 50.0, 50.0])),
+            ruthenium_ui::modern::Shape {
+                glass: false,
+                ..window
+            },
+            ruthenium_ui::modern::Shape {
+                ring: 2.0,
+                ..window
+            },
+            ruthenium_ui::modern::Shape {
+                radius: 40.0,
+                ..window
+            },
+        ];
+        assert_eq!(hidden_by_glass(&shown), None);
     }
 
     #[test]

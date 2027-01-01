@@ -1263,6 +1263,30 @@ const DISCRETIONARY_STAGE_BYTES: u64 = 512 << 10;
 /// Per-frame discretionary translucent re-sort placement caps during steady gameplay.
 const DISCRETIONARY_SORT_CAP: usize = 4;
 const DISCRETIONARY_SORT_BYTES: u64 = 64 << 10;
+/// The mesh caps above, [`JOBS_PER_WORKER`] and [`MAX_PENDING`] are for frames this far
+/// apart at most. Frames further apart (VSync, a slow GPU) take more each: a worker needs
+/// some 0.5 ms for a mesh and would wait for the next frame, and the chunks with it.
+const SHORT_FRAME: Duration = Duration::from_millis(4);
+const MAX_SHARES: usize = 4;
+
+/// The usual time between frames.
+#[derive(Debug, Default)]
+struct FrameSpacing {
+    last: Option<Instant>,
+    apart: Duration,
+}
+
+impl FrameSpacing {
+    /// How many short frames' meshes the frame at `now` takes. One long frame changes little.
+    fn shares(&mut self, now: Instant) -> usize {
+        if let Some(last) = self.last.replace(now) {
+            let apart = now.saturating_duration_since(last).min(8 * SHORT_FRAME);
+            self.apart = (self.apart * 7 + apart) / 8;
+        }
+        let shares = self.apart.as_secs_f64() / SHORT_FRAME.as_secs_f64();
+        (shares.round() as usize).clamp(1, MAX_SHARES)
+    }
+}
 
 /// Where a result is between its worker and the screen.
 enum Stage {
@@ -1461,10 +1485,27 @@ struct Visible {
     /// can be seen from the camera.
     solid: [u32; 7],
     cutout: [u32; 7],
+    /// Its cutout quads that face each diagonal ([`Facings::diagonals`]).
+    diagonals: [u32; 4],
     /// Its translucent draw metadata, if any.
     translucent: Option<VisibleTranslucent>,
     page: u16,
     shown: u8,
+    diagonals_shown: u8,
+}
+
+impl Visible {
+    /// The runs of its cutout quads to draw ([`facing::runs_with`]).
+    #[inline]
+    fn cutout_runs(&self, drawn_through: u32) -> facing::Runs {
+        facing::runs_with_diagonals(
+            &self.cutout,
+            &self.diagonals,
+            self.shown,
+            self.diagonals_shown,
+            drawn_through,
+        )
+    }
 }
 
 /// What the terrain is doing, for the debug text and the logs.
@@ -1614,6 +1655,7 @@ pub(crate) struct WorldRenderer {
     /// Latches once the initial join/reload mesh queue drains so discretionary streaming
     /// budgets only engage during steady gameplay and never slow initial world loads.
     initial_load_done: bool,
+    frame_spacing: FrameSpacing,
     lightmap: Option<TextureId>,
     lightmap_inputs: LightmapInputs,
     /// CPU copy of the 16×16 lightmap texels as packed `0x00BB_GGRR` (indexed by `(sky << 4) | block`)
@@ -2256,6 +2298,7 @@ impl WorldRenderer {
             last_animated_mask: 0,
             has_drawn_terrain: false,
             initial_load_done: false,
+            frame_spacing: FrameSpacing::default(),
             lightmap: None,
             lightmap_inputs: LightmapInputs::default(),
             lightmap_rgb: lightmap_rgb_from(&LightmapInputs::default().texels()),
@@ -2368,6 +2411,7 @@ impl WorldRenderer {
                 biome_blend: 2,
                 cutout_leaves: true,
                 greedy_merge: true,
+                group_diagonals: is_igpu,
             },
             colour_maps: assets.colour_maps,
             environment: None,
@@ -2981,11 +3025,14 @@ impl WorldRenderer {
         }
 
         let budget_active = self.initial_load_done && uploads.phase() == UploadPhase::Gameplay;
-        let byte_cap = if self.pool.is_direct() {
-            DISCRETIONARY_DIRECT_BYTES
-        } else {
-            DISCRETIONARY_STAGE_BYTES
-        };
+        let shares = self.frame_spacing.shares(Instant::now());
+        let mesh_cap = DISCRETIONARY_MESH_CAP * shares;
+        let byte_cap = shares as u64
+            * if self.pool.is_direct() {
+                DISCRETIONARY_DIRECT_BYTES
+            } else {
+                DISCRETIONARY_STAGE_BYTES
+            };
         // Pass 1: advance urgent player edits and every already-in-flight entry first so
         // edits never wait and finished worker-staging reservations are released before
         // new `Stage::Waiting` meshes ask for room.
@@ -3025,8 +3072,7 @@ impl WorldRenderer {
         } else {
             let mut disc_count = 0usize;
             let mut disc_bytes = 0u64;
-            while disc_count == 0 || (disc_count < DISCRETIONARY_MESH_CAP && disc_bytes < byte_cap)
-            {
+            while disc_count == 0 || (disc_count < mesh_cap && disc_bytes < byte_cap) {
                 let best = self
                     .pending
                     .iter()
@@ -3075,7 +3121,7 @@ impl WorldRenderer {
             self.initial_load_done = true;
         }
 
-        let limit = self.workers.thread_count() * JOBS_PER_WORKER;
+        let limit = self.workers.thread_count() * JOBS_PER_WORKER * shares;
         self.work_batch.clear();
         loop {
             let urgent_waiting = self.tracker.has_urgent();
@@ -3085,9 +3131,9 @@ impl WorldRenderer {
                 limit
             };
             let pending_cap = if urgent_waiting {
-                MAX_PENDING + URGENT_HEADROOM
+                MAX_PENDING * shares + URGENT_HEADROOM
             } else {
-                MAX_PENDING
+                MAX_PENDING * shares
             };
             let queued = self.workers.jobs_out() + self.work_batch.len();
             if queued >= job_cap || queued + self.pending.len() >= pending_cap {
@@ -4237,6 +4283,7 @@ impl WorldRenderer {
         let tracker_revision = self.tracker.revision();
         let camera = self.camera;
         let face_culling = self.face_culling;
+        let diagonal_culling = face_culling && self.options.group_diagonals;
         let steady = self.visible_cache.is_some_and(|c| {
             c.tracker_revision == tracker_revision
                 && c.draws == self.draws
@@ -4426,6 +4473,11 @@ impl WorldRenderer {
                     } else {
                         0b11_1111
                     };
+                    let diagonals_shown = if diagonal_culling {
+                        facing::diagonals_shown(&mesh.facings.diagonal_planes, eye)
+                    } else {
+                        facing::ALL_DIAGONALS
+                    };
                     if can_sort
                         && let Some(t) = &mesh.translucent
                         && !t.sorting
@@ -4521,6 +4573,7 @@ impl WorldRenderer {
                         cutout_quads: mesh.cutout_quads,
                         solid: mesh.facings.solid,
                         cutout: mesh.facings.cutout,
+                        diagonals: mesh.facings.diagonals,
                         translucent: mesh.translucent.as_ref().map(|t| VisibleTranslucent {
                             index_count: t.index_count,
                             indices: t.indices,
@@ -4529,6 +4582,7 @@ impl WorldRenderer {
                         }),
                         page,
                         shown,
+                        diagonals_shown,
                     });
                 });
             self.visible_animated = visible_animated;
@@ -5009,16 +5063,22 @@ impl WorldRenderer {
                         };
                         self.cutout_items.push((group, v.page, instance as u32));
                     }
-                    let (groups, layer_first) = if layer == 0 {
+                    let (runs, layer_first) = if layer == 0 {
                         if v.solid_quads == 0 {
                             continue;
                         }
-                        (&v.solid, v.first_vertex)
+                        (
+                            facing::runs_with(&v.solid, v.shown, self.drawn_through),
+                            v.first_vertex,
+                        )
                     } else {
                         if !use_cutout_order && v.cutout_quads == 0 {
                             continue;
                         }
-                        (&v.cutout, v.first_vertex + v.solid_quads * 4)
+                        (
+                            v.cutout_runs(self.drawn_through),
+                            v.first_vertex + v.solid_quads * 4,
+                        )
                     };
                     let section_nofog = match nofog_mode {
                         NoFogMode::Never => false,
@@ -5039,7 +5099,7 @@ impl WorldRenderer {
                     } else {
                         pipeline
                     };
-                    for (start, quads) in facing::runs_with(groups, v.shown, self.drawn_through) {
+                    for (start, quads) in runs {
                         let mut quads = quads;
                         let mut first_vertex = layer_first + start * 4;
                         if bound_page != Some(v.page) {
@@ -5483,7 +5543,7 @@ impl WorldRenderer {
                     let rest_layer = if section_nofog { 3u8 } else { 1u8 };
                     let layer_first = v.first_vertex + v.solid_quads * 4;
                     let mut cutout_run_quads = 0u32;
-                    for (start, run) in facing::runs_with(&v.cutout, v.shown, u32::MAX) {
+                    for (start, run) in v.cutout_runs(u32::MAX) {
                         if bound != Some((v.page, section_nofog)) {
                             bound = Some((v.page, section_nofog));
                             let next = self.commands.len() as u32;
@@ -6237,7 +6297,7 @@ impl WorldRenderer {
                     min: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[0][i]),
                     max: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[1][i]),
                     quads: facing::runs_with(&v.solid, v.shown, self.drawn_through)
-                        .chain(facing::runs_with(&v.cutout, v.shown, self.drawn_through))
+                        .chain(v.cutout_runs(self.drawn_through))
                         .map(|run| run.1)
                         .sum(),
                 }
@@ -6674,6 +6734,30 @@ mod tests {
     }
 
     #[test]
+    fn frames_further_apart_take_more_meshes_each() {
+        let after = |frames: &[u64]| {
+            let (mut s, mut now) = (FrameSpacing::default(), Instant::now());
+            let mut shares = s.shares(now);
+            for ms in frames {
+                now += Duration::from_millis(*ms);
+                shares = s.shares(now);
+            }
+            shares
+        };
+        assert_eq!(after(&[]), 1);
+        assert_eq!(after(&[1; 50]), 1);
+        // 240, 144 and 60 Hz, and slower than that.
+        assert_eq!(after(&[4; 50]), 1);
+        assert_eq!(after(&[7; 50]), 2);
+        assert_eq!(after(&[16; 50]), 4);
+        assert_eq!(after(&[200; 50]), 4);
+        // A single long frame is not the usual one.
+        let mut frames = [1; 50];
+        frames[49] = 100;
+        assert_eq!(after(&frames), 1);
+    }
+
+    #[test]
     fn short_frames_share_a_ticks_animations() {
         let share = |ms: f64| animation_share(40, Duration::from_secs_f64(ms / 1000.0));
         assert_eq!(share(1.0), 2);
@@ -6874,6 +6958,7 @@ mod tests {
                     biome_blend: 2,
                     cutout_leaves: true,
                     greedy_merge: false,
+                    group_diagonals: false,
                 },
                 biomes: Arc::new(BiomeTints::default()),
                 camera: [0.0; 3],
@@ -6916,6 +7001,7 @@ mod tests {
                 biome_blend: 4,
                 cutout_leaves: true,
                 greedy_merge: false,
+                group_diagonals: false,
             },
             biomes: Arc::new(BiomeTints::default()),
             camera: [0.0; 3],
@@ -6969,6 +7055,7 @@ mod tests {
                     biome_blend: 2,
                     cutout_leaves: true,
                     greedy_merge: false,
+                    group_diagonals: false,
                 },
                 biomes: Arc::new(BiomeTints::default()),
                 camera: [0.0; 3],
@@ -7024,6 +7111,7 @@ mod tests {
             cutout_quads: 0,
             solid: [0; 7],
             cutout: [0; 7],
+            diagonals: [0; 4],
             translucent: Some(VisibleTranslucent {
                 index_count: 6,
                 indices: IndexRange {
@@ -7036,6 +7124,7 @@ mod tests {
             }),
             page: buf as u16,
             shown: 0,
+            diagonals_shown: 0,
         };
         // Back-to-front order: [0: sea/B, 1: sea/A, 2: sea/B, 3: non-coplanar/A, 4: sea/B, 5: lake/A, 6: sea/A]
         let visible = vec![
@@ -7153,9 +7242,11 @@ mod tests {
                 cutout_quads: 0,
                 solid: [0; 7],
                 cutout: [0; 7],
+                diagonals: [0; 4],
                 translucent: None,
                 page: 0,
                 shown: 0,
+                diagonals_shown: 0,
             };
             let fast = screen_aabb(&v, &view.view_projection, view.offset);
             let want = naive(&v, &view.view_projection, view.offset);

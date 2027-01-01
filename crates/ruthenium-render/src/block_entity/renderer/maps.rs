@@ -162,7 +162,7 @@ impl FramedMaps {
         let held = self.places.held.get_mut(&id);
         if held
             .as_ref()
-            .is_none_or(|h| h.version != Some(data.version))
+            .is_none_or(|h| h.version != Some(data.colours_version))
         {
             self.wanted.entry(id).or_insert_with(|| data.clone());
         }
@@ -315,7 +315,7 @@ impl FramedMaps {
                 if h.version.is_none() {
                     h.from = self.now + 1;
                 }
-                h.version = Some(data.version);
+                h.version = Some(data.colours_version);
             }
         }
     }
@@ -712,6 +712,25 @@ mod tests {
         assert_eq!(staged, 2);
         assert!(maps.places.held[&9].version.is_some());
         assert!(!maps.places.held.contains_key(&-5));
+    }
+
+    /// A map whose marks alone changed keeps its picture; its colours are staged again.
+    #[test]
+    fn a_picture_is_wanted_again_only_for_other_colours() {
+        let mut maps = full(1);
+        let mut data = (*wanted([3])[&3]).clone();
+        data.version += 1;
+        maps.stage_wanted(
+            [(3, Arc::new(data.clone()))].into(),
+            false,
+            |_, _, _| Ok(()),
+        );
+        data.version += 1;
+        maps.place(3, &Arc::new(data.clone()));
+        assert!(maps.wanted.is_empty());
+        data.colours_version = data.version;
+        maps.place(3, &Arc::new(data));
+        assert!(maps.wanted.contains_key(&3));
     }
 
     #[test]

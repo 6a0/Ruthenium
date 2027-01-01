@@ -592,7 +592,9 @@ struct HudTickFingerprint {
     death_time: i32,
     destroying: bool,
     destroy_progress: f32,
-    effects_nonempty: bool,
+    effects_animate: bool,
+    /// How many effects have too long left to be ordered by it.
+    long_effects: usize,
     cooldowns_nonempty: bool,
     portal_active: bool,
     item_activation_active: bool,
@@ -614,7 +616,7 @@ impl HudTickFingerprint {
                 || self.eye_in_water
                 || self.damage_cooldown > 0))
             || self.ticks_frozen > 0
-            || self.effects_nonempty
+            || self.effects_animate
             || self.cooldowns_nonempty
             || self.portal_active
             || self.item_activation_active
@@ -1934,7 +1936,7 @@ struct Game {
     tooltips: tooltips::Tooltips,
     sounds: crate::sound::GameSounds,
     /// The server's commands, for what of a command to sign (the play listener's).
-    commands: CommandTree,
+    commands: Arc<CommandTree>,
     /// Where the chat key pair comes from, whether it is being fetched, and the chat
     /// session made with it (`ClientPacketListener.chatSession`).
     profile_keys: Option<Arc<dyn crate::chat::ProfileKeySource>>,
@@ -2305,7 +2307,7 @@ impl Game {
             lightning: crate::weather::Lightning::default(),
             tooltips: tooltips::Tooltips::default(),
             sounds: crate::sound::GameSounds::default(),
-            commands: CommandTree::default(),
+            commands: Arc::default(),
             profile_keys: None,
             keys_pending: false,
             chat_session: None,
@@ -3036,7 +3038,12 @@ impl Game {
         });
         let (uuid, hud_hidden) = (self.uuid, self.hud_hidden);
         let spectator_menu = self.spectator.record(w.player.spectator);
+        // (The packets of teams, scores and players don't say that the HUD changed: most
+        // change nothing that shows.)
+        let lists_changed =
+            hud_text.refresh_lists(own_name, list, faces, players, teams, scoreboard);
         let hud_changed = self.hud_dirty
+            || lists_changed
             || self.hud_revision == 0
             || target_alive != self.last_hud_target_alive
             || tps != self.last_hud_tps
@@ -3249,7 +3256,8 @@ impl Game {
                     // A new tick: what was drawn until now is the tick before's. (After
                     // skipped ticks or a new level the two do not join.)
                     let (last, epoch) = (self.entities_snapshot_key.0, f.epoch);
-                    if last != w.ticks || self.entities_epoch != epoch {
+                    let new_tick = last != w.ticks || self.entities_epoch != epoch;
+                    if new_tick {
                         self.entities_before = (last.wrapping_add(1) == w.ticks
                             && self.entities_epoch == epoch)
                             .then(|| Arc::clone(&self.entities_snapshot));
@@ -3310,7 +3318,12 @@ impl Game {
                     }
                     find_holders(&mut list);
                     riders_of(p.entity_id, &list, &mut self.entities_riders);
-                    self.entities_snapshot = Arc::new(list);
+                    // Most packets change none of it before the next tick (chat, a sound, a
+                    // move that is walked over the next ticks): what the renderer worked out
+                    // from this list then stays good.
+                    if new_tick || *self.entities_snapshot != list {
+                        self.entities_snapshot = Arc::new(list);
+                    }
                     self.entities_dropped_snapshot = dropped;
                     self.entities_has_outlines_snapshot = has_outlines;
                     self.entities_snapshot_key = ent_key;
@@ -3601,11 +3614,12 @@ impl Game {
         let w = self.world.as_ref()?;
         let p = &w.player;
         let mode = p.game_type();
+        let survival = mode == play::SURVIVAL || mode == play::ADVENTURE;
         Some(HudTickFingerprint {
             loaded: w.loaded,
             bed_screen: self.bed_screen,
             death_screen: self.death_screen.is_some(),
-            survival: mode == play::SURVIVAL || mode == play::ADVENTURE,
+            survival,
             spectator: mode == play::SPECTATOR,
             creative: p.creative,
             camera_type: self.camera_state.perspective,
@@ -3629,7 +3643,11 @@ impl Game {
             death_time: p.death_time,
             destroying: w.game_mode.is_destroying,
             destroy_progress: w.game_mode.destroy_progress,
-            effects_nonempty: p.effects.iter().next().is_some(),
+            effects_animate: (p.effects.iter())
+                .any(|e| crate::hud::HudEffect::from(e).animates(survival)),
+            long_effects: (p.effects.iter())
+                .filter(|e| e.duration > crate::hud::EFFECT_ORDER_CUT_OFF)
+                .count(),
             cooldowns_nonempty: p.cooldowns.iter().next().is_some(),
             portal_active: p.portal.effect_intensity != 0.0
                 || p.portal.o_effect_intensity != 0.0
@@ -4763,7 +4781,7 @@ impl Game {
                     self.connection.send(play::chat_ack(offset));
                 }
                 self.hud_text.reconfigure();
-                self.commands = CommandTree::default();
+                self.commands = Arc::default();
                 self.suggest.reset();
                 self.connection
                     .switch(Protocol::Configuration, play::configuration_acknowledged());
@@ -5431,7 +5449,6 @@ impl Game {
             } => {
                 self.teams
                     .apply(&name, method, parameters.as_ref(), &players);
-                self.hud_dirty = true;
             }
             play::Clientbound::SetObjective {
                 name,
@@ -5442,11 +5459,9 @@ impl Game {
             } => {
                 self.scoreboard
                     .set_objective(&name, method, display_name, hearts, number_format);
-                self.hud_dirty = true;
             }
             play::Clientbound::SetDisplayObjective { slot, objective } => {
                 self.scoreboard.set_display(slot, &objective);
-                self.hud_dirty = true;
             }
             play::Clientbound::SetScore {
                 owner,
@@ -5457,11 +5472,9 @@ impl Game {
             } => {
                 self.scoreboard
                     .set_score(&owner, &objective, score, display, number_format);
-                self.hud_dirty = true;
             }
             play::Clientbound::ResetScore { owner, objective } => {
                 self.scoreboard.reset_score(&owner, objective.as_deref());
-                self.hud_dirty = true;
             }
             play::Clientbound::PlayerInfoUpdate { actions, entries } => {
                 if let Some(w) = &mut self.world
@@ -5487,15 +5500,19 @@ impl Game {
                 if let Some(w) = &mut self.world
                     && let Some(info) = self.players.get(self.uuid)
                 {
-                    w.player.spectator = info.game_mode == play::SPECTATOR;
-                    w.player.creative = info.game_mode == play::CREATIVE;
+                    let p = &mut w.player;
+                    let was = (p.spectator, p.creative);
+                    p.spectator = info.game_mode == play::SPECTATOR;
+                    p.creative = info.game_mode == play::CREATIVE;
+                    self.hud_dirty |= (p.spectator, p.creative) != was;
                 }
-                self.hud_dirty = true;
+                // The HUD has the player's own latency too.
+                self.hud_dirty |= entries.iter().any(|e| e.uuid == self.uuid);
             }
             play::Clientbound::PlayerInfoRemove { ids } => {
                 self.players.remove(&ids);
                 self.secure_chat.secure_remove(&ids);
-                self.hud_dirty = true;
+                self.hud_dirty |= ids.contains(&self.uuid);
             }
             play::Clientbound::PlayerCombatKill { player_id, message } => {
                 // `handlePlayerCombatKill`: the local player's death opens the death
@@ -6108,8 +6125,8 @@ impl Game {
                 self.hud_dirty = true;
             }
             play::Clientbound::Commands(tree) => {
-                self.suggest.set_tree(&tree);
-                self.commands = *tree;
+                self.commands = Arc::from(tree);
+                self.suggest.set_tree(self.commands.clone());
                 self.dialog_set_commands();
             }
             play::Clientbound::ServerLinks(links) => self.dialog_links(links),
@@ -6178,7 +6195,6 @@ impl Game {
             }
             play::Clientbound::TabList { header, footer } => {
                 self.hud_text.set_tab_list(header, footer);
-                self.hud_dirty = true;
             }
             play::Clientbound::LevelEvent {
                 event,
@@ -7449,6 +7465,44 @@ mod tests {
             biomes: HashMap::new(),
             registries: Arc::default(),
         })
+    }
+
+    /// Enough for the player to tick without the prepared game: air is all there is.
+    fn empty_physics() -> Physics {
+        Physics {
+            blocks: Arc::new(Blocks::new(&ruthenium_prepare::exporters::BlockPhysics {
+                shapes: vec![ruthenium_prepare::exporters::ShapeData {
+                    coords: [vec![0.0, 1.0], vec![0.0, 1.0], vec![0.0, 1.0]],
+                    full: vec![false],
+                }],
+                states: vec![ruthenium_prepare::exporters::StatePhysics {
+                    shape: 0,
+                    flags: 0,
+                    friction: 0.6,
+                    speed_factor: 1.0,
+                    jump_factor: 1.0,
+                    bounce: 0.0,
+                    fluid: 0,
+                    sturdy: 0,
+                    offset: None,
+                    outline: 0,
+                    interaction_shape: 0,
+                    interaction: 0,
+                    destroy_time: 0.0,
+                    light_dampening: 0,
+                    light_emission: 0,
+                    light_shape: false,
+                    occlusion: [0; 6],
+                }],
+            })),
+            entity_types: Arc::new(EntityTypes::new(&[])),
+            dimension_types: HashMap::new(),
+            items: Arc::new(Items::default()),
+            block_transformers: Arc::default(),
+            enchantments: Arc::default(),
+            biomes: HashMap::new(),
+            registries: Arc::default(),
+        }
     }
 
     /// The same scripted frames reach the game thread directly, one by one, and
@@ -8983,7 +9037,15 @@ mod tests {
         let second = r.frame(50);
         let before = second.entities_before.as_ref().expect("the first tick's");
         assert!(Arc::ptr_eq(before, &first.entities));
-        // Between two ticks: this tick's list is another, the one before stays.
+        // Between two ticks, a packet that changes no entity leaves the list as it is.
+        r.packet(play::Clientbound::SystemChat {
+            content: Tag::String("hello".into()),
+            overlay: false,
+        });
+        let same = r.frame(5);
+        assert_eq!(same.hud.texts.chat.len(), 1);
+        assert!(Arc::ptr_eq(&same.entities, &second.entities));
+        // With others this tick's list is another, the one before stays.
         r.packet(add(901, "minecraft:item_display"));
         r.packet(add(902, "minecraft:text_display"));
         r.packet(play::Clientbound::SetPassengers {
@@ -8995,7 +9057,7 @@ mod tests {
             vehicle: me,
             passengers: vec![901],
         });
-        let between = r.frame(10);
+        let between = r.frame(5);
         assert_eq!((between.ticks, between.entities.len()), (second.ticks, 3));
         assert!(Arc::ptr_eq(
             between.entities_before.as_ref().unwrap(),
@@ -11601,9 +11663,9 @@ mod tests {
         assert!(f_slot.hud_revision > f_boss.hud_revision);
     }
 
-    #[test]
-    fn steady_survival_ticks_do_not_bump_hud_revision() {
-        let mut r = start(None);
+    /// A player in survival with nothing on the HUD that moves.
+    fn at_rest(physics: Option<Physics>) -> Rig {
+        let mut r = start(physics);
         // Set full survival stats (full health, full food, positive saturation, full air,
         // no active chat/titles/effects/cooldowns).
         r.packet(play::Clientbound::GameEvent {
@@ -11619,6 +11681,296 @@ mod tests {
         for _ in 0..5 {
             r.frame(50);
         }
+        r
+    }
+
+    #[test]
+    fn a_chat_line_bumps_hud_revision_as_it_comes_and_fades() {
+        // A tick a frame, and three.
+        for ticks in [1, 3] {
+            let mut r = at_rest(None);
+            let rest = r.scene.frame().unwrap().hud_revision;
+            r.packet(play::Clientbound::SystemChat {
+                content: Tag::String("hello".into()),
+                overlay: false,
+            });
+            let mut last = r.frame(1);
+            assert!(last.hud_revision > rest);
+            let added = last.hud.texts.chat[0].added;
+            while last.hud.ticks - added < 210 {
+                let f = r.frame(50 * ticks);
+                let mut ages = last.hud.ticks - added + 1..=f.hud.ticks - added;
+                let fades = ages.any(|age| (181..=200).contains(&age));
+                let bumped = f.hud_revision > last.hud_revision;
+                assert_eq!(bumped, fades, "{} ticks on", f.hud.ticks - added);
+                last = f;
+            }
+        }
+    }
+
+    #[test]
+    fn an_effect_bumps_hud_revision_only_while_ticks_change_its_look() {
+        use ruthenium_data::v26_3::registries::MobEffect;
+        // `ClientboundUpdateMobEffectPacket`'s flags.
+        let (ambient, icon) = (1, 4);
+        let mut r = at_rest(Some(empty_physics()));
+        // How often the HUD changed in the frames after an effect came, of so many ticks.
+        let bumps = |r: &mut Rig, id: MobEffect, duration, flags, frames: &[i64]| {
+            r.packet(play::Clientbound::UpdateMobEffect {
+                entity_id: 7,
+                effect: id.id() as i32,
+                amplifier: 0,
+                duration,
+                flags,
+            });
+            let came = r.frame(1).hud_revision;
+            for ticks in frames {
+                r.frame(50 * ticks);
+            }
+            let bumps = r.scene.frame().unwrap().hud_revision - came;
+            r.packet(play::Clientbound::RemoveMobEffect {
+                entity_id: 7,
+                effect: id.id() as i32,
+            });
+            assert!(r.frame(1).hud_revision > came + bumps);
+            bumps
+        };
+        let (speed, regeneration) = (MobEffect::Speed, MobEffect::Regeneration);
+        // Its icon fades over its last 200 ticks, but an ambient one's or an endless one's.
+        assert_eq!(bumps(&mut r, speed, 205, icon, &[1; 4]), 0);
+        assert_eq!(bumps(&mut r, speed, 205, icon, &[1; 8]), 4);
+        assert_eq!(bumps(&mut r, speed, 100, icon | ambient, &[1; 4]), 0);
+        assert_eq!(bumps(&mut r, speed, -1, icon, &[1; 4]), 0);
+        // From 32147 ticks on it is ordered by them, also where a frame has more ticks.
+        assert_eq!(bumps(&mut r, speed, 32150, icon, &[1; 6]), 1);
+        assert_eq!(bumps(&mut r, speed, 32148, icon, &[2; 3]), 1);
+        // Regeneration moves the hearts, where there are any.
+        assert_eq!(bumps(&mut r, regeneration, 1000, icon, &[1; 4]), 4);
+        r.packet(play::Clientbound::GameEvent {
+            event: GAME_EVENT_CHANGE_GAME_MODE,
+            param: 1.0,
+        });
+        r.frame(50);
+        assert_eq!(bumps(&mut r, regeneration, 1000, icon, &[1; 4]), 0);
+        assert_eq!(bumps(&mut r, speed, 100, icon, &[1; 4]), 4);
+    }
+
+    #[test]
+    fn teams_scores_and_players_bump_hud_revision_only_where_they_show() {
+        let text = |s: &str| Tag::String(s.into());
+        let mut r = at_rest(None);
+        (r.game.uuid, r.game.name) = (7, "Me".into());
+        let input = |player_list| FrameInput {
+            player_list,
+            ..FrameInput::default()
+        };
+        // Whether the frame after a packet says that the HUD changed, with the list or not.
+        let bumps = |r: &mut Rig, list, p| {
+            let was = r.scene.frame().unwrap().hud_revision;
+            r.packet(p);
+            r.frame_with(1, input(list)).hud_revision > was
+        };
+        let objective = |name: &str| play::Clientbound::SetObjective {
+            name: name.into(),
+            method: 0,
+            display_name: Some(text(name)),
+            hearts: false,
+            number_format: None,
+        };
+        let display = |slot, objective: &str| play::Clientbound::SetDisplayObjective {
+            slot,
+            objective: objective.into(),
+        };
+        let score = |objective: &str, score| play::Clientbound::SetScore {
+            owner: "x".into(),
+            objective: objective.into(),
+            score,
+            display: None,
+            number_format: None,
+        };
+        let team = |name: &str, color, player: &str| play::Clientbound::SetPlayerTeam {
+            name: name.into(),
+            method: 0,
+            parameters: Some(play::TeamParameters {
+                display_name: text(name),
+                prefix: text(""),
+                suffix: text(""),
+                name_tag_visibility: 0,
+                collision_rule: 0,
+                color,
+                options: 0,
+            }),
+            players: vec![player.into()],
+        };
+        let reset = |owner: &str| play::Clientbound::ResetScore {
+            owner: owner.into(),
+            objective: None,
+        };
+        // The sidebar.
+        assert!(!bumps(&mut r, false, objective("shown")));
+        assert!(!bumps(&mut r, false, objective("own")));
+        assert!(!bumps(&mut r, false, score("shown", 1)));
+        assert!(bumps(
+            &mut r,
+            false,
+            display(play::DISPLAY_SLOT_SIDEBAR, "shown")
+        ));
+        assert!(bumps(&mut r, false, score("shown", 2)));
+        assert!(!bumps(&mut r, false, score("shown", 2)));
+        assert!(!bumps(&mut r, false, score("own", 3)));
+        assert!(!bumps(&mut r, false, team("other", Some(1), "y")));
+        assert!(bumps(&mut r, false, team("line", Some(1), "x")));
+        assert!(!bumps(&mut r, false, reset("y")));
+        assert!(bumps(&mut r, false, reset("x")));
+        // The player's own team has a sidebar of its own.
+        let slot = play::DISPLAY_SLOT_TEAM + 2;
+        assert!(!bumps(&mut r, false, display(slot, "own")));
+        assert!(bumps(&mut r, false, team("mine", Some(2), "Me")));
+        let sidebar = r.scene.frame().unwrap().hud.texts.sidebar.clone().unwrap();
+        assert_eq!(*sidebar.title, text("own"));
+
+        // The player list, while it shows; and the player's own entry at any time.
+        let player =
+            |uuid, name: Option<&str>, game_mode, latency| play::Clientbound::PlayerInfoUpdate {
+                actions: if name.is_some() {
+                    play::PLAYER_INFO_ADD
+                } else {
+                    0
+                },
+                entries: vec![play::PlayerInfoEntry {
+                    uuid,
+                    name: name.map(str::to_owned),
+                    listed: Some(true),
+                    game_mode,
+                    latency: Some(latency),
+                    ..Default::default()
+                }],
+            };
+        let tabs = |header: &str| play::Clientbound::TabList {
+            header: text(header),
+            footer: text(""),
+        };
+        let gone = |id| play::Clientbound::PlayerInfoRemove { ids: vec![id] };
+        assert!(!bumps(&mut r, false, player(1, Some("x"), None, 10)));
+        assert!(!bumps(&mut r, false, tabs("a")));
+        assert!(bumps(&mut r, false, player(7, Some("Me"), None, 10)));
+        assert!(bumps(&mut r, false, player(7, None, None, 20)));
+        assert_eq!(r.scene.frame().unwrap().hud.ping, Some(20));
+        assert!(bumps(
+            &mut r,
+            false,
+            player(7, None, Some(play::CREATIVE), 20)
+        ));
+        // (Its key going down is a change of its own.)
+        r.frame_with(1, input(true));
+        assert!(bumps(&mut r, true, player(1, None, None, 30)));
+        let list = r.scene.frame().unwrap().hud.texts.players.clone().unwrap();
+        assert!(list.players.iter().any(|p| p.id == 1 && p.latency == 30));
+        assert!(!bumps(&mut r, true, player(1, None, None, 30)));
+        assert!(bumps(&mut r, true, tabs("b")));
+        assert!(!bumps(&mut r, true, tabs("b")));
+        assert!(bumps(&mut r, true, gone(1)));
+        r.frame_with(1, input(false));
+        assert!(!bumps(&mut r, false, gone(1)));
+        assert!(bumps(&mut r, false, gone(7)));
+    }
+
+    /// The player list is drawn from frame to frame as it was until the revision says that
+    /// it changed: with everything that is on it, and when it comes and goes.
+    #[test]
+    fn what_the_player_list_shows_bumps_hud_revision() {
+        let mut r = start(None);
+        let held = || FrameInput {
+            player_list: true,
+            ..FrameInput::default()
+        };
+        let mut before = r.frame(5);
+        let mut changed = |r: &mut Rig, input: FrameInput| {
+            let after = r.frame_with(1, input);
+            assert_eq!(after.ticks, before.ticks, "the packet alone");
+            let changed = after.hud.texts.players != before.hud.texts.players;
+            let bumped = after.hud_revision != before.hud_revision;
+            before = after;
+            (changed, bumped)
+        };
+        assert_eq!(changed(&mut r, held()), (true, true));
+        assert_eq!(changed(&mut r, held()), (false, false));
+        let entry = || play::PlayerInfoEntry {
+            uuid: 9,
+            name: Some("Kai".into()),
+            listed: Some(true),
+            ..Default::default()
+        };
+        // (An objective is not on the list until it is put there.)
+        r.packet(play::Clientbound::SetObjective {
+            name: "o".into(),
+            method: 0,
+            display_name: Some(Tag::String("Points".into())),
+            hearts: false,
+            number_format: None,
+        });
+        assert_eq!(changed(&mut r, held()), (false, false));
+        let packets = [
+            play::Clientbound::PlayerInfoUpdate {
+                actions: play::PLAYER_INFO_ADD,
+                entries: vec![entry()],
+            },
+            play::Clientbound::PlayerInfoUpdate {
+                actions: play::PLAYER_INFO_GAME_MODE,
+                entries: vec![play::PlayerInfoEntry {
+                    game_mode: Some(play::SPECTATOR),
+                    ..entry()
+                }],
+            },
+            play::Clientbound::PlayerInfoUpdate {
+                actions: 0,
+                entries: vec![play::PlayerInfoEntry {
+                    latency: Some(500),
+                    show_hat: Some(true),
+                    ..entry()
+                }],
+            },
+            play::Clientbound::TabList {
+                header: Tag::String("top".into()),
+                footer: Tag::String("end".into()),
+            },
+            play::Clientbound::SetPlayerTeam {
+                name: "t".into(),
+                method: 0,
+                parameters: Some(play::TeamParameters {
+                    display_name: Tag::String("Team".into()),
+                    prefix: Tag::String("[T] ".into()),
+                    suffix: Tag::String(String::new()),
+                    name_tag_visibility: 0,
+                    collision_rule: 0,
+                    color: None,
+                    options: 0,
+                }),
+                players: vec!["Kai".into()],
+            },
+            play::Clientbound::SetDisplayObjective {
+                slot: 0,
+                objective: "o".into(),
+            },
+            play::Clientbound::SetScore {
+                owner: "Kai".into(),
+                objective: "o".into(),
+                score: 3,
+                display: None,
+                number_format: None,
+            },
+            play::Clientbound::PlayerInfoRemove { ids: vec![9] },
+        ];
+        for (i, packet) in packets.into_iter().enumerate() {
+            r.packet(packet);
+            assert_eq!(changed(&mut r, held()), (true, true), "{i}");
+        }
+        assert_eq!(changed(&mut r, FrameInput::default()), (true, true));
+    }
+
+    #[test]
+    fn steady_survival_ticks_do_not_bump_hud_revision() {
+        let mut r = at_rest(None);
         let settled = r.scene.frame().unwrap();
         let rev = settled.hud_revision;
         let ticks = settled.ticks;

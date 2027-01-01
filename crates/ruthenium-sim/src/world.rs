@@ -11,7 +11,6 @@
 //! plane it touched with a number that only grows, so a reader can tell which planes of
 //! a section are newer than the ones it used.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,6 +23,7 @@ use crate::biome::Climate;
 use crate::block_entity::{BlockEntities, BlockEntityShape, Kind, kind_of, made_on_load};
 use crate::blocks::Blocks;
 use crate::direction::Direction;
+use crate::hash::GridMap;
 use crate::light::{self, BlockSource, LightEngine, LightTable, SkySources};
 use crate::scene::{Changes, dirty};
 use crate::shape::{Aabb, EPSILON, Placed};
@@ -286,7 +286,7 @@ pub struct Level {
     fast_lava: bool,
     /// Whether the dimension has sky light (its type's `has_skylight`).
     has_skylight: bool,
-    chunks: HashMap<(i32, i32), Arc<Column>>,
+    chunks: GridMap<(i32, i32), Arc<Column>>,
     /// The last stamp given out: each change takes the next.
     stamp: u64,
     /// For each block state, whether it counts in the motion-blocking heightmap (a bit
@@ -331,7 +331,7 @@ impl Level {
             height,
             fast_lava: false,
             has_skylight: true,
-            chunks: HashMap::new(),
+            chunks: GridMap::default(),
             stamp: LEVELS.fetch_add(1, Ordering::Relaxed) << 40,
             motion_blocking: None,
             changes: None,
@@ -1372,7 +1372,7 @@ impl Level {
 
 /// The loaded chunks' blocks as the light engine reads them.
 struct ChunkStates<'a> {
-    chunks: &'a HashMap<(i32, i32), Arc<Column>>,
+    chunks: &'a GridMap<(i32, i32), Arc<Column>>,
     min_y: i32,
 }
 

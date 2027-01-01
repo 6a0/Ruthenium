@@ -14,6 +14,7 @@ use ruthenium_gpu::{
 use ruthenium_protocol::item::ComponentPatch;
 use ruthenium_protocol::text::{BoundKeys, WithKeys};
 use ruthenium_sim::hud::OFF_HAND;
+use ruthenium_sim::hud_text::{CHAT_FADE, ListScores};
 use ruthenium_sim::item::Stack;
 use ruthenium_sim::scene::{Frame, Terrain};
 use ruthenium_sim::session::ContainerView;
@@ -360,7 +361,6 @@ enum LaidOut {
     Menu,
     GameModes,
     Spectator,
-    ItemInUse,
     ItemPop,
     Cooldown,
     ActionBar,
@@ -368,7 +368,6 @@ enum LaidOut {
     Saturation,
     HitMarker,
     Hearts,
-    BossBar,
     /// Something on it changed.
     Changed,
     /// Something on it changes every tick.
@@ -380,14 +379,13 @@ enum LaidOut {
 }
 
 impl LaidOut {
-    const NAMES: [&str; 20] = [
+    const NAMES: [&str; 18] = [
         "chat open",
         "container screen",
         "modules' parts",
         "menu items",
         "game mode switcher",
         "spectator",
-        "item in use",
         "item just picked up",
         "cooldown",
         "action bar fading",
@@ -395,7 +393,6 @@ impl LaidOut {
         "saturation flashing",
         "hit marker",
         "hearts settling",
-        "boss bar moving",
         "changed",
         "changing every tick",
         "items not ready",
@@ -445,10 +442,6 @@ fn moving_parts(
         }
     };
     note(h.spectator, LaidOut::Spectator);
-    note(
-        frame.player.first_person.using.is_some(),
-        LaidOut::ItemInUse,
-    );
     note(h.pop.iter().any(|&p| p != 0), LaidOut::ItemPop);
     note(
         h.cooldowns.iter().any(|c| c.of != 0.0 || c.left != 0.0),
@@ -474,14 +467,21 @@ fn moving_parts(
         LaidOut::HitMarker,
     );
     note(h.survival && !health.is_settled(h.health), LaidOut::Hearts);
-    let settled_at = params.now + Duration::from_millis(100);
-    note(
-        texts
-            .bosses
-            .iter()
-            .any(|b| b.progress(params.now) != b.progress(settled_at)),
-        LaidOut::BossBar,
-    );
+}
+
+/// The slot of the item being used, which shows the use too (the selected one, or the other
+/// hand's), for how many ticks it has been used and how many it has left.
+fn used_item(frame: &Frame) -> Option<(usize, i32, i32)> {
+    let r = &frame.player.first_person;
+    r.using.map(|off_hand| {
+        let slot = if off_hand {
+            OFF_HAND
+        } else {
+            usize::try_from(frame.hud.selected).unwrap_or(0)
+        };
+        let ticks = r.use_duration[usize::from(off_hand)] - r.use_remaining;
+        (slot, ticks, r.use_remaining)
+    })
 }
 
 /// What of the HUD a draw puts down. Under a dialog vanilla draws the HUD, blurs it with
@@ -630,12 +630,11 @@ fn merge_disjoint_rects(rects: &mut Vec<[i32; 4]>) {
     rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
 }
 
-fn fnv1a_u32(mut h: u64, v: u32) -> u64 {
-    for b in v.to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+/// FNV-1a by whole words (a byte at a time takes more than twice as long), with the high
+/// bits folded back in, which the multiplication only ever moves up.
+fn fnv1a_u32(h: u64, v: u32) -> u64 {
+    let h = (h ^ u64::from(v)).wrapping_mul(0x0000_0100_0000_01b3);
+    h ^ (h >> 32)
 }
 
 fn hash_shape(mut h: u64, s: &ruthenium_ui::modern::Shape) -> u64 {
@@ -860,6 +859,48 @@ fn try_merge_flat(prev: &mut Quad, next: &Quad) -> bool {
     false
 }
 
+/// How many consecutive quads of a [`QuadBucket`] share a box.
+const QUAD_BLOCK: usize = 16;
+
+/// Quads of one `(texture, opaque)` pipeline key, drawn together in the order they are in.
+struct QuadBucket {
+    texture: Option<u32>,
+    opaque: bool,
+    bounds: [f32; 4],
+    quads: Vec<Quad>,
+    aabbs: Vec<[f32; 4]>,
+    /// The box round every [`QUAD_BLOCK`] of `aabbs`: a face or an icon between two names
+    /// would otherwise be held against every glyph of the names before it.
+    blocks: Vec<[f32; 4]>,
+}
+
+impl QuadBucket {
+    fn overlaps(&self, aabb: [f32; 4]) -> bool {
+        aabb_overlaps(self.bounds, aabb)
+            && (self.blocks.iter().zip(self.aabbs.chunks(QUAD_BLOCK))).any(|(&block, aabbs)| {
+                aabb_overlaps(block, aabb) && aabbs.iter().any(|&qa| aabb_overlaps(qa, aabb))
+            })
+    }
+
+    fn push(&mut self, q: &Quad, aabb: [f32; 4]) {
+        let merged = self.texture.is_none()
+            && (self.quads.last_mut()).is_some_and(|prev| try_merge_flat(prev, q));
+        if !merged {
+            if self.quads.len().is_multiple_of(QUAD_BLOCK) {
+                self.blocks.push(aabb);
+            }
+            self.quads.push(*q);
+            self.aabbs.push(aabb);
+        }
+        // (A merged quad has grown, and its boxes with it.)
+        self.bounds = aabb_union(self.bounds, aabb);
+        let last = [self.blocks.last_mut(), self.aabbs.last_mut()];
+        for grown in last.into_iter().flatten() {
+            *grown = aabb_union(*grown, aabb);
+        }
+    }
+}
+
 /// Pre-serialized `gui::write_quads` byte stream and pre-split `WorldGuiFlat`/`WorldGuiUniform`
 /// (and their `Opaque` fast-path variants) runs for HUD quad lists, built once per tick / layout
 /// change and copied directly in `draw`.
@@ -898,17 +939,10 @@ impl PackedQuads {
             self.bytes.clear();
             return;
         }
-        // Dependency-preserving non-overlapping run coalescing: groups quads sharing the same
+        // Dependency-preserving run coalescing: groups quads sharing the same
         // `(texture, opaque)` pipeline key while strictly preserving relative draw order for
         // every pair of quads whose screen-space AABBs overlap. Also drops invisible alpha=0
         // flat fills and merges contiguous identical-colour flat fills (e.g. chat backgrounds).
-        struct QuadBucket {
-            texture: Option<u32>,
-            opaque: bool,
-            bounds: [f32; 4],
-            quads: Vec<Quad>,
-            aabbs: Vec<[f32; 4]>,
-        }
         let mut buckets: Vec<QuadBucket> = Vec::new();
         for q in quads {
             let is_flat = q.texture == NO_TEXTURE || q.is_shape();
@@ -923,38 +957,27 @@ impl PackedQuads {
                 (Some(q.texture), opaque)
             };
             let aabb = quad_aabb(q);
-            let barrier = buckets.iter().rposition(|b| {
-                aabb_overlaps(b.bounds, aabb) && b.aabbs.iter().any(|&qa| aabb_overlaps(qa, aabb))
-            });
-            let start = barrier.map_or(0, |b| b + 1);
-            if let Some(pos) = buckets[start..]
+            // The quads of one draw are blended in their order, so a bucket of its own key
+            // takes a quad whatever it overlaps there. Asking that first keeps long text
+            // linear: a glyph is not held against the ones before it.
+            let same_key = |b: &QuadBucket| b.texture == texture && b.opaque == opaque;
+            let last = buckets
                 .iter()
-                .position(|b| b.texture == texture && b.opaque == opaque)
-            {
-                let b = &mut buckets[start + pos];
-                b.bounds = aabb_union(b.bounds, aabb);
-                if texture.is_none()
-                    && let Some(prev) = b.quads.last_mut()
-                    && try_merge_flat(prev, q)
-                {
-                    if let Some(prev_aabb) = b.aabbs.last_mut() {
-                        *prev_aabb = quad_aabb(prev);
-                    }
-                } else {
-                    b.quads.push(*q);
-                    b.aabbs.push(aabb);
-                }
-            } else {
-                buckets.insert(
-                    start,
-                    QuadBucket {
+                .rposition(|b| same_key(b) || b.overlaps(aabb));
+            match last {
+                Some(i) if same_key(&buckets[i]) => buckets[i].push(q, aabb),
+                _ => {
+                    let mut bucket = QuadBucket {
                         texture,
                         opaque,
                         bounds: aabb,
-                        quads: vec![*q],
-                        aabbs: vec![aabb],
-                    },
-                );
+                        quads: Vec::new(),
+                        aabbs: Vec::new(),
+                        blocks: Vec::new(),
+                    };
+                    bucket.push(q, aabb);
+                    buckets.insert(last.map_or(0, |i| i + 1), bucket);
+                }
             }
         }
         let total_quads: usize = buckets.iter().map(|b| b.quads.len()).sum();
@@ -985,17 +1008,54 @@ impl PackedQuads {
     }
 }
 
+/// What a kept HUD shows of the frame it was laid out for: it is drawn again only while all
+/// of this is the same (and only without [`moving_parts`]).
+#[derive(Debug, Clone, PartialEq)]
+struct FrameKey {
+    epoch: u64,
+    hud_revision: u64,
+    /// `Some(frame.ticks)` only when a tick-driven HUD animation (heart blink/shake, food
+    /// shake, air wobble, effect pulse, selected-item highlight, visible chat fade, or the
+    /// tab list's hearts) is active; `None` lets the cache stay hot across quiet ticks too.
+    ticks: Option<u64>,
+    /// The slot of the item being used, which is gathered in every frame and not baked.
+    using: Option<usize>,
+    /// How much of each boss bar is full: that moves between two ticks.
+    bosses: Vec<i32>,
+}
+
+impl FrameKey {
+    fn of(frame: &Frame, health: &HudHealth, now: Instant) -> FrameKey {
+        let (h, texts) = (&frame.hud, &frame.hud.texts);
+        let tick_dependent = (h.survival
+            && (health.is_blinking(h.ticks)
+                || h.health.ceil() as i32 + h.absorption.ceil() as i32 <= 4
+                || h.effects.iter().any(|e| e.animates(true))
+                || h.saturation <= 0.0
+                || h.eye_in_water
+                || h.air < h.max_air))
+            || texts.selected.is_some()
+            || (texts.players.as_ref()).is_some_and(|l| l.scores == ListScores::Hearts)
+            || (texts.chat.iter().take(20))
+                .any(|m| CHAT_FADE.contains(&h.ticks.wrapping_sub(m.added)));
+        FrameKey {
+            epoch: frame.epoch,
+            hud_revision: frame.hud_revision,
+            ticks: tick_dependent.then_some(frame.ticks),
+            using: used_item(frame).map(|u| u.0),
+            bosses: (texts.bosses.iter())
+                .map(|b| ruthenium_ui::hud::boss_width(b, now))
+                .collect(),
+        }
+    }
+}
+
 /// Identity key for reusing [`HudLayout`], `over` quads, `hotbar_atlas_quads`, and
 /// pre-packed quad buffers across sub-tick frames (including camera turns) when no
 /// sub-tick HUD animation is active.
 #[derive(Debug, Clone, PartialEq)]
 struct HudCacheKey {
-    epoch: u64,
-    hud_revision: u64,
-    /// `Some(frame.ticks)` only when a tick-driven HUD animation (heart blink/shake, food
-    /// shake, air wobble, effect pulse, selected-item highlight, visible chat fade, or tab
-    /// list) is active; `None` lets the cache stay hot across quiet ticks too.
-    ticks: Option<u64>,
+    frame: FrameKey,
     size: [u32; 2],
     gui_scale: u32,
     force_unicode: bool,
@@ -1615,7 +1675,8 @@ impl Hud {
         let side = ruthenium_sim::map::MAP_SIZE as u32;
         match &mut self.map_picture {
             Some(m) => {
-                if (m.id, m.version) == (id, data.version) || !textures.is_ready(m.texture) {
+                if (m.id, m.version) == (id, data.colours_version) || !textures.is_ready(m.texture)
+                {
                     return;
                 }
                 let region = ruthenium_gpu::ImageRegion {
@@ -1630,7 +1691,7 @@ impl Hud {
                     .update(uploads, m.texture, &[(region, &data.rgba())])
                     .is_ok()
                 {
-                    (m.id, m.version) = (id, data.version);
+                    (m.id, m.version) = (id, data.colours_version);
                 }
             }
             None => {
@@ -1642,7 +1703,7 @@ impl Hud {
                 );
                 self.map_picture = made.ok().map(|texture| MapPicture {
                     id,
-                    version: data.version,
+                    version: data.colours_version,
                     texture,
                 });
             }
@@ -2275,9 +2336,9 @@ impl Hud {
         atlas_depth
     }
 
-    /// How the chat screen's chat was last drawn.
-    pub fn chat_shown(&self) -> Option<&ChatShown> {
-        self.layout.chat_shown.as_ref()
+    /// How the chat screen's chat was drawn, if it was since the last call.
+    pub fn take_chat_shown(&mut self) -> Option<ChatShown> {
+        self.layout.chat_shown.take()
     }
 
     /// How large the game's parts that modules move were last laid out.
@@ -2477,6 +2538,23 @@ impl Hud {
             return;
         };
         self.space_cache = Some(SpaceLayerCache::new(target, format, size));
+    }
+
+    /// Takes over the space look's modules as the client drew them for this frame, their
+    /// words only where their atlas is `ready`. Whether what the last frame made of them
+    /// ([`Self::update_space_cache`]) holds under the same HUD: nothing it reads of them
+    /// has changed, and the target is not one made since, with nothing in it yet.
+    fn take_space(&mut self, ready: impl FnOnce(TextureId) -> bool) -> bool {
+        std::mem::swap(&mut self.space, &mut self.space_next);
+        if !self.space.atlas.is_some_and(ready) {
+            self.space.glyphs.clear();
+            self.space.top_glyphs.clear();
+        }
+        let (now, last) = (&self.space, &self.space_next);
+        let same =
+            now.atlas == last.atlas && now.shapes == last.shapes && now.glyphs == last.glyphs;
+        self.space_next.clear();
+        same && self.space_cache.as_ref().is_some_and(|c| c.baked)
     }
 
     /// Splits this frame's Space Style slabs/glyphs into live overlapping slabs (drawn under
@@ -2906,14 +2984,7 @@ impl Hud {
         }
         // (Whether or not it is drawn: `Hud.tick`.)
         self.vignette.update(frame.epoch, frame.ticks, light);
-        // The space look's modules, as the client drew them for this frame (and only
-        // where their words' atlas has arrived).
-        std::mem::swap(&mut self.space, &mut self.space_next);
-        self.space_next.clear();
-        if !self.space.atlas.is_some_and(|a| textures.is_ready(a)) {
-            self.space.glyphs.clear();
-            self.space.top_glyphs.clear();
-        }
+        let same_space = self.take_space(|a| textures.is_ready(a));
         if !self.atlas.as_ref().is_some_and(|a| textures.is_ready(a.0)) {
             self.extras.clear();
             self.space.clear();
@@ -2950,23 +3021,9 @@ impl Hud {
             }
         }
         moving_parts(frame, partial, params, &self.health, why);
-        let hud_tick_dependent = (frame.hud.survival
-            && (self.health.is_blinking(frame.hud.ticks)
-                || frame.hud.health.ceil() as i32 + frame.hud.absorption.ceil() as i32 <= 4
-                || !frame.hud.effects.is_empty()
-                || frame.hud.saturation <= 0.0
-                || frame.hud.eye_in_water
-                || frame.hud.air < frame.hud.max_air))
-            || frame.hud.texts.selected.is_some()
-            || frame.hud.texts.players.is_some()
-            || frame.hud.texts.chat.iter().take(20).any(|m| {
-                let age = frame.hud.ticks.wrapping_sub(m.added);
-                (170..=210).contains(&age)
-            });
+        let using = used_item(frame);
         let candidate_key = HudCacheKey {
-            epoch: frame.epoch,
-            hud_revision: frame.hud_revision,
-            ticks: hud_tick_dependent.then_some(frame.ticks),
+            frame: FrameKey::of(frame, &self.health, params.now),
             size,
             gui_scale: params.gui_scale,
             force_unicode: params.force_unicode,
@@ -2983,7 +3040,8 @@ impl Hud {
             block_atlas_ready,
             hotbar_atlas_tex,
         };
-        if can_cache_inputs && self.hud_cache_key.as_ref() == Some(&candidate_key) {
+        let faces_stay = self.layout.faces.is_empty() || models.skins_under_cap();
+        if can_cache_inputs && faces_stay && self.hud_cache_key.as_ref() == Some(&candidate_key) {
             self.cache_stats.kept += 1;
             self.extras.clear();
             if !self.live_hud_items.is_empty() {
@@ -2991,7 +3049,7 @@ impl Hud {
                     &self.live_hud_items,
                     &frame.hud.slots,
                     scale.scale as f32,
-                    None,
+                    using,
                     block_atlas,
                     textures,
                 );
@@ -3008,16 +3066,20 @@ impl Hud {
                 textures,
             );
             self.update_vignette_quads(scale, params.vignette, textures);
-            self.update_space_cache(size, scale.scale as f32);
+            // (The same, they are left alone, with what of them is still to be baked.)
+            if !same_space {
+                self.update_space_cache(size, scale.scale as f32);
+            }
             self.scale = scale.scale;
             return;
         }
         if can_cache_inputs && self.hud_cache_key.is_some() {
-            self.cache_stats.note(if candidate_key.ticks.is_some() {
-                LaidOut::EveryTick
-            } else {
-                LaidOut::Changed
-            });
+            self.cache_stats
+                .note(if candidate_key.frame.ticks.is_some() {
+                    LaidOut::EveryTick
+                } else {
+                    LaidOut::Changed
+                });
         }
         self.hud_cache_key = None;
         let (_, sprites) = self.atlas.as_ref().expect("checked ready above");
@@ -3052,17 +3114,6 @@ impl Hud {
             &mut self.health,
             &mut self.memory,
         );
-        // An item in use shows it in its slot too: the selected one, or the other hand's.
-        let r = &frame.player.first_person;
-        let using = r.using.map(|off_hand| {
-            let slot = if off_hand {
-                OFF_HAND
-            } else {
-                usize::try_from(frame.hud.selected).unwrap_or(0)
-            };
-            let ticks = r.use_duration[usize::from(off_hand)] - r.use_remaining;
-            (slot, ticks, r.use_remaining)
-        });
         self.hotbar_atlas_quads.clear();
         self.live_hud_items.clear();
         let mut any_hotbar_pending = false;
@@ -3207,7 +3258,9 @@ impl Hud {
             );
         }
         self.over.clear();
+        let unsettled = models.unsettled();
         self.glyphs = models.gui_over(&self.layout, textures, &mut self.over);
+        let faces_settled = models.unsettled() == unsettled;
         let (atlas_tex, sprites) = self.atlas.as_ref().expect("checked ready above");
         let atlas_tex_idx = atlas_tex.index();
         let is_binary_alpha = |tex: u32, uv: [f32; 4]| {
@@ -3227,7 +3280,7 @@ impl Hud {
                 || (hotbar_atlas_tex.is_none() && !self.layout.items.is_empty())
             {
                 Some(LaidOut::ItemsPending)
-            } else if !self.layout.faces.is_empty() {
+            } else if !faces_settled {
                 Some(LaidOut::Faces)
             } else if frame.hud.survival && !self.health.is_settled(frame.hud.health) {
                 Some(LaidOut::Hearts)
@@ -4067,6 +4120,78 @@ mod tests {
             let expected: &[LaidOut] = if fades { &[LaidOut::Title] } else { &[] };
             assert_eq!(moving(&frame, &params), expected, "{time}");
         }
+        frame.hud.texts.title = None;
+        // An item in use moves in its slot alone, which is gathered in every frame, and a
+        // boss bar by whole units: `FrameKey` has both.
+        frame.player.first_person.using = Some(true);
+        frame.hud.texts.bosses = Arc::new(vec![boss(0.5)]);
+        assert_eq!(moving(&frame, &params), []);
+    }
+
+    fn boss(progress: f32) -> ruthenium_sim::hud_text::BossBar {
+        let name = Arc::new(ruthenium_protocol::nbt::Tag::String("boss".into()));
+        ruthenium_sim::hud_text::BossBar::new(1, name, progress, 0, 0)
+    }
+
+    /// A kept HUD goes as soon as something it shows of the frame changes, and stays while
+    /// nothing does: from one frame of a tick to the next, and from tick to tick.
+    #[test]
+    fn a_kept_hud_goes_with_what_it_shows() {
+        use ruthenium_sim::hud_text::PlayerList;
+        let now = Instant::now();
+        let mut frame = Frame::new(now, Arc::default(), Arc::from("x"));
+        let key = |frame: &Frame| FrameKey::of(frame, &HudHealth::default(), now);
+        // The item used: another slot's, or none, is another HUD; its ticks are not.
+        let idle = key(&frame);
+        frame.hud.selected = 3;
+        assert_eq!(key(&frame), idle);
+        frame.player.first_person.using = Some(false);
+        frame.player.first_person.use_duration = [32, 72000];
+        frame.player.first_person.use_remaining = 30;
+        assert_eq!(used_item(&frame), Some((3, 2, 30)));
+        let main = key(&frame);
+        assert_ne!(main, idle);
+        frame.player.first_person.use_remaining = 29;
+        assert_eq!(used_item(&frame), Some((3, 3, 29)));
+        assert_eq!(key(&frame), main);
+        frame.hud.selected = 4;
+        assert_ne!(key(&frame), main);
+        frame.player.first_person.using = Some(true);
+        assert_eq!(key(&frame).using, Some(OFF_HAND));
+        frame.player.first_person.using = None;
+        assert_eq!(key(&frame), idle);
+        // Boss bars: less than a unit is not seen, a unit is, of the last bar as well.
+        let bosses = |frame: &mut Frame, progress: &[f32]| {
+            frame.hud.texts.bosses = Arc::new(progress.iter().map(|&p| boss(p)).collect());
+            key(frame)
+        };
+        let two = bosses(&mut frame, &[0.5, 0.25]);
+        assert_eq!(bosses(&mut frame, &[0.501, 0.25]), two);
+        assert_ne!(bosses(&mut frame, &[0.51, 0.25]), two);
+        assert_ne!(bosses(&mut frame, &[0.5, 0.26]), two);
+        assert_ne!(bosses(&mut frame, &[0.5]), two);
+        assert_eq!(bosses(&mut frame, &[]), idle);
+        // The player list: hearts blink by the tick, and nothing else in it does.
+        for (scores, ticks) in [
+            (ListScores::None, false),
+            (ListScores::Numbers, false),
+            (ListScores::Hearts, true),
+        ] {
+            frame.hud.texts.players = Some(Arc::new(PlayerList {
+                header: None,
+                footer: None,
+                players: Vec::new(),
+                scores,
+                faces: true,
+            }));
+            let before = key(&frame);
+            frame.ticks += 1;
+            assert_eq!(key(&frame) != before, ticks, "{scores:?}");
+        }
+        // Whatever else changes on it says so by the revision.
+        let before = key(&frame);
+        frame.hud_revision += 1;
+        assert_ne!(key(&frame), before);
     }
 
     fn hud() -> Hud {
@@ -4141,6 +4266,110 @@ mod tests {
             hud.update_space_cache([128, 64], 1.0);
             assert!(hud.space_cache.as_ref().unwrap().blit_quads.is_empty());
             assert_eq!(hud.space_live_shapes.len(), usize::from(on));
+        }
+    }
+
+    /// Modules drawn as in the last frame are told from any others, also when only their
+    /// words' atlas came or went; and what was made of them is what would be made again.
+    #[test]
+    fn unchanged_modules_leave_the_space_layer_as_it_is() {
+        use ruthenium_ui::Clip;
+        let slab = |x: f32| ruthenium_ui::modern::Shape {
+            rect: [x, 0.0, x + 20.0, 10.0],
+            fill: [0.0, 0.0, 0.0, 0.5],
+            radius: 3.0,
+            glass: false,
+            highlight: 0.0,
+            refraction: 0.0,
+            bevel: 0.0,
+            image: None,
+            ring: 0.0,
+            paint: None,
+            clip: Clip::NONE,
+        };
+        let glyph = |u: f32| ruthenium_ui::text::GlyphQuad {
+            rect: [4.0, 2.0, 9.0, 8.0],
+            uv: [u, 0.0, u + 0.1, 0.1],
+            color: [1.0; 4],
+            range: 2.0,
+            clip: Clip::NONE,
+        };
+        let atlas = TextureId::of_slot(1);
+        let mut hud = hud();
+        let size = [64, 32];
+        let mut cache = SpaceLayerCache::new(TextureId::MISSING, vk::Format::UNDEFINED, size);
+        cache.baked = true;
+        hud.space_cache = Some(cache);
+        let mut same = |shapes: &[_], glyphs: &[_], atlas, ready| {
+            hud.set_space([shapes, &[]], [glyphs, &[]], atlas);
+            hud.take_space(|a| a == atlas && ready)
+        };
+        let (slabs, words) = ([slab(0.0), slab(40.0)], [glyph(0.0)]);
+        assert!(!same(&slabs, &words, atlas, true));
+        assert!(same(&slabs, &words, atlas, true));
+        assert!(!same(&slabs, &words, atlas, false));
+        assert!(same(&slabs, &words, atlas, false));
+        assert!(!same(&slabs, &words, atlas, true));
+        assert!(!same(&slabs, &[glyph(0.2)], atlas, true));
+        assert!(!same(&slabs, &words, atlas, true));
+        assert!(!same(&slabs, &words, TextureId::of_slot(2), true));
+        assert!(!same(&slabs[..1], &words, atlas, true));
+        assert!(!same(&[slab(0.0), slab(41.0)], &words, atlas, true));
+        // None at all, twice.
+        assert!(!hud.take_space(|_| true));
+        assert!(hud.take_space(|_| true));
+        // The same, but a target made anew, or none.
+        hud.space_cache.as_mut().unwrap().baked = false;
+        assert!(!hud.take_space(|_| true));
+        let cache = hud.space_cache.take();
+        assert!(!hud.take_space(|_| true));
+        hud.space_cache = cache;
+
+        // The second slab under a quad of the HUD: drawn live, and still so.
+        hud.over.push(Quad {
+            rect: [45.0, 0.0, 50.0, 5.0],
+            uv: [0.0; 4],
+            color: !0,
+            texture: NO_TEXTURE,
+            slant: [0.0; 2],
+        });
+        let mut made = Vec::new();
+        for _ in 0..2 {
+            hud.set_space([&slabs, &[]], [&words, &[]], atlas);
+            hud.take_space(|_| true);
+            hud.update_space_cache(size, 1.0);
+            let cache = hud.space_cache.as_mut().unwrap();
+            made.push((
+                hud.space_live_shapes.clone(),
+                cache.cached_shapes.clone(),
+                cache.blit_bytes.clone(),
+                cache.clusters.iter().map(|c| c.hash).collect::<Vec<_>>(),
+            ));
+            // (As a bake leaves it.)
+            cache.baked = true;
+        }
+        assert_eq!(made[0].0, [slab(40.0)]);
+        assert_eq!(made[0].1, [slab(0.0)]);
+        assert_eq!(made[0], made[1]);
+    }
+
+    /// A word of a glyph that changes by any one bit is another hash, and so are two beside
+    /// each other that change alike (as a glyph's sides do when it moves).
+    #[test]
+    fn the_space_layers_hash_takes_in_every_bit() {
+        let words = [0u32, 5, 0x3F80_0000, 0x8000_0000, u32::MAX, 0x4316_0000];
+        let hash = |words: &[u32]| words.iter().fold(7, |h, &w| fnv1a_u32(h, w));
+        let mut seen = std::collections::HashSet::from([hash(&words)]);
+        for i in 0..words.len() {
+            for bit in 0..32 {
+                let mut other = words;
+                other[i] ^= 1 << bit;
+                assert!(seen.insert(hash(&other)), "{i} {bit}");
+                if i + 1 < words.len() {
+                    other[i + 1] ^= 1 << bit;
+                    assert!(seen.insert(hash(&other)), "{i} {bit}, both");
+                }
+            }
         }
     }
 
@@ -4653,6 +4882,273 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The packer as it was when no two quads of a run could overlap, to compare with: it
+    /// holds every quad against all before it.
+    fn pack_against_all(
+        quads: &[Quad],
+        split_opaque: bool,
+        is_binary_alpha_tex: impl Fn(u32, [f32; 4]) -> bool,
+    ) -> PackedQuads {
+        struct Bucket {
+            texture: Option<u32>,
+            opaque: bool,
+            bounds: [f32; 4],
+            quads: Vec<Quad>,
+            aabbs: Vec<[f32; 4]>,
+        }
+        let mut buckets: Vec<Bucket> = Vec::new();
+        for q in quads {
+            let is_flat = q.texture == NO_TEXTURE || q.is_shape();
+            if is_flat && !q.is_shape() && (q.color >> 24) == 0 {
+                continue;
+            }
+            let (texture, opaque) = if is_flat {
+                (None, split_opaque && flat_quad_opaque(q))
+            } else {
+                let opaque =
+                    split_opaque && (q.color >> 24) == 0xFF && is_binary_alpha_tex(q.texture, q.uv);
+                (Some(q.texture), opaque)
+            };
+            let aabb = quad_aabb(q);
+            let barrier = buckets.iter().rposition(|b| {
+                aabb_overlaps(b.bounds, aabb) && b.aabbs.iter().any(|&qa| aabb_overlaps(qa, aabb))
+            });
+            let start = barrier.map_or(0, |b| b + 1);
+            if let Some(pos) = buckets[start..]
+                .iter()
+                .position(|b| b.texture == texture && b.opaque == opaque)
+            {
+                let b = &mut buckets[start + pos];
+                b.bounds = aabb_union(b.bounds, aabb);
+                if texture.is_none()
+                    && let Some(prev) = b.quads.last_mut()
+                    && try_merge_flat(prev, q)
+                {
+                    if let Some(prev_aabb) = b.aabbs.last_mut() {
+                        *prev_aabb = quad_aabb(prev);
+                    }
+                } else {
+                    b.quads.push(*q);
+                    b.aabbs.push(aabb);
+                }
+            } else {
+                buckets.insert(
+                    start,
+                    Bucket {
+                        texture,
+                        opaque,
+                        bounds: aabb,
+                        quads: vec![*q],
+                        aabbs: vec![aabb],
+                    },
+                );
+            }
+        }
+        let mut packed = PackedQuads::default();
+        for b in buckets {
+            let start = packed.count;
+            packed.count += b.quads.len() as u32;
+            let stride = gui::QUAD_BYTES as usize;
+            packed.bytes.resize(packed.count as usize * stride, 0);
+            gui::write_quads(&b.quads, &mut packed.bytes[start as usize * stride..]);
+            packed.runs.push(PackedQuadRun {
+                texture: b.texture,
+                opaque: b.opaque,
+                start,
+                count: b.quads.len() as u32,
+            });
+        }
+        packed
+    }
+
+    /// Reads back what `gui::write_quads` wrote.
+    fn written(bytes: &[u8]) -> Vec<Quad> {
+        // A half-precision float, for the few whole slants used here.
+        let whole = |h: u32| {
+            let size = (1.0 + (h & 0x3FF) as f32 / 1024.0) * 2f32.powi((h >> 10 & 31) as i32 - 15);
+            match h & 0x7FFF {
+                0 => 0.0,
+                _ if h & 0x8000 != 0 => -size,
+                _ => size,
+            }
+        };
+        (bytes.as_chunks::<48>().0.iter())
+            .map(|quad| {
+                let words = quad.as_chunks::<4>().0;
+                let four = |i: usize| [0, 1, 2, 3].map(|j| f32::from_ne_bytes(words[i + j]));
+                let [color, texture, _, last] =
+                    [8, 9, 10, 11].map(|i| u32::from_ne_bytes(words[i]));
+                let pair = [last & 0xFFFF, last >> 16];
+                Quad {
+                    rect: four(0),
+                    uv: four(4),
+                    color,
+                    texture,
+                    slant: if texture == ruthenium_ui::draw::SHAPE_QUAD {
+                        pair.map(|p| p as f32)
+                    } else {
+                        pair.map(whole)
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// What covers each unit of a screen of 64 by 64, the lowest first. (Of a flat fill only
+    /// its colour counts: it may have been merged with the one beside it.)
+    fn layers(quads: &[Quad]) -> Vec<Vec<Quad>> {
+        let mut screen = vec![Vec::new(); 64 * 64];
+        for q in quads {
+            let [x0, y0, x1, y1] = quad_aabb(q).map(|v| v as usize);
+            let mut shown = *q;
+            if q.texture == NO_TEXTURE {
+                shown.rect = [0.0; 4];
+            }
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    screen[y * 64 + x].push(shown);
+                }
+            }
+        }
+        screen
+    }
+
+    #[test]
+    fn packed_quads_cover_every_unit_as_before_and_in_the_order_given() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let binary = |t: u32, _: [f32; 4]| t == 10;
+        for round in 0..80 {
+            let quads: Vec<Quad> = (0..200)
+                .map(|i| {
+                    let mut v = |from: u64, n: u64| (from + below(n)) as f32;
+                    let (x, y) = (v(8, 40), v(8, 40));
+                    // In rows and columns, so that fills lie edge to edge now and then.
+                    let (x, y) = ((x / 4.0).floor() * 4.0, (y / 4.0).floor() * 4.0);
+                    let rect = [x, y, x + 4.0 * v(1, 2), y + 4.0 * v(1, 2)];
+                    let slant = [v(0, 5) - 2.0, v(0, 5) - 2.0];
+                    let corners = [0; 4].map(|_| [x + v(0, 9), y + v(0, 9)]);
+                    let alpha = [0x0000_0000, 0x8000_0000, 0xFF00_0000][below(3) as usize];
+                    let quad = |texture, color, slant| Quad {
+                        rect,
+                        uv: [if texture == NO_TEXTURE { 0.0 } else { i as f32 }; 4],
+                        color,
+                        texture,
+                        slant,
+                    };
+                    match below(8) {
+                        0..=2 => quad(NO_TEXTURE, alpha | below(2) as u32, [0.0; 2]),
+                        3 => Quad::shape(corners, alpha | i, [255, 255, 255, below(2) as u8 * 255]),
+                        4 => quad(10, alpha | i, slant),
+                        5 => quad(20, alpha | i, slant),
+                        _ => quad(10, 0xFF00_0000 | i, [0.0; 2]),
+                    }
+                })
+                .collect();
+            let split = round % 4 != 0;
+            let mut packed = PackedQuads::default();
+            packed.pack_inner(&quads, split, binary);
+            let seen: Vec<Quad> = (quads.iter().copied())
+                .filter(|q| q.texture != NO_TEXTURE || q.color >> 24 != 0)
+                .collect();
+            let given = layers(&seen);
+            let old = pack_against_all(&quads, split, binary);
+            assert!(layers(&written(&old.bytes)) == given, "round {round}");
+            let new = written(&packed.bytes);
+            assert!(layers(&new) == given, "round {round}");
+
+            // Every quad is in one run, with the pipeline that is right for it.
+            let mut next = 0;
+            for run in &packed.runs {
+                assert_eq!(run.start, next);
+                next += run.count;
+                for q in &new[run.start as usize..next as usize] {
+                    let flat = q.texture == NO_TEXTURE || q.is_shape();
+                    let opaque = if flat {
+                        flat_quad_opaque(q)
+                    } else {
+                        q.color >> 24 == 0xFF && binary(q.texture, q.uv)
+                    };
+                    assert_eq!(run.texture, (!flat).then_some(q.texture));
+                    assert_eq!(run.opaque, split && opaque);
+                }
+            }
+            assert_eq!((next, new.len()), (packed.count, packed.count as usize));
+        }
+    }
+
+    const FONT_PAGE: u32 = 10;
+    const GUI_ATLAS: u32 = 20;
+
+    /// The quads of a player list on a server that shows faces: for each player the row, the
+    /// face with its hat, a name of 16 letters with their shadows, and the ping's bars.
+    fn player_list(players: u32) -> Vec<Quad> {
+        let quad = |[x, y]: [f32; 2], [w, h]: [f32; 2], color: u32, texture: u32| Quad {
+            rect: [x, y, x + w, y + h],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color,
+            texture,
+            slant: [0.0; 2],
+        };
+        let ground = quad([0.0, 9.0], [530.0, 182.0], 0x8000_0000, NO_TEXTURE);
+        let mut quads = vec![ground];
+        for i in 0..players {
+            let (x, y) = ((i / 20 * 132) as f32, (10 + i % 20 * 9) as f32);
+            quads.push(quad([x, y], [127.0, 8.0], 0x20FF_FFFF, NO_TEXTURE));
+            quads.extend([quad([x, y], [8.0, 8.0], 0xFFFF_FFFF, 100 + i); 2]);
+            for letter in 0..16 {
+                let x = x + 9.0 + letter as f32 * 6.0;
+                quads.push(quad([x + 1.0, y + 1.0], [5.0, 7.0], 0xFF3F_3F3F, FONT_PAGE));
+                quads.push(quad([x, y], [5.0, 7.0], 0xFFFF_FFFF, FONT_PAGE));
+            }
+            quads.push(quad([x + 116.0, y], [10.0, 8.0], 0xFFFF_FFFF, GUI_ATLAS));
+        }
+        quads
+    }
+
+    #[test]
+    fn a_player_list_is_a_draw_for_each_face_and_three_more() {
+        let quads = player_list(80);
+        let mut packed = PackedQuads::default();
+        packed.pack(&quads, |_, _| true);
+        assert_eq!(packed.count as usize, quads.len());
+        // The grounds, the names with their shadows and the pings.
+        assert_eq!(packed.runs.len(), 80 + 3);
+    }
+
+    #[test]
+    #[ignore = "a timing: run it alone in a release build, with --nocapture"]
+    fn time_packing_player_lists() {
+        for players in [20, 80, 320] {
+            let quads = player_list(players);
+            let mut packed = PackedQuads::default();
+            let median = |pack: &mut dyn FnMut()| {
+                let mut times: Vec<_> = (0..301)
+                    .map(|_| {
+                        let from = Instant::now();
+                        pack();
+                        from.elapsed()
+                    })
+                    .collect();
+                times.sort_unstable();
+                times[150]
+            };
+            let before = median(&mut || {
+                std::hint::black_box(pack_against_all(&quads, true, |_, _| true));
+            });
+            let after = median(&mut || packed.pack(std::hint::black_box(&quads), |_, _| true));
+            println!(
+                "{players} players, {} quads: {before:?} before, {after:?} now",
+                quads.len()
+            );
         }
     }
 }

@@ -26,6 +26,16 @@ pub struct GuiFrame<'a> {
     pub veil: Option<crate::Veil>,
 }
 
+impl GuiFrame<'_> {
+    /// Whether `room` bytes of the frame's data are enough for its quads and shapes,
+    /// wherever they start.
+    pub(crate) fn shapes_fit(&self, room: u64) -> bool {
+        let quads = self.quads.len() as u64 + 1;
+        let shapes = self.shapes.len() as u64 + 1;
+        quads * u64::from(QUAD_BYTES) + shapes * u64::from(SHAPE_BYTES) <= room
+    }
+}
+
 /// Bytes per glyph in the frame's data (std430: six vec4s).
 pub const GLYPH_BYTES: u32 = 96;
 
@@ -185,6 +195,34 @@ mod tests {
             u32::from_ne_bytes(out[44..].try_into().unwrap()),
             0xFFC0_4000
         );
+    }
+
+    /// Said to fit, the shapes do, though both blocks start at a multiple of their
+    /// elements' size.
+    #[test]
+    fn shapes_that_fit_find_room_wherever_they_start() {
+        use ruthenium_ui::modern::{Rect, ShapeList, UiScale};
+        let all = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 9.0,
+            h: 9.0,
+        };
+        let mut shapes = ShapeList::new();
+        shapes.rounded(&UiScale::new(900, 900), all, 2.0, [1.0; 4]);
+        let quads = [Quad::shape([[0.0; 2]; 4], 0, [0; 4]); 2];
+        let g = GuiFrame {
+            quads: &quads,
+            shapes: shapes.shapes(),
+            ..GuiFrame::default()
+        };
+        let region = 1000u64;
+        for used in (0..region).step_by(4) {
+            let quads_end = used.next_multiple_of(48) + 2 * 48;
+            let end = quads_end.next_multiple_of(112) + 112;
+            assert!(!g.shapes_fit(region - used) || end <= region, "{used}");
+        }
+        assert!(g.shapes_fit(region));
     }
 
     #[test]

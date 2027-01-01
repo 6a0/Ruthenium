@@ -481,7 +481,7 @@ impl Figure {
 
     /// Computes `(body, y_rot, x_rot, walk_position, walk_speed)` for a common standing/crouching
     /// player (`!fall_flying && !spin_attack && !shaking && !upside_down && !sleeping &&
-    /// death_time == 0 && swim == (0,0) && swing.is_none() && using.is_none()`), returning
+    /// death_time == 0 && swim == (0,0) && using.is_none()`), returning
     /// `(local_stand, limbs_unbobbed)` when a cached pose misses.
     pub(super) fn standing_angles(
         e: &EntityRecord,
@@ -514,6 +514,7 @@ impl Figure {
         (body, y_rot, x_rot, walk_position, walk_speed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_standing_unbobbed(
         e: &EntityRecord,
         r: &AvatarRecord,
@@ -522,6 +523,7 @@ impl Figure {
         x_rot: f32,
         walk_position: f32,
         walk_speed: f32,
+        swing: Option<(Swing, f32)>,
     ) -> (Affine, Limbs) {
         let crouching = e.pose == pose::CROUCHING;
         let anim = Anim {
@@ -540,13 +542,36 @@ impl Figure {
             right_arm: r.right_arm,
             charge_ticks: 0.0,
             using: None,
-            swing: None,
+            swing,
             dying: 0.0,
             glide: 0.0,
         };
         let local_stand = stand(e.pose, r, &anim, body, [0.0; 3], 0.0);
         let limbs = Limbs::new_unbobbed(&anim);
         (local_stand, limbs)
+    }
+
+    /// Only good for the cape of a player whose limbs are posed already: it stands at
+    /// `transform` with its `body` so, and is `here` in the world.
+    pub(super) fn of_cape(
+        r: &AvatarRecord,
+        transform: Affine,
+        body: Limb,
+        here: [f64; 3],
+        motion: f32,
+    ) -> Figure {
+        let body_rot = mth::rot_lerp(motion, r.body_rot.0, r.body_rot.1);
+        Figure {
+            transform,
+            limbs: Limbs {
+                body,
+                ..Limbs::default()
+            },
+            cape: cape_pose(r, here, body_rot, motion),
+            chest: r.chest,
+            parts: r.parts,
+            spectator: r.spectator,
+        }
     }
 
     /// Same as [`Self::new`], skipping [`cape_pose`] trigonometry when the player has no
@@ -661,11 +686,6 @@ impl Figure {
         } else {
             1.0
         };
-        let swing = r.swing.map(|s| {
-            let (old, now) = r.swing_progress;
-            let to = if now >= old { now } else { now + 1.0 };
-            (s, mth::lerp(p, old, to))
-        });
         let age = r.age as f32 + p;
         let anim = Anim {
             x_rot,
@@ -685,7 +705,7 @@ impl Figure {
                 r.held[usize::from(off)].c.crossbow_charge_ticks as f32
             }),
             using: r.using.map(|(ticks, off)| (ticks as f32 + p, off)),
-            swing,
+            swing: swing_at(r, p),
             dying: if r.death_time > 0 {
                 r.death_time as f32 + p
             } else {
@@ -739,7 +759,7 @@ impl Figure {
 
     /// Whether a cape is shown, if there is one.
     pub fn wears_cape(&self) -> bool {
-        self.parts & part::CAPE != 0 && !self.spectator && self.chest != Chest::Wings
+        cape_shown(self.parts, self.spectator, self.chest)
     }
 
     /// Where the cape's model is.
@@ -764,6 +784,24 @@ impl Figure {
         }
         true
     }
+}
+
+fn cape_shown(parts: u8, spectator: bool, chest: Chest) -> bool {
+    parts & part::CAPE != 0 && !spectator && chest != Chest::Wings
+}
+
+/// [`Figure::wears_cape`] before there is a figure.
+pub(super) fn wears_cape(r: &AvatarRecord) -> bool {
+    cape_shown(r.parts, r.spectator, r.chest)
+}
+
+/// The swing of an arm and how far it is.
+pub(super) fn swing_at(r: &AvatarRecord, partial: f32) -> Option<(Swing, f32)> {
+    r.swing.map(|s| {
+        let (old, now) = r.swing_progress;
+        let to = if now >= old { now } else { now + 1.0 };
+        (s, mth::lerp(partial, old, to))
+    })
 }
 
 /// How far gliding has tilted a figure, 0 to 1.
@@ -1203,6 +1241,47 @@ pub(super) mod tests {
         ModelSet::new(&layers.into_iter().collect()).unwrap()
     }
 
+    /// Every model as a player's limbs with their second layers, each a box, but the
+    /// cape's on its body.
+    pub(in crate::block_entity) fn player_model() -> ModelSet {
+        let part = |position: [f32; 3], rotation: [f32; 3], quads: usize, children| ModelPart {
+            position,
+            rotation,
+            scale: [1.0; 3],
+            faces: vec![
+                ModelFace {
+                    corners: [[0.0; 5]; 4],
+                    normal: [0.0, 1.0, 0.0],
+                };
+                quads
+            ],
+            children,
+        };
+        let limb = |name: &str, position: [f32; 3], layer: &str| {
+            let layer = (layer.to_owned(), part([0.0; 3], [0.0; 3], 6, Vec::new()));
+            (name.to_owned(), part(position, [0.0; 3], 6, vec![layer]))
+        };
+        let limbs = vec![
+            limb("head", [0.0; 3], "hat"),
+            limb("body", [0.0; 3], "jacket"),
+            limb("right_arm", [-5.0, 2.0, 0.0], "right_sleeve"),
+            limb("left_arm", [5.0, 2.0, 0.0], "left_sleeve"),
+            limb("right_leg", [-1.9, 12.0, 0.0], "right_pants"),
+            limb("left_leg", [1.9, 12.0, 0.0], "left_pants"),
+        ];
+        let player = part([0.0; 3], [0.0; 3], 0, limbs);
+        let cape = part([0.0, 0.0, 2.0], [0.0, PI, 0.0], 6, Vec::new());
+        let body = part([0.0; 3], [0.0; 3], 0, vec![("cape".into(), cape)]);
+        let caped = part([0.0; 3], [0.0; 3], 0, vec![("body".into(), body)]);
+        let layers: BTreeMap<_, _> = (Model::ALL.iter())
+            .map(|&m| {
+                let root = if m == Model::Cape { &caped } else { &player };
+                (m.layer().to_owned(), root.clone())
+            })
+            .collect();
+        ModelSet::new(&layers.into_iter().collect()).unwrap()
+    }
+
     #[test]
     fn default_skins_are_the_games() {
         for (id, path, slim) in SKINS.iter().copied() {
@@ -1387,7 +1466,7 @@ pub(super) mod tests {
                 camera: [0.0; 3],
             },
         );
-        assert!(f.wears_cape() && f.cape_transform() == f.transform);
+        assert!(wears_cape(&r) && f.wears_cape() && f.cape_transform() == f.transform);
         f.chest = Chest::Armour;
         assert!(f.wears_cape() && f.cape_transform() != f.transform);
         f.chest = Chest::Wings;
@@ -1395,6 +1474,8 @@ pub(super) mod tests {
         f.chest = Chest::Bare;
         f.parts = 0x7E;
         assert!(!f.wears_cape());
+        r.chest = Chest::Wings;
+        assert!(!wears_cape(&r));
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //! Where things are drawn is worked out by the HUD, which knows the font; it hands
 //! the list's rectangle back for the mouse ([`ListRect`]).
 
+use std::sync::Arc;
+
 use ruthenium_protocol::commands::{CommandTree, NodeKind};
 use ruthenium_protocol::nbt::{Compound, Tag};
 
@@ -135,6 +137,8 @@ enum Pending {
 pub struct SuggestionsList {
     rules: Rules,
     pub list: Vec<Suggestion>,
+    /// What each says, shared with what draws them.
+    pub texts: Arc<[String]>,
     /// Where the suggestions' range starts (the list is drawn from there).
     pub range_start: usize,
     original: String,
@@ -452,6 +456,7 @@ impl CommandSuggestions {
         let sorted = self.sorted(s, input);
         let mut list = SuggestionsList {
             rules: self.rules,
+            texts: sorted.iter().map(|s| s.text.clone()).collect(),
             list: sorted,
             range_start: s.start,
             original: input.value(),

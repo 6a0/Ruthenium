@@ -5,6 +5,58 @@ use crate::device::Gpu;
 use crate::instance::Instance;
 use crate::{Error, VkContext};
 
+/// Which presentation backend the user asked for (`--present-backend`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresentBackendChoice {
+    /// What suits the driver: windowed and maximised on Intel's Windows driver, DXGI
+    /// flip-discard (`IDXGISwapChain3`), else Windows 11 Composition presentation
+    /// (`IPresentationManager`), else Vulkan WSI. Always Vulkan WSI in fullscreen, on other
+    /// drivers and on other platforms.
+    #[default]
+    Auto,
+    /// Windows 11 zero-copy Composition presentation (`IPresentationManager`).
+    Composition,
+    /// Windows DXGI flip-discard (`IDXGISwapChain3`, with tearing support).
+    Dxgi,
+    /// Standard Vulkan WSI (`VkSwapchainKHR`).
+    Vulkan,
+}
+
+impl PresentBackendChoice {
+    pub fn name(self) -> &'static str {
+        match self {
+            PresentBackendChoice::Auto => "auto",
+            PresentBackendChoice::Composition => "comp",
+            PresentBackendChoice::Dxgi => "dxgi",
+            PresentBackendChoice::Vulkan => "vulkan",
+        }
+    }
+}
+
+/// The presentation backend currently driving the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresentBackend {
+    #[default]
+    Vulkan,
+    Composition,
+    Dxgi,
+}
+
+impl PresentBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            PresentBackend::Vulkan => "vulkan",
+            PresentBackend::Composition => "composition",
+            PresentBackend::Dxgi => "dxgi",
+        }
+    }
+
+    /// Whether this backend presents through Windows' flip model (no GDI Blt copy).
+    pub fn is_windows_flip(self) -> bool {
+        matches!(self, PresentBackend::Composition | PresentBackend::Dxgi)
+    }
+}
+
 /// The user-facing presentation choice; the frame limiter and governor sit on top of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentPolicy {
@@ -269,6 +321,18 @@ pub(crate) fn default_image_count(policy: PresentPolicy, frames_ahead: u64) -> u
         4
     } else {
         3
+    }
+}
+
+/// Most frames DXGI may queue before the frame-latency waitable holds the next one back.
+/// VSync queues `frames_ahead + 1`, at most 2; without VSync, one fewer than the
+/// `buffer_count` backbuffers, at most 2.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn dxgi_max_latency(policy: PresentPolicy, frames_ahead: u64, buffer_count: u32) -> u32 {
+    match policy {
+        PresentPolicy::VSync if frames_ahead == 0 => 1,
+        PresentPolicy::VSync => 2,
+        PresentPolicy::NoVSync => buffer_count.saturating_sub(1).clamp(1, 2),
     }
 }
 
@@ -853,6 +917,18 @@ mod tests {
         assert_eq!(default_image_count(PresentPolicy::VSync, 1), 3);
         assert_eq!(default_image_count(PresentPolicy::NoVSync, 0), 3);
         assert_eq!(default_image_count(PresentPolicy::NoVSync, 1), 4);
+    }
+
+    #[test]
+    fn dxgi_latency_follows_frames_ahead_under_vsync() {
+        // VRR auto-cap starts and stops within VSync (0 and 1 frames ahead).
+        assert_eq!(dxgi_max_latency(PresentPolicy::VSync, 0, 3), 1);
+        assert_eq!(dxgi_max_latency(PresentPolicy::VSync, 1, 3), 2);
+        assert_eq!(dxgi_max_latency(PresentPolicy::VSync, u64::MAX, 3), 2);
+        // Without VSync only the backbuffers count.
+        assert_eq!(dxgi_max_latency(PresentPolicy::NoVSync, 0, 3), 2);
+        assert_eq!(dxgi_max_latency(PresentPolicy::NoVSync, 1, 3), 2);
+        assert_eq!(dxgi_max_latency(PresentPolicy::NoVSync, 0, 1), 1);
     }
 
     #[test]

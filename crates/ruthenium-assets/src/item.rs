@@ -1223,6 +1223,7 @@ impl<'a> Baker<'a> {
             .collect();
         keyed.sort_by_key(|(key, _)| *key);
         let mut mesh = ItemMesh {
+            quads: Vec::with_capacity(keyed.len()),
             block_animated,
             ..ItemMesh::default()
         };

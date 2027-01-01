@@ -7,7 +7,11 @@ use ash::vk;
 use ash::vk::{Handle, TaggedStructure};
 
 use crate::device::{Gpu, PretendSrgb, SwapchainMaintenance};
-use crate::swapchain::{DisplayTiming, ModeChange, PresentPolicy, Swapchain, TIMING_QUEUE_SIZE};
+use crate::pace::{GpuClock, Pacer};
+use crate::swapchain::{
+    DisplayTiming, ModeChange, PresentBackend, PresentBackendChoice, PresentPolicy, Swapchain,
+    TIMING_QUEUE_SIZE,
+};
 use crate::{Error, VkContext};
 
 /// Frames the CPU may record while the GPU works on earlier ones. The governor in the
@@ -122,15 +126,228 @@ pub enum Handover {
 }
 
 impl Handover {
-    /// What suits the driver, as far as it has been measured (2026-12-20: NVIDIA 620.85
-    /// and RADV, on Linux); elsewhere the submit after the end, which in both was no
-    /// slower than not overlapping at all. (Intel's on Windows, an N100, 2026-12-23: a
-    /// submit up to 1 ms before the end left the GPU's gap between frames as it was, which
-    /// follows the window's size and not the hand-over, and cost a tenth of the frames.)
+    /// What suits the driver on standard Vulkan WSI (2026-12-20: NVIDIA 620.85 and RADV,
+    /// on Linux); elsewhere the submit after the end, which in both was no slower than not
+    /// overlapping at all. On Windows Intel (`INTEL_PROPRIETARY_WINDOWS`), flip-model
+    /// presentation benefits enormously from early handover (3.17x FPS on an N100,
+    /// 2026-12-25), while windowed GDI copy prefers `AfterEnd`; see
+    /// [`Handover::for_driver_and_backend`] and [`AdaptiveHandover`].
     pub fn for_driver(driver: vk::DriverId) -> Handover {
         match driver {
             vk::DriverId::MESA_RADV => Handover::BeforeEnd(RADV_AHEAD),
             _ => Handover::AfterEnd,
+        }
+    }
+
+    /// Driver- and backend-aware default handover:
+    /// - RADV uses `BeforeEnd(100 µs)`.
+    /// - Windows Intel uses `BeforeEnd(300 µs)` on zero-copy backends (`Vulkan` fullscreen
+    ///   `Hardware: Legacy Flip` under [`AdaptiveHandover`], and `Composition`).
+    /// - Windows NVIDIA uses `BeforeEnd(300 µs)` on zero-copy backends (`Vulkan` and
+    ///   `Composition`): unlike Linux Wayland (28 µs idle-GPU start), WDDM's CPU timeline
+    ///   notification takes ~200–220 µs, and `AfterEnd` at 2560×1440 fullscreen causes
+    ///   alternating frames' `gpu_ns` to balloon 10× (18 → 212 µs, 3,858 FPS vs ~5,923–6,023
+    ///   FPS queued on an RTX 5080, driver 621.47, 2026-12-26). Linux NVIDIA stays `AfterEnd`.
+    /// - Windows `Dxgi` uses `AfterEnd`: draining Vulkan between frames lets D3D11
+    ///   `CopyResource` + `Present` run immediately on the empty GPU without 2-frame display
+    ///   bunching and without a per-frame `D3D11 -> Vulkan` cross-API semaphore round-trip.
+    pub fn for_driver_and_backend(driver: vk::DriverId, backend: PresentBackend) -> Handover {
+        Self::for_driver_and_backend_on(driver, backend, cfg!(windows))
+    }
+
+    fn for_driver_and_backend_on(
+        driver: vk::DriverId,
+        backend: PresentBackend,
+        is_windows: bool,
+    ) -> Handover {
+        match (driver, backend) {
+            (vk::DriverId::MESA_RADV, _) => Handover::BeforeEnd(RADV_AHEAD),
+            (
+                vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+                PresentBackend::Vulkan | PresentBackend::Composition,
+            ) => Handover::BeforeEnd(INTEL_WIN_AHEAD),
+            (
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Vulkan | PresentBackend::Composition,
+            ) if is_windows => Handover::BeforeEnd(NVIDIA_WIN_AHEAD),
+            _ => Handover::AfterEnd,
+        }
+    }
+}
+
+/// Whether Windows [`FrameLoop`] should use a D3D11/DXGI flip-model presenter rather than
+/// native Vulkan WSI (`VkSwapchainKHR`).
+///
+/// Under [`PresentBackendChoice::Auto`]:
+/// - **Fullscreen** uses native Vulkan WSI (`Hardware: Legacy Flip` / `Independent Flip`,
+///   zero copy, tearing, 43 µs handover gap, 1,775 FPS / 1.02 ms on Intel N100).
+/// - **Windowed / maximised** on Intel's Windows driver (where Vulkan WSI falls back to
+///   60 Hz DWM `Composed: Copy with GPU GDI`) uses `WinDxgi` (`Hardware Composed:
+///   Independent Flip` with `ALLOW_TEARING`). NVIDIA's Windows driver already layers
+///   windowed Vulkan onto zero-copy DXGI flip model natively. AMD's and every other driver
+///   keep Vulkan WSI until DXGI has been tried on them.
+/// - Explicit `--present-backend dxgi | comp | vulkan` always overrides `Auto`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn use_windows_presenter(
+    choice: PresentBackendChoice,
+    driver: vk::DriverId,
+    fullscreen: bool,
+    vulkan_only_overrides: bool,
+) -> bool {
+    match choice {
+        PresentBackendChoice::Vulkan => false,
+        PresentBackendChoice::Composition | PresentBackendChoice::Dxgi => true,
+        PresentBackendChoice::Auto => {
+            !fullscreen
+                && !vulkan_only_overrides
+                && driver == vk::DriverId::INTEL_PROPRIETARY_WINDOWS
+        }
+    }
+}
+
+/// How long before the previous frame ends a frame is submitted on Intel's Windows driver
+/// when presenting through a flip path (N100 fullscreen, 2026-12-25: `300-400 µs` dropped
+/// `gpu_gap_ns` from `648 µs` to `43 µs`, `MsGPUWait` from `0.32 ms` to `0.000 ms`,
+/// `MsUntilDisplayed` from `1.74 ms` to `0.90 ms`, and lifted FPS from 487 to 1,720).
+const INTEL_WIN_AHEAD: Duration = Duration::from_micros(300);
+
+/// How long before the previous frame ends a frame is submitted on NVIDIA's Windows driver
+/// (RTX 5080, driver 621.47, 2026-12-26: WDDM timeline notification takes ~200-220 µs;
+/// queueing 300 µs ahead pairs consecutive frames back-to-back on the GPU at 1.5 µs gap,
+/// lifting 2560x1440 fullscreen from 3,858 to ~5,923-6,023 FPS and 854x480 windowed from
+/// ~6,350 to 6,960 FPS).
+const NVIDIA_WIN_AHEAD: Duration = Duration::from_micros(300);
+
+/// Shortest kernel `vkWaitSemaphores` sleep worth taking inside
+/// [`FrameLoop::wait_for_gpu_spun`]; shorter waits cost more in syscall and core-wake
+/// latency than polling.
+const MIN_TIMELINE_SLEEP: Duration = Duration::from_micros(100);
+
+/// Maximum CPU-side WDDM semaphore notification lag subtracted when estimating when the
+/// previous frame finished on the GPU in [`FrameLoop::wait_to_start_queued`]. On Intel
+/// Windows with cross-API `D3D12_FENCE` signalling, `vkGetSemaphoreCounterValue` can lag
+/// the hardware GPU timestamp end by ~1.4-2.0 ms; clamping prevents unbounded drift while
+/// cancelling that lag.
+const MAX_TIMELINE_NOTIFY_LAG: Duration = Duration::from_millis(3);
+
+/// Resolves when `before` actually finished on the GPU given an optional CPU completion
+/// instant `done` and a timestamp-propagated estimate `est_end`, cancelling WDDM cross-API
+/// semaphore notification lag while bounding drift against `done`.
+fn resolve_before_end(done: Option<Instant>, est_end: Option<Instant>) -> Option<Instant> {
+    match (done, est_end) {
+        (Some(done), Some(est)) => {
+            let floor = done.checked_sub(MAX_TIMELINE_NOTIFY_LAG).unwrap_or(est);
+            Some(est.clamp(floor, done))
+        }
+        (Some(done), None) => Some(done),
+        (None, Some(est)) => Some(est),
+        (None, None) => None,
+    }
+}
+
+/// Adaptive handover controller for Windows Intel on Vulkan WSI
+/// (`INTEL_PROPRIETARY_WINDOWS` + `PresentBackend::Vulkan`): fullscreen (`Hardware: Legacy
+/// Flip`) collapses `gpu_gap_ns` to ~43 µs under `BeforeEnd`, whereas windowed/maximised
+/// (`Composed: Copy with GPU GDI`) holds `gpu_gap_ns` at ~870-1010 µs due to DWM's hidden
+/// Blt copy and runs ~10-15% faster under `AfterEnd`. Watching `gpu_gap_ns` switches
+/// cleanly across fullscreen, windowed, and Alt-Tab focus transitions while skipping
+/// post-recreate warmup frames and OS hitch outliers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdaptiveHandover {
+    mode: Handover,
+    ahead: Duration,
+    window: [u64; Self::WINDOW],
+    count: usize,
+    warmup: u32,
+    cooldown: u32,
+    high_streak: u8,
+}
+
+impl AdaptiveHandover {
+    const WINDOW: usize = 16;
+    const CHECK_STRIDE: usize = 8;
+    const WARMUP: u32 = 32;
+    const COOLDOWN: u32 = 64;
+    const HIGH_STREAK_TO_SWITCH: u8 = 2;
+    /// Median and lower-quartile (`p25`) `gpu_gap_ns` thresholds for heavy
+    /// `Composed: Copy with GPU GDI` on Intel Windows Vulkan WSI (e.g. 1366x768 maximised,
+    /// where every frame pays ~870-1010 µs of hidden Blt copy). Requiring both `p25` and
+    /// `median` to stay elevated prevents bimodal wakeup jitter on fullscreen flip
+    /// (`p25 ~ 40-55 µs`) or small windowed GDI (`p25 ~ 320-450 µs`, where `BeforeEnd` is
+    /// still slightly faster) from triggering `AfterEnd`.
+    const GDI_MEDIAN_MIN_NS: u64 = 650_000;
+    const GDI_P25_MIN_NS: u64 = 500_000;
+    /// Hysteresis thresholds for returning to `BeforeEnd` once in `AfterEnd`.
+    const FLIP_MEDIAN_MAX_NS: u64 = 550_000;
+    const FLIP_P25_MAX_NS: u64 = 400_000;
+    /// Ignore isolated OS/fullscreen-transition stalls above 3 ms so they do not masquerade
+    /// as steady GDI Blt copy overhead.
+    const MAX_SAMPLE_NS: u64 = 3_000_000;
+
+    fn new(ahead: Duration) -> Self {
+        Self {
+            mode: Handover::BeforeEnd(ahead),
+            ahead,
+            window: [0; Self::WINDOW],
+            count: 0,
+            warmup: Self::WARMUP,
+            cooldown: 0,
+            high_streak: 0,
+        }
+    }
+
+    /// Feeds one observed `gpu_gap_ns` sample; returns `Some(new_mode)` when the handover
+    /// strategy should switch.
+    fn observe(&mut self, gap_ns: u64) -> Option<Handover> {
+        if self.warmup > 0 {
+            self.warmup -= 1;
+            return None;
+        }
+        if gap_ns > Self::MAX_SAMPLE_NS {
+            return None;
+        }
+        self.window[self.count % Self::WINDOW] = gap_ns;
+        self.count = self.count.saturating_add(1);
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return None;
+        }
+        if self.count < Self::WINDOW || !self.count.is_multiple_of(Self::CHECK_STRIDE) {
+            return None;
+        }
+        let mut sorted = self.window;
+        sorted.sort_unstable();
+        let p25 = sorted[Self::WINDOW / 4];
+        let median = sorted[Self::WINDOW / 2];
+        let wanted = match self.mode {
+            Handover::BeforeEnd(_) => {
+                if p25 >= Self::GDI_P25_MIN_NS && median >= Self::GDI_MEDIAN_MIN_NS {
+                    self.high_streak = self.high_streak.saturating_add(1);
+                    if self.high_streak >= Self::HIGH_STREAK_TO_SWITCH {
+                        Handover::AfterEnd
+                    } else {
+                        self.mode
+                    }
+                } else {
+                    self.high_streak = 0;
+                    self.mode
+                }
+            }
+            Handover::AfterEnd => {
+                if p25 <= Self::FLIP_P25_MAX_NS || median <= Self::FLIP_MEDIAN_MAX_NS {
+                    Handover::BeforeEnd(self.ahead)
+                } else {
+                    Handover::AfterEnd
+                }
+            }
+        };
+        if wanted != self.mode {
+            self.mode = wanted;
+            self.cooldown = Self::COOLDOWN;
+            self.high_streak = 0;
+            Some(wanted)
+        } else {
+            None
         }
     }
 }
@@ -173,6 +390,29 @@ impl SleepLate {
 
     fn record(&mut self, asked: Duration, slept: Duration) {
         self.recent.record(slept.saturating_sub(asked));
+    }
+
+    /// How long [`FrameLoop::wait_for_gpu_spun`] should sleep in `vkWaitSemaphores` so the
+    /// thread wakes `spin` *before* `left`, adding the learnt OS timer/wait overshoot (up to
+    /// [`Self::MOST`]) and skipping waits shorter than [`MIN_TIMELINE_SLEEP`]. Adding `late`
+    /// to `spin` prevents a Windows kernel-wait wake (~350-650 µs) after a preemption stall
+    /// from feeding back into `WallWaitEstimator` and trapping the loop in slow sleeps.
+    fn sleep_before_spin(&mut self, left: Duration, spin: Duration) -> Option<Duration> {
+        let late = self.recent.estimate().min(Self::MOST);
+        let margin = spin.saturating_add(late);
+        if let Some(budget) = left.checked_sub(margin)
+            && budget >= MIN_TIMELINE_SLEEP
+        {
+            self.skipped = 0;
+            return Some(budget);
+        }
+        if left > spin.saturating_add(MIN_TIMELINE_SLEEP) {
+            self.skipped += 1;
+            if self.skipped >= Self::FORGET {
+                *self = SleepLate::default();
+            }
+        }
+        None
     }
 }
 
@@ -419,6 +659,7 @@ pub struct SwapchainInfo {
     pub format: vk::Format,
     pub present_mode: vk::PresentModeKHR,
     pub images: u32,
+    pub backend: PresentBackend,
 }
 
 /// The frame being recorded.
@@ -470,7 +711,7 @@ impl FrameCtx {
 }
 
 /// The acquired swapchain image to draw into this frame. Its layout is UNDEFINED; the
-/// frame must leave it in PRESENT_SRC_KHR.
+/// frame must leave it ready for presentation via [`Target::release_barrier`].
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
     pub image: vk::Image,
@@ -484,6 +725,40 @@ pub struct Target {
     pub generation: u32,
     pub first: bool,
     index: u32,
+    /// True when `image` is an imported external D3D11 texture (Windows flip-model
+    /// presenter) rather than a `VkSwapchainKHR` image.
+    external: bool,
+}
+
+impl Target {
+    /// Transitions this target image out of Vulkan rendering into the state expected by
+    /// the presentation engine: `PRESENT_SRC_KHR` for Vulkan WSI swapchain images, or a
+    /// queue-family ownership release to `VK_QUEUE_FAMILY_EXTERNAL` in `GENERAL` layout
+    /// for imported Windows D3D11 textures (flushing L2 and resolving Intel CCS / AMD DCC
+    /// compression before D3D11/DWM reads them).
+    pub(crate) fn release_barrier(
+        &self,
+        queue_family: u32,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        old_layout: vk::ImageLayout,
+    ) -> vk::ImageMemoryBarrier2<'static> {
+        let base = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+            .dst_access_mask(vk::AccessFlags2::NONE)
+            .old_layout(old_layout)
+            .image(self.image)
+            .subresource_range(crate::swapchain::COLOR_RANGE);
+        if self.external {
+            base.new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(queue_family)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        } else {
+            base.new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+        }
+    }
 }
 
 /// A GPU zone being recorded (see [`FrameLoop::zone_begin`]).
@@ -516,6 +791,44 @@ pub enum Presented {
     Skipped,
 }
 
+/// Active presentation surface owned by [`FrameLoop`]. Ensures at most one presentation
+/// target (`VkSwapchainKHR`, DirectComposition `IPresentationManager`, or DXGI
+/// `IDXGISwapChain3`) is attached to the window at any time.
+enum SurfacePresenter {
+    None,
+    Vulkan(Box<Swapchain>),
+    #[cfg(windows)]
+    Windows(crate::win_present::WinPresenter),
+}
+
+impl SurfacePresenter {
+    fn is_none(&self) -> bool {
+        matches!(self, SurfacePresenter::None)
+    }
+
+    fn backend(&self) -> PresentBackend {
+        match self {
+            SurfacePresenter::None | SurfacePresenter::Vulkan(_) => PresentBackend::Vulkan,
+            #[cfg(windows)]
+            SurfacePresenter::Windows(w) => w.backend(),
+        }
+    }
+
+    fn as_vulkan(&self) -> Option<&Swapchain> {
+        match self {
+            SurfacePresenter::Vulkan(sc) => Some(sc),
+            _ => None,
+        }
+    }
+
+    fn as_vulkan_mut(&mut self) -> Option<&mut Swapchain> {
+        match self {
+            SurfacePresenter::Vulkan(sc) => Some(sc),
+            _ => None,
+        }
+    }
+}
+
 /// Command recording, submission and presentation for one window. Frames are numbered and
 /// tracked with one timeline semaphore; nothing in here allocates per frame.
 pub struct FrameLoop {
@@ -534,7 +847,13 @@ pub struct FrameLoop {
     known_completed: std::cell::Cell<u64>,
     wait_polls: std::cell::Cell<u64>,
     wait_fallbacks: std::cell::Cell<u64>,
-    swapchain: Option<Swapchain>,
+    presenter: SurfacePresenter,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    window_hwnd: Option<isize>,
+    backend_choice: PresentBackendChoice,
+    fullscreen: bool,
+    #[cfg(windows)]
+    pending_win_wait: Option<(vk::Semaphore, u64)>,
     /// Pending inline present-mode switch via `VkSwapchainPresentModeInfoKHR`.
     pending_present_mode: Option<vk::PresentModeKHR>,
     /// The last frame that drew to the swapchain, and the images acquired from it.
@@ -567,6 +886,10 @@ pub struct FrameLoop {
     /// times for a frame; and when [`Self::wait_for_gpu`] last let a frame start.
     overlap: bool,
     handover: Handover,
+    /// True once the caller explicitly overrode handover via [`Self::set_handover`],
+    /// disabling [`AdaptiveHandover`].
+    handover_locked: bool,
+    adaptive_handover: AdaptiveHandover,
     lead: LeadEstimator,
     released: Option<Instant>,
     /// The last frame whose end was seen by polling, with its time from submit to that end
@@ -583,7 +906,22 @@ pub struct FrameLoop {
     gpu_recent: WallWaitEstimator,
     /// The number and end (in ticks) of the last frame whose timestamps were read.
     last_end: (u64, u64),
+    /// Estimated wall-clock instant when `last_gpu_end.0`'s GPU work finished, propagated
+    /// from hardware GPU timestamps (`gpu_ns` + `gpu_gap_ns`) and anchored to `submitted` /
+    /// completion so WDDM cross-API semaphore notification lag does not push
+    /// [`Self::wait_to_start_queued`] past the next frame's end.
+    last_gpu_end: (u64, Option<Instant>),
+    /// How late thread sleeps end ([`Self::sleep_before_start`]).
     sleep_late: std::cell::Cell<SleepLate>,
+    /// How late `vkWaitSemaphores` returns ([`Self::wait_for_gpu_spun`]). Kept apart from
+    /// `sleep_late`: on Mesa that call wakes only at the next scheduler tick, which would
+    /// have [`Self::sleep_before_start`] poll where it can sleep.
+    timeline_late: std::cell::Cell<SleepLate>,
+    /// Whether frames start further apart where the display path holds them up, and what
+    /// that is told by ([`Self::set_pacing`]).
+    pacing: bool,
+    pacer: Pacer,
+    gpu_clock: GpuClock,
     policy: PresentPolicy,
     /// Whether a frame may be shown in the middle of a refresh where the policy is
     /// `NoVSync`: see [`Self::set_tearing`].
@@ -643,6 +981,28 @@ impl FrameLoop {
         pixel_size: (u32, u32),
         policy: PresentPolicy,
     ) -> Result<FrameLoop, Error> {
+        Self::new_with_window(
+            gpu,
+            pixel_size,
+            policy,
+            None,
+            PresentBackendChoice::Auto,
+            false,
+        )
+    }
+
+    /// Creates a frame loop targeting a window with an optional native Win32 `HWND`,
+    /// requested presentation backend (`Auto` uses native Vulkan WSI in fullscreen and DXGI
+    /// flip-discard in windowed/maximised mode on Intel's Windows driver), and initial
+    /// fullscreen state.
+    pub fn new_with_window(
+        gpu: Arc<Gpu>,
+        pixel_size: (u32, u32),
+        policy: PresentPolicy,
+        window_hwnd: Option<isize>,
+        backend_choice: PresentBackendChoice,
+        fullscreen: bool,
+    ) -> Result<FrameLoop, Error> {
         let d = &gpu.device;
         let mut type_info = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
@@ -651,7 +1011,8 @@ impl FrameLoop {
         // SAFETY: plain object creation; everything is destroyed in Drop (or below on error).
         let timeline = unsafe { d.create_semaphore(&timeline_info, None) }
             .ctx("vkCreateSemaphore(timeline)")?;
-        let handover = Handover::for_driver(gpu.caps().driver_id);
+        let handover =
+            Handover::for_driver_and_backend(gpu.caps().driver_id, PresentBackend::Vulkan);
         let mut fl = FrameLoop {
             slots: std::array::from_fn(|_| Slot {
                 pool: vk::CommandPool::null(),
@@ -684,7 +1045,12 @@ impl FrameLoop {
             known_completed: std::cell::Cell::new(0),
             wait_polls: std::cell::Cell::new(0),
             wait_fallbacks: std::cell::Cell::new(0),
-            swapchain: None,
+            presenter: SurfacePresenter::None,
+            window_hwnd,
+            backend_choice,
+            fullscreen,
+            #[cfg(windows)]
+            pending_win_wait: None,
             pending_present_mode: None,
             drawn_frame: 0,
             acquired_images: 0,
@@ -702,13 +1068,20 @@ impl FrameLoop {
             wait_wall: std::cell::Cell::new(WallWaitEstimator::default()),
             overlap: true,
             handover,
+            handover_locked: false,
+            adaptive_handover: AdaptiveHandover::new(INTEL_WIN_AHEAD),
             lead: LeadEstimator::default(),
             released: None,
             seen_done: std::cell::Cell::new((0, Duration::ZERO, false)),
             beyond_gpu: WallWaitEstimator::default(),
             gpu_recent: WallWaitEstimator::default(),
             last_end: (0, 0),
+            last_gpu_end: (0, None),
             sleep_late: std::cell::Cell::new(SleepLate::default()),
+            timeline_late: std::cell::Cell::new(SleepLate::default()),
+            pacing: true,
+            pacer: Pacer::default(),
+            gpu_clock: GpuClock::default(),
             policy,
             tearing: true,
             frames_ahead_hint: 0,
@@ -797,26 +1170,51 @@ impl FrameLoop {
     /// The colour format frames are drawn in: the swapchain's, or the one a swapchain for
     /// this window would have.
     pub fn color_format(&self) -> Result<vk::Format, Error> {
-        match &self.swapchain {
-            Some(sc) => Ok(sc.format),
-            None => crate::swapchain::surface_format(&self.gpu),
+        match &self.presenter {
+            SurfacePresenter::Vulkan(sc) => Ok(sc.format),
+            #[cfg(windows)]
+            SurfacePresenter::Windows(w) => Ok(w.format()),
+            SurfacePresenter::None => crate::swapchain::surface_format(&self.gpu),
         }
     }
 
     /// The present mode in use, if there is a swapchain.
     pub fn present_mode(&self) -> Option<vk::PresentModeKHR> {
-        self.swapchain.as_ref().map(|s| s.present_mode)
+        match &self.presenter {
+            SurfacePresenter::Vulkan(s) => Some(s.present_mode),
+            #[cfg(windows)]
+            SurfacePresenter::Windows(w) => Some(w.present_mode(self.policy, self.tearing)),
+            SurfacePresenter::None => None,
+        }
+    }
+
+    /// The presentation backend currently active.
+    pub fn present_backend(&self) -> PresentBackend {
+        self.presenter.backend()
     }
 
     /// The swapchain in use, if there is one.
     pub fn swapchain_info(&self) -> Option<SwapchainInfo> {
-        self.swapchain.as_ref().map(|s| SwapchainInfo {
-            generation: s.generation,
-            extent: s.extent,
-            format: s.format,
-            present_mode: s.present_mode,
-            images: s.images.len() as u32,
-        })
+        match &self.presenter {
+            SurfacePresenter::Vulkan(s) => Some(SwapchainInfo {
+                generation: s.generation,
+                extent: s.extent,
+                format: s.format,
+                present_mode: s.present_mode,
+                images: s.images.len() as u32,
+                backend: PresentBackend::Vulkan,
+            }),
+            #[cfg(windows)]
+            SurfacePresenter::Windows(w) => Some(SwapchainInfo {
+                generation: w.generation(),
+                extent: w.extent(),
+                format: w.format(),
+                present_mode: w.present_mode(self.policy, self.tearing),
+                images: w.images(),
+                backend: w.backend(),
+            }),
+            SurfacePresenter::None => None,
+        }
     }
 
     pub fn policy(&self) -> PresentPolicy {
@@ -832,20 +1230,29 @@ impl FrameLoop {
         &self.counters
     }
 
-    /// Display refresh timing reported by `VK_EXT_present_timing` on the live swapchain.
+    /// Display refresh timing reported by `VK_EXT_present_timing` (or Windows
+    /// `IPresentationManager` statistics) on the live presenter.
     pub fn display_timing(&self) -> Option<DisplayTiming> {
-        self.swapchain
-            .as_ref()
-            .and_then(|s| s.present_timing.as_ref())
-            .filter(|pt| pt.timing_ready)
-            .map(|pt| pt.display_timing)
+        match &self.presenter {
+            SurfacePresenter::Vulkan(s) => s
+                .present_timing
+                .as_ref()
+                .filter(|pt| pt.timing_ready)
+                .map(|pt| pt.display_timing),
+            #[cfg(windows)]
+            SurfacePresenter::Windows(w) => w.display_timing(),
+            SurfacePresenter::None => None,
+        }
     }
 
-    /// Whether `VK_EXT_present_timing` is active on the current swapchain.
+    /// Whether `VK_EXT_present_timing` (or Windows Composition timing) is active.
     pub fn present_timing_active(&self) -> bool {
-        self.swapchain
-            .as_ref()
-            .is_some_and(|s| s.present_timing.is_some())
+        match &self.presenter {
+            SurfacePresenter::Vulkan(s) => s.present_timing.is_some(),
+            #[cfg(windows)]
+            SurfacePresenter::Windows(w) => w.backend() == PresentBackend::Composition,
+            SurfacePresenter::None => false,
+        }
     }
 
     /// Whether `VK_AMD_anti_lag` is enabled and usable on this device (unused when
@@ -901,6 +1308,17 @@ impl FrameLoop {
             self.policy = policy;
             self.wait_wall.set(WallWaitEstimator::default());
             self.lead = LeadEstimator::default();
+            self.last_gpu_end = (0, None);
+            self.pacer.reset();
+            #[cfg(windows)]
+            {
+                // Not `image_ring_ahead`: overlap needs an image, not a longer queue.
+                let ahead = self.frames_ahead_hint;
+                if let SurfacePresenter::Windows(w) = &mut self.presenter {
+                    w.update_policy(policy, ahead);
+                    return;
+                }
+            }
             if self.present_mode_override.is_none()
                 && (self.min_images.is_some() || old_default == new_default)
             {
@@ -915,10 +1333,17 @@ impl FrameLoop {
     /// Goes over to the policy's best present mode: within the swapchain where it can take
     /// the mode as it is; else with a new one, whose creation sees what the surface offers.
     fn change_mode(&mut self) {
+        #[cfg(windows)]
+        if matches!(self.presenter, SurfacePresenter::Windows(_)) {
+            return;
+        }
         let wanted = self.policy.preference(self.tearing)[0];
-        let change = self.swapchain.as_ref().map_or(ModeChange::Rebuild, |sc| {
-            ModeChange::to(wanted, sc.present_mode, &sc.compatible_modes)
-        });
+        let change = self
+            .presenter
+            .as_vulkan()
+            .map_or(ModeChange::Rebuild, |sc| {
+                ModeChange::to(wanted, sc.present_mode, &sc.compatible_modes)
+            });
         self.pending_present_mode = match change {
             ModeChange::Inline(mode) => Some(mode),
             ModeChange::None | ModeChange::Rebuild => None,
@@ -982,6 +1407,8 @@ impl FrameLoop {
             self.wait_wall.set(WallWaitEstimator::default());
             self.lead = LeadEstimator::default();
             self.beyond_gpu = WallWaitEstimator::default();
+            self.last_gpu_end = (0, None);
+            self.pacer.reset();
             self.released = None;
             if self.min_images.is_none() && old_default != new_default {
                 self.stale = true;
@@ -995,13 +1422,25 @@ impl FrameLoop {
     }
 
     /// How overlapping frames are handed to the GPU (by default what suits the driver:
-    /// [`Handover::for_driver`]).
+    /// [`Handover::for_driver_and_backend`]). Calling this locks the handover and disables
+    /// adaptive handover switching.
     pub fn set_handover(&mut self, handover: Handover) {
+        self.handover_locked = true;
         if handover != self.handover {
             self.handover = handover;
             self.wait_wall.set(WallWaitEstimator::default());
             self.beyond_gpu = WallWaitEstimator::default();
+            self.last_gpu_end = (0, None);
+            self.pacer.reset();
         }
+    }
+
+    /// Whether frames start further apart where the display path takes fewer than the GPU
+    /// draws, so that they don't wait there with their input already sampled (on by default;
+    /// it acts only without VSync, on a discrete GPU, under [`Handover::BeforeEnd`]).
+    pub fn set_pacing(&mut self, on: bool) {
+        self.pacing = on;
+        self.pacer.reset();
     }
 
     pub fn handover(&self) -> Handover {
@@ -1039,6 +1478,32 @@ impl FrameLoop {
         }
     }
 
+    /// Updates whether the window is fullscreen. Under `PresentBackendChoice::Auto` on
+    /// Intel's Windows driver, toggling between windowed/maximised (`WinDxgi` Independent
+    /// Flip) and fullscreen (zero-copy `Vulkan` WSI `Hardware: Legacy Flip`) marks the
+    /// presenter stale so the next [`Self::prepare`] switches cleanly.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        if fullscreen == self.fullscreen {
+            return;
+        }
+        self.fullscreen = fullscreen;
+        #[cfg(windows)]
+        if self.backend_choice == PresentBackendChoice::Auto && self.window_hwnd.is_some() {
+            let want_win = use_windows_presenter(
+                self.backend_choice,
+                self.gpu.caps().driver_id,
+                self.fullscreen,
+                self.gpu.pretend_srgb != PretendSrgb::Never
+                    || self.present_mode_override.is_some()
+                    || self.min_images.is_some(),
+            );
+            let is_win = matches!(self.presenter, SurfacePresenter::Windows(_));
+            if want_win != is_win {
+                self.stale = true;
+            }
+        }
+    }
+
     /// Has the swapchain rebuilt when the next frame is prepared although nothing changed
     /// (development: to exercise recreation).
     pub fn invalidate(&mut self) {
@@ -1051,7 +1516,13 @@ impl FrameLoop {
     pub fn enable_screenshot_usage(&mut self) {
         if !self.screenshot_usage {
             self.screenshot_usage = true;
-            if self.swapchain.as_ref().is_some_and(|sc| !sc.readable) {
+            let not_readable = match &self.presenter {
+                SurfacePresenter::Vulkan(sc) => !sc.readable,
+                #[cfg(windows)]
+                SurfacePresenter::Windows(w) => !w.readable(),
+                SurfacePresenter::None => false,
+            };
+            if not_readable {
                 self.stale = true;
             }
         }
@@ -1173,60 +1644,70 @@ impl FrameLoop {
         // completion alone so input is sampled just after a previous frame begins
         // scanout instead of filling the swapchain queue with stale frames and stalling
         // later in vkAcquireNextImageKHR.
-        if self.policy == PresentPolicy::VSync
-            && !self.stale
-            && let Some(sc) = &self.swapchain
-            && sc.present_mode == vk::PresentModeKHR::FIFO
-        {
-            // Allow `frames_ahead + 1` presents in flight: on composited desktops
-            // (Wayland/DWM), `vkWaitForPresent[2]KHR` wakes once the frame has scanned out
-            // rather than when it was latched, so waiting on `present_id - frames_ahead`
-            // leaves no compositor latch margin and drops to half refresh rate.
-            let target_id = self.present_id.saturating_sub(frames_ahead + 1);
-            if target_id > self.known_presented.get() {
-                let nanos = u64::try_from(PRESENT_WAIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
-                if sc.present_wait2
-                    && let Some(pw2) = &self.gpu.present_wait2_fn
-                {
-                    profiling::scope!("wait_for_present2");
-                    let info = vk::PresentWait2InfoKHR::default()
-                        .present_id(target_id)
-                        .timeout(nanos);
-                    // SAFETY: `sc.raw` was created with `PRESENT_ID_2 | PRESENT_WAIT_2`,
-                    // `target_id` was submitted on `sc.raw`, and both features are enabled.
-                    match unsafe { pw2.wait_for_present2(sc.raw, &info) } {
-                        Ok(()) => self.known_presented.set(target_id),
-                        Err(
-                            vk::Result::TIMEOUT
-                            | vk::Result::ERROR_OUT_OF_DATE_KHR
-                            | vk::Result::ERROR_SURFACE_LOST_KHR,
-                        ) => {}
-                        Err(e) => return Err(e).ctx("vkWaitForPresent2KHR"),
-                    }
-                } else if !sc.present_id2
-                    && let Some(pw) = &self.gpu.present_wait_fn
-                {
-                    profiling::scope!("wait_for_present");
-                    // SAFETY: `sc.raw` is the live non-retired swapchain, `target_id` was
-                    // submitted in a prior successful `vkQueuePresentKHR` with
-                    // `VkPresentIdKHR` on `sc.raw`, and both features are enabled.
-                    match unsafe { pw.wait_for_present(sc.raw, target_id, nanos) } {
-                        Ok(()) => self.known_presented.set(target_id),
-                        Err(
-                            vk::Result::TIMEOUT
-                            | vk::Result::ERROR_OUT_OF_DATE_KHR
-                            | vk::Result::ERROR_SURFACE_LOST_KHR,
-                        ) => {}
-                        Err(e) => return Err(e).ctx("vkWaitForPresentKHR"),
+        if self.policy == PresentPolicy::VSync && !self.stale {
+            match &mut self.presenter {
+                SurfacePresenter::Vulkan(sc) if sc.present_mode == vk::PresentModeKHR::FIFO => {
+                    // Allow `frames_ahead + 1` presents in flight: on composited desktops
+                    // (Wayland/DWM), `vkWaitForPresent[2]KHR` wakes once the frame has scanned out
+                    // rather than when it was latched, so waiting on `present_id - frames_ahead`
+                    // leaves no compositor latch margin and drops to half refresh rate.
+                    let target_id = self.present_id.saturating_sub(frames_ahead + 1);
+                    if target_id > self.known_presented.get() {
+                        let nanos =
+                            u64::try_from(PRESENT_WAIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+                        if sc.present_wait2
+                            && let Some(pw2) = &self.gpu.present_wait2_fn
+                        {
+                            profiling::scope!("wait_for_present2");
+                            let info = vk::PresentWait2InfoKHR::default()
+                                .present_id(target_id)
+                                .timeout(nanos);
+                            // SAFETY: `sc.raw` was created with `PRESENT_ID_2 | PRESENT_WAIT_2`,
+                            // `target_id` was submitted on `sc.raw`, and both features are enabled.
+                            match unsafe { pw2.wait_for_present2(sc.raw, &info) } {
+                                Ok(()) => self.known_presented.set(target_id),
+                                Err(
+                                    vk::Result::TIMEOUT
+                                    | vk::Result::ERROR_OUT_OF_DATE_KHR
+                                    | vk::Result::ERROR_SURFACE_LOST_KHR,
+                                ) => {}
+                                Err(e) => return Err(e).ctx("vkWaitForPresent2KHR"),
+                            }
+                        } else if !sc.present_id2
+                            && let Some(pw) = &self.gpu.present_wait_fn
+                        {
+                            profiling::scope!("wait_for_present");
+                            // SAFETY: `sc.raw` is the live non-retired swapchain, `target_id` was
+                            // submitted in a prior successful `vkQueuePresentKHR` with
+                            // `VkPresentIdKHR` on `sc.raw`, and both features are enabled.
+                            match unsafe { pw.wait_for_present(sc.raw, target_id, nanos) } {
+                                Ok(()) => self.known_presented.set(target_id),
+                                Err(
+                                    vk::Result::TIMEOUT
+                                    | vk::Result::ERROR_OUT_OF_DATE_KHR
+                                    | vk::Result::ERROR_SURFACE_LOST_KHR,
+                                ) => {}
+                                Err(e) => return Err(e).ctx("vkWaitForPresentKHR"),
+                            }
+                        }
                     }
                 }
+                #[cfg(windows)]
+                SurfacePresenter::Windows(w) => {
+                    profiling::scope!("win_wait_for_present");
+                    w.wait_for_present(frames_ahead, PRESENT_WAIT_TIMEOUT);
+                }
+                _ => {}
             }
         }
         self.drain_present_timing();
         if self.overlap && frames_ahead == 0 && self.policy == PresentPolicy::NoVSync {
             match self.handover {
                 Handover::AfterEnd => self.wait_to_start()?,
-                Handover::BeforeEnd(ahead) => self.wait_to_start_queued(ahead)?,
+                Handover::BeforeEnd(ahead) => {
+                    self.wait_to_start_queued(ahead)?;
+                    self.wait_for_pace();
+                }
             }
             self.anti_lag_input();
             self.released = Some(Instant::now());
@@ -1242,6 +1723,42 @@ impl FrameLoop {
         wait_res?;
         self.anti_lag_input();
         Ok(())
+    }
+
+    /// Whether frames are held apart where the display path takes fewer than the GPU draws
+    /// ([`crate::pace`]): only on a discrete GPU, whose frames may have to reach a panel on
+    /// another one, and where frames are queued behind each other.
+    fn paces(&self) -> bool {
+        self.pacing
+            && self.overlap
+            && self.policy == PresentPolicy::NoVSync
+            && matches!(self.handover, Handover::BeforeEnd(_))
+            && self.gpu.caps().device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+    }
+
+    /// Waits until the display path is expected to take another frame ([`Pacer`]).
+    fn wait_for_pace(&mut self) {
+        if !self.paces() {
+            return;
+        }
+        let mut first = true;
+        while let Some(left) = self
+            .pacer
+            .next_start()
+            .and_then(|at| at.checked_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero())
+        {
+            if self.sleep_before_start(left, std::mem::take(&mut first)) {
+                if self.gpu_spin.is_zero() {
+                    break;
+                }
+                continue;
+            }
+            for _ in 0..64 {
+                std::hint::spin_loop();
+            }
+        }
+        self.pacer.start(Instant::now());
     }
 
     /// With overlapping frames ([`Self::set_overlap`]): waits until the main thread should
@@ -1362,11 +1879,21 @@ impl FrameLoop {
                 self.wait_for_gpu_spun(before)?;
             }
             before_done = Some(Instant::now());
-            // Its GPU time, the newest there is, for the estimate below.
-            self.prepare_next_slot()?;
         }
+        // `before` is now proven complete: prepare its slot and read its fresh GPU
+        // timestamps + `last_gpu_end` before estimating when `target` finishes.
+        self.prepare_next_slot()?;
         if self.completed()? >= target {
             return Ok(());
+        }
+        let est_end = (self.last_gpu_end.0 == before)
+            .then_some(self.last_gpu_end.1)
+            .flatten();
+        let before_end = resolve_before_end(before_done, est_end);
+        if let Some(end) = before_end
+            && self.last_gpu_end.0 == before
+        {
+            self.last_gpu_end.1 = Some(end);
         }
         let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
         let Some(sub) = (slot.frame == target).then_some(slot.submitted).flatten() else {
@@ -1374,7 +1901,7 @@ impl FrameLoop {
         };
         // It started when the frame before ended, or when it was submitted if that was
         // later (then on an idle GPU, and later than this says: the next start is early).
-        let began = before_done.map_or(sub, |done| done.max(sub));
+        let began = before_end.map_or(sub, |end| end.max(sub));
         let end = began + QUEUED_START + self.gpu_recent.estimate();
         let start = start_before(end, self.lead.estimate() + ahead, sub);
         let mut first = true;
@@ -1410,17 +1937,22 @@ impl FrameLoop {
     }
 
     /// With overlapping frames: holds the frame that is ready to submit until the GPU has
-    /// finished the one before, and [`SUBMIT_SETTLE`] longer. Nothing then waits on the GPU
-    /// behind another frame, where it would start later and its input would age.
-    fn hold_for_previous(&mut self, number: u64) -> Result<(), Error> {
+    /// finished the one before, and [`SUBMIT_SETTLE`] longer (for [`Handover::AfterEnd`]).
+    /// Under [`Handover::BeforeEnd`], returns `Some(released)` so [`Self::submit`] records
+    /// `lead` *after* `vkQueueSubmit2` completes (including driver submission latency, which
+    /// is 150-300 µs on Windows Intel WDDM).
+    fn hold_for_previous(&mut self, number: u64) -> Result<Option<Instant>, Error> {
         let Some(released) = self.released.take() else {
-            return Ok(());
+            return Ok(None);
         };
+        if matches!(self.handover, Handover::BeforeEnd(_)) {
+            return Ok(Some(released));
+        }
         let ready = Instant::now();
         self.lead.record(ready.saturating_duration_since(released));
         let previous = number.saturating_sub(1);
-        if previous == 0 || matches!(self.handover, Handover::BeforeEnd(_)) {
-            return Ok(());
+        if previous == 0 {
+            return Ok(None);
         }
         if self.completed()? >= previous {
             // Done already, but when? If by the estimate it has only just ended, the
@@ -1439,7 +1971,7 @@ impl FrameLoop {
                     self.timings.hold_ns = ready.elapsed().as_nanos() as u64;
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
         if self.gpu_spin.is_zero() {
             self.wait_timeline(previous)?;
@@ -1451,7 +1983,7 @@ impl FrameLoop {
             std::hint::spin_loop();
         }
         self.timings.hold_ns = ready.elapsed().as_nanos() as u64;
-        Ok(())
+        Ok(None)
     }
 
     fn wait_for_gpu_spun(&mut self, target: u64) -> Result<(), Error> {
@@ -1493,13 +2025,25 @@ impl FrameLoop {
         };
         let expected = self.last_gpu.max(wall_est);
         if let Some(sub) = submitted
-            && let Some(sleep) = (sub + expected)
-                .checked_duration_since(Instant::now())
-                .and_then(|left| left.checked_sub(self.gpu_spin))
-            && self.wait_timeline_for(target, sleep)?
+            && let Some(left) = (sub + expected).checked_duration_since(Instant::now())
         {
-            record_wall(submitted, false);
-            return Ok(());
+            let mut late = self.timeline_late.get();
+            let sleep = late.sleep_before_spin(left, self.gpu_spin);
+            self.timeline_late.set(late);
+            if let Some(asked) = sleep {
+                let from = Instant::now();
+                let signaled = self.wait_timeline_for(target, asked)?;
+                let slept = from.elapsed();
+                if !signaled || slept > asked {
+                    let mut late = self.timeline_late.get();
+                    late.record(asked, slept);
+                    self.timeline_late.set(late);
+                }
+                if signaled {
+                    record_wall(submitted, false);
+                    return Ok(());
+                }
+            }
         }
         // Then poll, the core kept awake, until the frame is done; a frame much later than
         // expected falls back to a blocking wait instead of burning CPU/driver ioctls.
@@ -1543,7 +2087,7 @@ impl FrameLoop {
     }
 
     fn anti_lag_input(&mut self) {
-        if !self.anti_lag_available() || self.swapchain.is_none() {
+        if !self.anti_lag_available() || self.presenter.as_vulkan().is_none() {
             return;
         }
         let Some(al) = &self.gpu.anti_lag_fn else {
@@ -1578,15 +2122,28 @@ impl FrameLoop {
         self.anti_lag_pending = None;
     }
 
-    /// Drains completed `VK_EXT_present_timing` feedback for the live swapchain with zero
-    /// heap allocation, updating live refresh/VRR properties and missed-refresh counters.
+    /// Drains completed `VK_EXT_present_timing` (or Windows Composition) feedback for the
+    /// live presenter with zero heap allocation, updating live refresh/VRR properties and
+    /// missed-refresh counters.
     fn drain_present_timing(&mut self) {
         self.drained_display_count = 0;
         self.drained_q2d_count = 0;
+        #[cfg(windows)]
+        if let SurfacePresenter::Windows(w) = &mut self.presenter {
+            w.drain_present_timing(
+                self.policy,
+                self.vrr_cap_active,
+                &mut self.drained_display_intervals,
+                &mut self.drained_display_count,
+                &mut self.counters.present_timing_samples,
+                &mut self.counters.missed_refreshes,
+            );
+            return;
+        }
         let Some(pt_fn) = &self.gpu.present_timing_fn else {
             return;
         };
-        let Some(sc) = &mut self.swapchain else {
+        let Some(sc) = self.presenter.as_vulkan_mut() else {
             return;
         };
         let Some(pt) = &mut sc.present_timing else {
@@ -1907,11 +2464,44 @@ impl FrameLoop {
             (gap as f64 * f64::from(caps.timestamp_period_ns)) as u64
         });
         self.last_end = (slot.frame, ticks[1]);
+        if self.paces()
+            && let Some(sub) = slot.submitted
+        {
+            self.gpu_clock.calibrate(&self.gpu);
+            let at = |ticks| self.gpu_clock.at(ticks, caps.timestamp_period_ns);
+            if let (Some(begin), Some(end)) = (at(ticks[0]), at(ticks[1])) {
+                self.pacer.note(slot.frame, sub, begin, end);
+            }
+        }
+        if let Some(sub) = slot.submitted {
+            let now = Instant::now();
+            let est_start = match (self.last_gpu_end, gap_nanos) {
+                ((prev_f, Some(prev_end)), Some(gap)) if prev_f + 1 == slot.frame => {
+                    (prev_end + Duration::from_nanos(gap)).max(sub)
+                }
+                _ => sub,
+            };
+            let est_end = (est_start + Duration::from_nanos(ns as u64)).min(now);
+            self.last_gpu_end = (slot.frame, Some(est_end));
+        }
         let gpu_time = GpuTime {
             frame: slot.frame,
             nanos: ns as u64,
             gap_nanos,
         };
+        if !self.handover_locked
+            && self.overlap
+            && self.policy == PresentPolicy::NoVSync
+            && self.gpu.caps().driver_id == vk::DriverId::INTEL_PROPRIETARY_WINDOWS
+            && self.presenter.backend() == PresentBackend::Vulkan
+            && let Some(gap) = gap_nanos
+            && let Some(next) = self.adaptive_handover.observe(gap)
+            && next != self.handover
+        {
+            self.handover = next;
+            self.wait_wall.set(WallWaitEstimator::default());
+            self.beyond_gpu = WallWaitEstimator::default();
+        }
         let (seen_frame, seen_wall, seen_end) = self.seen_done.get();
         if seen_frame == gpu_time.frame && seen_frame != 0 {
             let beyond = seen_wall.saturating_sub(Duration::from_nanos(gpu_time.nanos));
@@ -1944,7 +2534,7 @@ impl FrameLoop {
     pub fn prepare(&mut self) -> Result<Option<SwapchainInfo>, Error> {
         // Without a swapchain, try again each frame: not every window system says when a
         // window has an area again.
-        if self.stale || self.swapchain.is_none() {
+        if self.stale || self.presenter.is_none() {
             let started = Instant::now();
             self.recreate_swapchain()?;
             self.timings.recreate_ns += started.elapsed().as_nanos() as u64;
@@ -1958,19 +2548,15 @@ impl FrameLoop {
     /// window has been recorded. `None`: nothing to draw to this frame (still submit it).
     pub fn acquire(&mut self, ctx: &FrameCtx) -> Result<Option<Target>, Error> {
         profiling::scope!("acquire");
-        if self.swapchain.is_none() {
+        #[cfg(windows)]
+        {
+            self.pending_win_wait = None;
+        }
+        if self.presenter.is_none() {
             self.timings.acquired = Acquired::NoSurface;
             self.counters.no_surface += 1;
             return Ok(None);
         }
-        // Without present fences, the acquire's fence says when the image's last present
-        // was over.
-        let fence = match self.gpu.caps().swapchain_maintenance {
-            SwapchainMaintenance::None => take_fence(&self.gpu, &mut self.fences)?,
-            _ => vk::Fence::null(),
-        };
-        let sc = self.swapchain.as_ref().expect("checked above");
-        let acquire = self.slots[ctx.slot].acquire;
         let started = Instant::now();
         let timeout = match self.acquire_deadline {
             Some(d) => d
@@ -1978,6 +2564,54 @@ impl FrameLoop {
                 .min(self.acquire_timeout),
             None => self.acquire_timeout,
         };
+        #[cfg(windows)]
+        if let SurfacePresenter::Windows(_) = &self.presenter {
+            let completed = self.completed()?;
+            let result = match &mut self.presenter {
+                SurfacePresenter::Windows(w) => w.acquire(completed, timeout),
+                _ => unreachable!(),
+            };
+            self.timings.acquire_ns = started.elapsed().as_nanos() as u64;
+            return match result {
+                crate::win_present::WinAcquire::Ready(img) => {
+                    self.counters.images += 1;
+                    self.timings.acquired = Acquired::Image;
+                    self.drawn_frame = ctx.number;
+                    self.acquired_images += 1;
+                    self.pending_win_wait = img.wait_timeline;
+                    Ok(Some(Target {
+                        image: img.image,
+                        view: img.view,
+                        extent: img.extent,
+                        format: img.format,
+                        readable: img.readable,
+                        generation: img.generation,
+                        first: self.acquired_images == 1,
+                        index: img.index,
+                        external: true,
+                    }))
+                }
+                crate::win_present::WinAcquire::Timeout => {
+                    self.counters.timeouts += 1;
+                    self.timings.acquired = Acquired::Timeout;
+                    Ok(None)
+                }
+                crate::win_present::WinAcquire::Lost => {
+                    self.stale = true;
+                    self.counters.out_of_date += 1;
+                    self.timings.acquired = Acquired::OutOfDate;
+                    Ok(None)
+                }
+            };
+        }
+        // Without present fences, the acquire's fence says when the image's last present
+        // was over.
+        let fence = match self.gpu.caps().swapchain_maintenance {
+            SwapchainMaintenance::None => take_fence(&self.gpu, &mut self.fences)?,
+            _ => vk::Fence::null(),
+        };
+        let sc = self.presenter.as_vulkan().expect("checked above");
+        let acquire = self.slots[ctx.slot].acquire;
         // SAFETY: the acquire semaphore is unsignalled (its last wait has completed); the
         // fence, if any, is unsignalled and in no pending operation.
         let result = unsafe {
@@ -2032,6 +2666,7 @@ impl FrameLoop {
                     generation: sc.generation,
                     first: self.acquired_images == 1,
                     index,
+                    external: false,
                 }))
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -2085,12 +2720,22 @@ impl FrameLoop {
             d.end_command_buffer(ctx.cmd).ctx("vkEndCommandBuffer")?;
             self.timings.end_cmd_ns = end_started.elapsed().as_nanos() as u64;
         }
-        self.hold_for_previous(ctx.number)?;
+        let released_for_queued = self.hold_for_previous(ctx.number)?;
+        #[cfg(windows)]
+        let win_wait = self.pending_win_wait.take();
+        #[cfg(windows)]
+        let win_signal = if target.is_some()
+            && let SurfacePresenter::Windows(w) = &mut self.presenter
+        {
+            Some(w.next_render_signal())
+        } else {
+            None
+        };
         let gpu = &self.gpu;
         let slot = &self.slots[ctx.slot];
         let render_done = target.and_then(|t| {
-            self.swapchain
-                .as_ref()
+            self.presenter
+                .as_vulkan()
                 .map(|s| s.render_done[t.index as usize])
         });
         let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(ctx.cmd)];
@@ -2102,6 +2747,14 @@ impl FrameLoop {
                 .semaphore(slot.acquire)
                 .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
             wait_count = 1;
+        }
+        #[cfg(windows)]
+        if let Some((sem, val)) = win_wait {
+            waits[wait_count] = vk::SemaphoreSubmitInfo::default()
+                .semaphore(sem)
+                .value(val)
+                .stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE);
+            wait_count += 1;
         }
         for w in &ctx.waits[..ctx.wait_count] {
             waits[wait_count] = *w;
@@ -2121,20 +2774,54 @@ impl FrameLoop {
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
             signal_count = 2;
         }
+        #[cfg(windows)]
+        if let Some((sem, val)) = win_signal {
+            signals[1] = vk::SemaphoreSubmitInfo::default()
+                .semaphore(sem)
+                .value(val)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            signal_count = 2;
+        }
         let submit = vk::SubmitInfo2::default()
             .command_buffer_infos(&cmds)
             .wait_semaphore_infos(&waits[..wait_count])
             .signal_semaphore_infos(&signals[..signal_count]);
         let started = Instant::now();
         // SAFETY: one submitting thread; all handles are live; the waited semaphore was
-        // signalled by this frame's acquire.
+        // signalled by this frame's acquire (or prior D3D11 copy).
         unsafe { gpu.queue_submit2(std::slice::from_ref(&submit))? };
         let after_submit = Instant::now();
         self.timings.submit_ns = after_submit.saturating_duration_since(started).as_nanos() as u64;
+        if let Some(released) = released_for_queued {
+            self.lead
+                .record(after_submit.saturating_duration_since(released));
+        }
         self.submitted_frame = ctx.number;
-        self.slots[ctx.slot].submitted = Some(after_submit);
+        // Record `started` (just before `vkQueueSubmit2`) rather than `after_submit`: the GPU
+        // cannot begin executing a submission before `vkQueueSubmit2` is called, whereas it
+        // can begin before `vkQueueSubmit2` returns (which would otherwise ratchet
+        // `last_gpu_end` upward past true GPU completion).
+        self.slots[ctx.slot].submitted = Some(started);
 
-        let (Some(t), Some(sem), Some(sc)) = (target, render_done, &mut self.swapchain) else {
+        #[cfg(windows)]
+        if let (Some(t), Some((_, render_seq)), SurfacePresenter::Windows(w)) =
+            (target, win_signal, &mut self.presenter)
+        {
+            let pres_started = Instant::now();
+            let res = w.present(t.index, ctx.number, render_seq, self.policy, self.tearing);
+            self.timings.present_ns = pres_started.elapsed().as_nanos() as u64;
+            return match res {
+                crate::win_present::WinPresentResult::Presented => Ok(Presented::Yes),
+                crate::win_present::WinPresentResult::Lost => {
+                    self.stale = true;
+                    self.counters.present_out_of_date += 1;
+                    Ok(Presented::Skipped)
+                }
+            };
+        }
+
+        let (Some(t), Some(sem), Some(sc)) = (target, render_done, self.presenter.as_vulkan_mut())
+        else {
             return Ok(Presented::Skipped);
         };
         // With swapchain maintenance, a fence that signals when this present is over.
@@ -2513,9 +3200,199 @@ impl FrameLoop {
         }
     }
 
+    fn retire_vulkan_swapchain(&mut self, swapchain: Swapchain) {
+        // Frames and presents may still use the old one: see reap(). Its presents
+        // without a fence get none now that no image of it is acquired again.
+        let generation = swapchain.generation;
+        let mut chained = false;
+        self.presents.retain(|p| {
+            let orphan = p.generation == generation && p.fence.is_null();
+            chained |= orphan;
+            !orphan
+        });
+        self.retired.push(Retired {
+            swapchain,
+            last_frame: self.drawn_frame,
+            chained,
+        });
+        self.counters.retired_peak = self.counters.retired_peak.max(self.retired.len() as u32);
+    }
+
+    /// Synchronously waits for GPU idle and destroys any live or retired Vulkan swapchain
+    /// (and its pending present fences) so a Windows DXGI/Composition presenter can attach
+    /// cleanly to the same `HWND` (e.g. when toggling fullscreen -> windowed).
+    #[cfg(windows)]
+    fn destroy_vulkan_swapchains_now(&mut self) {
+        if !matches!(self.presenter, SurfacePresenter::Vulkan(_)) && self.retired.is_empty() {
+            return;
+        }
+        let d = &self.gpu.device;
+        // SAFETY: waits for device idle before destroying swapchains and waiting/returning
+        // their present fences (identical lifecycle to `FrameLoop::drop`).
+        unsafe {
+            let _ = d.device_wait_idle();
+            let out: Vec<vk::Fence> = self
+                .presents
+                .drain(..)
+                .map(|p| p.fence)
+                .filter(|f| !f.is_null())
+                .collect();
+            if !out.is_empty() {
+                if d.wait_for_fences(&out, true, DROP_PRESENT_WAIT.as_nanos() as u64)
+                    .is_ok()
+                    && d.reset_fences(&out).is_ok()
+                {
+                    self.fences.extend(out);
+                } else {
+                    self.stuck_fences.extend(out);
+                }
+            }
+            for mut r in self.retired.drain(..) {
+                r.swapchain.destroy(&self.gpu);
+                self.counters.swapchains_destroyed += 1;
+            }
+            if let SurfacePresenter::Vulkan(mut sc) =
+                std::mem::replace(&mut self.presenter, SurfacePresenter::None)
+            {
+                sc.destroy(&self.gpu);
+                self.counters.swapchains_destroyed += 1;
+            }
+        }
+    }
+
+    fn reset_handover_for_backend(&mut self, backend: PresentBackend) {
+        self.last_gpu_end = (0, None);
+        self.pacer.reset();
+        if self.handover_locked {
+            return;
+        }
+        self.adaptive_handover = AdaptiveHandover::new(INTEL_WIN_AHEAD);
+        self.handover = Handover::for_driver_and_backend(self.gpu.caps().driver_id, backend);
+    }
+
     fn recreate_swapchain(&mut self) -> Result<(), Error> {
         profiling::scope!("recreate_swapchain");
-        let old = self.swapchain.take();
+        let next_gen = self.counters.swapchains + 1;
+
+        #[cfg(windows)]
+        {
+            let vulkan_only_overrides = self.gpu.pretend_srgb != PretendSrgb::Never
+                || self.present_mode_override.is_some()
+                || self.min_images.is_some();
+            let want_win = use_windows_presenter(
+                self.backend_choice,
+                self.gpu.caps().driver_id,
+                self.fullscreen,
+                vulkan_only_overrides,
+            );
+            if want_win && let Some(hwnd) = self.window_hwnd {
+                if self.pixel_size.0 == 0 || self.pixel_size.1 == 0 {
+                    if self.drawn_frame > 0 {
+                        let _ = self.wait_timeline(self.drawn_frame);
+                    }
+                    if let SurfacePresenter::Vulkan(sc) =
+                        std::mem::replace(&mut self.presenter, SurfacePresenter::None)
+                    {
+                        self.retire_vulkan_swapchain(*sc);
+                    }
+                    self.stale = false;
+                    self.pending_present_mode = None;
+                    return Ok(());
+                }
+                if self.drawn_frame > 0 {
+                    self.wait_timeline(self.drawn_frame)?;
+                }
+                let want_readable = self.screenshot_usage;
+                // As in `wait_for_gpu`, so a resize doesn't change the frame latency.
+                let ahead = self.frames_ahead_hint;
+                let mut resized_existing = false;
+                if let SurfacePresenter::Windows(w) = &mut self.presenter
+                    && !w.is_lost()
+                {
+                    match w.resize(self.pixel_size, self.policy, ahead, want_readable, next_gen) {
+                        Ok(()) => resized_existing = true,
+                        Err(e) => {
+                            eprintln!("[gpu] Windows presenter resize failed ({e}); recreating");
+                        }
+                    }
+                }
+                if !resized_existing {
+                    // Detach any live or retired VkSwapchainKHR from `hwnd` before
+                    // `CreateSwapChainForHwnd` attaches a DXGI swapchain to the same window.
+                    self.destroy_vulkan_swapchains_now();
+                    // Also drop any failed/lost Windows presenter before creating a new one
+                    // on the same HWND.
+                    self.presenter = SurfacePresenter::None;
+                    match crate::win_present::WinPresenter::create(
+                        self.gpu.clone(),
+                        hwnd,
+                        self.pixel_size,
+                        self.policy,
+                        ahead,
+                        want_readable,
+                        self.backend_choice,
+                        next_gen,
+                    ) {
+                        Ok(w) => {
+                            self.presenter = SurfacePresenter::Windows(w);
+                        }
+                        Err(why) => {
+                            if self.backend_choice != PresentBackendChoice::Auto {
+                                return Err(Error::Unsupported(format!(
+                                    "--present-backend {} unavailable: {why}",
+                                    self.backend_choice.name()
+                                )));
+                            }
+                            eprintln!(
+                                "[gpu] Windows flip presenter unavailable ({why}); falling back to Vulkan WSI"
+                            );
+                        }
+                    }
+                }
+                if let SurfacePresenter::Windows(w) = &self.presenter {
+                    let backend = w.backend();
+                    let ext = w.extent();
+                    let fmt = w.format();
+                    let mode = w.present_mode(self.policy, self.tearing);
+                    let images = w.images();
+                    let note = w.detail_note();
+                    self.pending_present_mode = None;
+                    self.stale = false;
+                    self.present_id = 0;
+                    self.known_presented.set(0);
+                    self.wait_wall.set(WallWaitEstimator::default());
+                    self.counters.swapchains += 1;
+                    self.drawn_frame = 0;
+                    self.acquired_images = 0;
+                    self.reset_handover_for_backend(backend);
+                    eprintln!(
+                        "[gpu] presenter {}x{} {:?} {:?}, {} images ({note})",
+                        ext.width, ext.height, fmt, mode, images
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        if matches!(
+            self.backend_choice,
+            PresentBackendChoice::Composition | PresentBackendChoice::Dxgi
+        ) {
+            return Err(Error::Unsupported(format!(
+                "--present-backend {} is only available on Windows",
+                self.backend_choice.name()
+            )));
+        }
+
+        #[cfg(windows)]
+        if matches!(self.presenter, SurfacePresenter::Windows(_)) && self.drawn_frame > 0 {
+            let _ = self.wait_timeline(self.drawn_frame);
+        }
+        let old = match std::mem::replace(&mut self.presenter, SurfacePresenter::None) {
+            SurfacePresenter::Vulkan(sc) => Some(*sc),
+            _ => None,
+        };
         let old_raw = old.as_ref().map_or(vk::SwapchainKHR::null(), |s| s.raw);
         let srgb_only = match self.gpu.pretend_srgb {
             PretendSrgb::Never => false,
@@ -2528,7 +3405,7 @@ impl FrameLoop {
             self.policy,
             self.tearing,
             old_raw,
-            self.counters.swapchains + 1,
+            next_gen,
             srgb_only,
             self.min_images,
             self.present_mode_override,
@@ -2537,29 +3414,19 @@ impl FrameLoop {
             self.present_timing_enabled,
         );
         if let Some(swapchain) = old {
-            // Frames and presents may still use the old one: see reap(). Its presents
-            // without a fence get none now that no image of it is acquired again.
-            let generation = swapchain.generation;
-            let mut chained = false;
-            self.presents.retain(|p| {
-                let orphan = p.generation == generation && p.fence.is_null();
-                chained |= orphan;
-                !orphan
-            });
-            self.retired.push(Retired {
-                swapchain,
-                last_frame: self.drawn_frame,
-                chained,
-            });
-            self.counters.retired_peak = self.counters.retired_peak.max(self.retired.len() as u32);
+            self.retire_vulkan_swapchain(swapchain);
         }
-        self.swapchain = new?;
+        self.presenter = match new? {
+            Some(sc) => SurfacePresenter::Vulkan(Box::new(sc)),
+            None => SurfacePresenter::None,
+        };
         self.pending_present_mode = None;
         self.stale = false;
         self.present_id = 0;
         self.known_presented.set(0);
         self.wait_wall.set(WallWaitEstimator::default());
-        if let Some(sc) = &self.swapchain {
+        self.reset_handover_for_backend(PresentBackend::Vulkan);
+        if let SurfacePresenter::Vulkan(sc) = &self.presenter {
             if let Some(ll) = &self.gpu.low_latency2_fn {
                 let mode = vk::LatencySleepModeInfoNV::default()
                     .low_latency_mode(false)
@@ -2726,7 +3593,9 @@ impl Drop for FrameLoop {
             for mut r in self.retired.drain(..) {
                 r.swapchain.destroy(&self.gpu);
             }
-            if let Some(mut sc) = self.swapchain.take() {
+            if let SurfacePresenter::Vulkan(mut sc) =
+                std::mem::replace(&mut self.presenter, SurfacePresenter::None)
+            {
                 sc.destroy(&self.gpu);
             }
             for f in out
@@ -2811,7 +3680,7 @@ fn extract_stage_times(stages: &[vk::PresentStageTimeEXT]) -> (Option<u64>, Opti
 }
 
 /// Counts missed display refreshes when a fixed-rate VSync interval exceeds 1.5 refresh cycles.
-fn missed_refresh_count(delta_ns: u64, refresh_ns: u64) -> u64 {
+pub(crate) fn missed_refresh_count(delta_ns: u64, refresh_ns: u64) -> u64 {
     if refresh_ns == 0 || delta_ns <= refresh_ns.saturating_add(refresh_ns / 2) {
         0
     } else {
@@ -2921,6 +3790,221 @@ mod tests {
             Handover::for_driver(vk::DriverId::INTEL_OPEN_SOURCE_MESA),
             Handover::AfterEnd
         );
+        assert_eq!(
+            Handover::for_driver_and_backend(
+                vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+                PresentBackend::Vulkan
+            ),
+            Handover::BeforeEnd(INTEL_WIN_AHEAD)
+        );
+        assert_eq!(
+            Handover::for_driver_and_backend(
+                vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+                PresentBackend::Composition
+            ),
+            Handover::BeforeEnd(INTEL_WIN_AHEAD)
+        );
+        assert_eq!(
+            Handover::for_driver_and_backend(
+                vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+                PresentBackend::Dxgi
+            ),
+            Handover::AfterEnd
+        );
+        // Linux NVIDIA stays AfterEnd; Windows NVIDIA uses BeforeEnd on zero-copy backends
+        // and AfterEnd on DXGI.
+        assert_eq!(
+            Handover::for_driver_and_backend_on(
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Vulkan,
+                false,
+            ),
+            Handover::AfterEnd
+        );
+        assert_eq!(
+            Handover::for_driver_and_backend_on(
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Vulkan,
+                true,
+            ),
+            Handover::BeforeEnd(NVIDIA_WIN_AHEAD)
+        );
+        assert_eq!(
+            Handover::for_driver_and_backend_on(
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Composition,
+                true,
+            ),
+            Handover::BeforeEnd(NVIDIA_WIN_AHEAD)
+        );
+        assert_eq!(
+            Handover::for_driver_and_backend_on(
+                vk::DriverId::NVIDIA_PROPRIETARY,
+                PresentBackend::Dxgi,
+                true,
+            ),
+            Handover::AfterEnd
+        );
+    }
+
+    #[test]
+    fn timeline_sleep_budget_escapes_windows_wake_latency_trap() {
+        let us = Duration::from_micros;
+        let spin = us(300);
+        let mut late = SleepLate::default();
+
+        // Sub-100 us sleeps are skipped so we don't enter a kernel wait for 50 us.
+        assert_eq!(late.sleep_before_spin(us(350), spin), None);
+        // Genuine GPU-bound frame (5 ms) sleeps through the bulk of the frame.
+        assert_eq!(late.sleep_before_spin(us(5000), spin), Some(us(4700)));
+
+        // Simulate a preemption burst leaving wall_est = 450 us where vkWaitSemaphores
+        // wakes in ~450 us (overshooting asked = 150 us by 300 us).
+        let asked = late.sleep_before_spin(us(450), spin).unwrap();
+        assert_eq!(asked, us(150));
+        late.record(asked, us(450));
+        // On the very next frame, margin = spin (300) + late (300) = 600 us > 450 us:
+        // sleeping is skipped so polling immediately observes true completion (~210 us).
+        assert_eq!(late.sleep_before_spin(us(450), spin), None);
+        // Longer GPU-bound frames still sleep cleanly, waking `spin` before completion.
+        assert_eq!(late.sleep_before_spin(us(5000), spin), Some(us(4400)));
+    }
+
+    #[test]
+    fn windows_auto_presenter_uses_dxgi_windowed_and_vulkan_fullscreen() {
+        // Intel windowed -> DXGI Independent Flip; fullscreen -> zero-copy Vulkan WSI.
+        assert!(use_windows_presenter(
+            PresentBackendChoice::Auto,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+            false,
+            false,
+        ));
+        assert!(!use_windows_presenter(
+            PresentBackendChoice::Auto,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+            true,
+            false,
+        ));
+        // DXGI is untried on AMD, whose driver keeps Vulkan WSI unless asked.
+        assert!(!use_windows_presenter(
+            PresentBackendChoice::Auto,
+            vk::DriverId::AMD_PROPRIETARY,
+            false,
+            false,
+        ));
+        assert!(use_windows_presenter(
+            PresentBackendChoice::Dxgi,
+            vk::DriverId::AMD_PROPRIETARY,
+            false,
+            false,
+        ));
+        // NVIDIA already layers windowed Vulkan onto zero-copy DXGI natively.
+        assert!(!use_windows_presenter(
+            PresentBackendChoice::Auto,
+            vk::DriverId::NVIDIA_PROPRIETARY,
+            false,
+            false,
+        ));
+        // Explicit backend overrides always win regardless of fullscreen/vendor.
+        assert!(use_windows_presenter(
+            PresentBackendChoice::Dxgi,
+            vk::DriverId::NVIDIA_PROPRIETARY,
+            true,
+            true,
+        ));
+        assert!(use_windows_presenter(
+            PresentBackendChoice::Composition,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+            true,
+            true,
+        ));
+        assert!(!use_windows_presenter(
+            PresentBackendChoice::Vulkan,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn adaptive_handover_tracks_intel_windows_flip_vs_gdi() {
+        let mut adapt = AdaptiveHandover::new(INTEL_WIN_AHEAD);
+        // Post-recreate warmup frames (e.g. 15 ms fullscreen transition stalls) never flip it.
+        for _ in 0..AdaptiveHandover::WARMUP {
+            assert_eq!(adapt.observe(15_000_000), None);
+        }
+        assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
+
+        // Fullscreen Hardware: Legacy Flip (~43 us gap) with isolated >3 ms hitches stays on BeforeEnd.
+        for i in 0..48 {
+            let sample = if i % 8 == 0 { 12_000_000 } else { 43_000 };
+            assert_eq!(adapt.observe(sample), None);
+        }
+        assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
+
+        // Bimodal wakeup jitter on heavy fullscreen frames (alternating 55 us / 650 us)
+        // keeps p25 low and never false-triggers AfterEnd.
+        for i in 0..64 {
+            let sample = if i % 2 == 0 { 55_000 } else { 650_000 };
+            assert_eq!(adapt.observe(sample), None);
+        }
+        assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
+
+        // Small windowed GDI (~340 us p25 / ~420 us median) also stays on BeforeEnd.
+        for i in 0..64 {
+            let sample = if i % 3 == 0 { 1_100_000 } else { 350_000 };
+            assert_eq!(adapt.observe(sample), None);
+        }
+        assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
+
+        // Maximised Composed: Copy with GPU GDI (~950 us gap on every frame) switches to
+        // AfterEnd after two consecutive high-p25 & high-median windows.
+        let mut switched = None;
+        for _ in 0..32 {
+            if let Some(m) = adapt.observe(950_000) {
+                switched = Some(m);
+            }
+        }
+        assert_eq!(switched, Some(Handover::AfterEnd));
+        assert_eq!(adapt.mode, Handover::AfterEnd);
+
+        // Cooldown suppresses oscillation right after a switch.
+        for _ in 0..32 {
+            assert_eq!(adapt.observe(350_000), None);
+        }
+        // Sustained flip-like gap (e.g. focus returning to fullscreen) re-enables BeforeEnd.
+        let mut back = None;
+        for _ in 0..64 {
+            if let Some(m) = adapt.observe(350_000) {
+                back = Some(m);
+            }
+        }
+        assert_eq!(back, Some(Handover::BeforeEnd(INTEL_WIN_AHEAD)));
+        assert_eq!(adapt.mode, Handover::BeforeEnd(INTEL_WIN_AHEAD));
+    }
+
+    #[test]
+    fn resolve_before_end_cancels_wddm_lag_and_bounds_drift() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        // Normal WDDM lag (2 ms): trust timestamp-propagated estimate.
+        let done = now + ms(10);
+        let est = done - ms(2);
+        assert_eq!(resolve_before_end(Some(done), Some(est)), Some(est));
+        // Estimate ahead of CPU observation is clamped to `done`.
+        assert_eq!(
+            resolve_before_end(Some(done), Some(done + ms(1))),
+            Some(done)
+        );
+        // Drift further than MAX_TIMELINE_NOTIFY_LAG is bounded at `done - MAX_TIMELINE_NOTIFY_LAG`.
+        assert_eq!(
+            resolve_before_end(Some(done), Some(done - ms(6))),
+            Some(done - MAX_TIMELINE_NOTIFY_LAG)
+        );
+        // Without timestamps, falls back to `done`; without `done`, uses `est`.
+        assert_eq!(resolve_before_end(Some(done), None), Some(done));
+        assert_eq!(resolve_before_end(None, Some(est)), Some(est));
+        assert_eq!(resolve_before_end(None, None), None);
     }
 
     #[test]

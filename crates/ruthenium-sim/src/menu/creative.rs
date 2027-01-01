@@ -96,15 +96,20 @@ impl Trees {
             })
             .collect();
         let keys: Vec<&str> = items.iter().map(|i| item_key(i.stack.item)).collect();
-        let tag_lists: Vec<Vec<&str>> = items
-            .iter()
-            .map(|i| item_tags.tags_of(i.stack.item))
-            .collect();
-        Trees {
-            items: items.iter().map(|i| i.stack.clone()).collect(),
-            names: search::FullTextTree::new(&names, keys.iter().map(|k| vec![*k])),
-            tags: search::IdTree::new(tag_lists),
-        }
+        let tags = item_tags.by_item();
+        let tag_lists = items.iter().map(|i| {
+            let tags = usize::try_from(i.stack.item).ok().and_then(|i| tags.get(i));
+            tags.cloned().unwrap_or_default()
+        });
+        std::thread::scope(|s| {
+            // The two trees at once: they take about as long.
+            let tags = s.spawn(|| search::IdTree::new(tag_lists));
+            Trees {
+                items: items.iter().map(|i| i.stack.clone()).collect(),
+                names: search::FullTextTree::new(&names, keys.iter().map(|k| vec![*k])),
+                tags: tags.join().expect("the tag tree's thread"),
+            }
+        })
     }
 }
 

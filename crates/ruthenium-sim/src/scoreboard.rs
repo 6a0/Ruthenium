@@ -129,6 +129,27 @@ impl Sidebar {
     pub fn is_number(&self, i: usize) -> bool {
         i < 16 && self.numbers >> i & 1 != 0
     }
+
+    /// Keeps the texts of `old` that are the same, whichever line they are on now (see
+    /// [`keep`]).
+    pub(crate) fn keep_texts(&mut self, old: &Sidebar) {
+        keep(&mut self.title, [&old.title]);
+        for (name, value) in &mut self.lines {
+            keep(name, old.lines.iter().map(|(n, _)| n));
+            keep(value, old.lines.iter().map(|(_, v)| v));
+        }
+    }
+}
+
+/// Puts the one of `old` that equals `new` in its place, if one does: what was made of a
+/// text or a skin is found again by its `Arc`.
+pub(crate) fn keep<'a, T: PartialEq + 'a>(
+    new: &mut Arc<T>,
+    old: impl IntoIterator<Item = &'a Arc<T>>,
+) {
+    if let Some(old) = old.into_iter().find(|o| ***o == **new) {
+        new.clone_from(old);
+    }
 }
 
 /// `String.CASE_INSENSITIVE_ORDER`.

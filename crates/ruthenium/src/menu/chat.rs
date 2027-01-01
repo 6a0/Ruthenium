@@ -298,7 +298,7 @@ pub struct ChatScreen {
     suggest: CommandSuggestions,
     ghost: Option<String>,
     suggest_ready: bool,
-    list_rect: Option<ListRect>,
+    pub(super) list_rect: Option<ListRect>,
     hovered: Option<(i32, i32)>,
     /// The chat and the edit box as the HUD last drew them, for the pointer; the last
     /// click the screen took (for a double click), and whether the edit box is dragged.
@@ -406,9 +406,14 @@ impl ChatScreen {
         self.suggest_ready = false;
     }
 
+    /// Whether the suggestions are set up ([`ChatScreen::suggest_init`]).
+    pub fn suggest_is_ready(&self) -> bool {
+        self.suggest_ready
+    }
+
     /// `init`'s part: suggestions not allowed until the text is edited, and the command
     /// as it is worked out (`updateCommandInfo`).
-    fn suggest_init(&mut self, ctx: &mut Ctx<'_>) {
+    pub fn suggest_init(&mut self, ctx: &mut Ctx<'_>) {
         if std::mem::replace(&mut self.suggest_ready, true) {
             return;
         }
@@ -426,21 +431,12 @@ impl ChatScreen {
         }
     }
 
-    /// The frame's part: the suggestions set up (as `init` would have), the list where
-    /// the HUD last drew it, and the line under a pointer that moved selected.
-    pub fn suggest_frame(
-        &mut self,
-        rect: Option<[i32; 4]>,
-        pointer: Option<(i32, i32)>,
-        ctx: &mut Ctx<'_>,
-    ) {
-        self.suggest_init(ctx);
-        self.list_rect = rect.map(|[x, y, width, height]| ListRect {
-            x,
-            y,
-            width,
-            height,
-        });
+    /// The frame's part, once they are set up: the line under a pointer that moved
+    /// selected.
+    pub fn suggest_frame(&mut self, pointer: Option<(i32, i32)>) {
+        if !self.suggest_ready {
+            return;
+        }
         let rect = self.list_rect;
         let (s, mut e) = self.edit_parts();
         let over = pointer.is_some_and(|p| s.hover(p, rect, &mut e));
@@ -732,6 +728,12 @@ impl ChatScreen {
     /// up one more while it is up). Taken in once.
     pub fn shown(&mut self, mut shown: ChatShown) {
         self.lines = shown.lines;
+        self.list_rect = shown.suggest_list.map(|[x, y, width, height]| ListRect {
+            x,
+            y,
+            width,
+            height,
+        });
         self.hits = std::mem::take(&mut shown.hits);
         self.edit = std::mem::take(&mut shown.edit);
         let same = match (&self.newest, &shown.newest) {
@@ -1379,7 +1381,7 @@ mod tests {
         s.input(Instant::now())
             .suggest
             .list
-            .map_or(Vec::new(), |l| l.texts)
+            .map_or(Vec::new(), |l| l.texts.to_vec())
     }
 
     #[test]
@@ -1389,7 +1391,7 @@ mod tests {
         let mut w = Suggest::new();
         let mut s = ChatScreen::new("/", &h);
         // Opened with a slash: nothing until something is typed.
-        s.suggest_frame(None, None, &mut w.ctx());
+        s.suggest_init(&mut w.ctx());
         assert!(listed(&s).is_empty());
         s.type_text("t", Some(&mut w.ctx()));
         assert_eq!(listed(&s), ["time", "tp"]);
@@ -1420,7 +1422,7 @@ mod tests {
         let clip = Clip::default();
         let mut w = Suggest::new();
         let mut s = ChatScreen::new("", &h);
-        s.suggest_frame(None, None, &mut w.ctx());
+        s.suggest_init(&mut w.ctx());
         s.type_text("/t", Some(&mut w.ctx()));
         let key = |s: &mut ChatScreen, w: &mut Suggest, code| {
             s.key(code, false, false, &h, &clip, Some(&mut w.ctx()))
@@ -1457,18 +1459,23 @@ mod tests {
         let h = ChatHistory::default();
         let mut w = Suggest::new();
         let mut s = ChatScreen::new("/time set ", &h);
-        s.suggest_frame(None, None, &mut w.ctx());
-        s.shown(ChatShown {
-            lines: 60,
-            ..ChatShown::default()
-        });
+        // (Before the server has sent its commands, nothing is under the pointer.)
+        s.suggest_frame(Some((65, 210)));
+        assert!(!s.suggest_is_ready() && s.hovered.is_none());
+        s.suggest_init(&mut w.ctx());
+        assert!(s.suggest_is_ready());
         s.type_text("1", Some(&mut w.ctx()));
         // (The units, from after the number.)
         assert_eq!(listed(&s), ["d", "s", "t"]);
-        let rect = Some([60, 192, 13, 36]);
+        s.shown(ChatShown {
+            lines: 60,
+            suggest_list: Some([60, 192, 13, 36]),
+            ..ChatShown::default()
+        });
         // The pointer moves over the second line: selected, its tooltip none.
-        s.suggest_frame(rect, Some((65, 210)), &mut w.ctx());
+        s.suggest_frame(Some((65, 210)));
         assert_eq!(s.input(Instant::now()).suggest.list.unwrap().current, 1);
+        assert_eq!(s.hovered, Some((65, 210)));
         // The wheel over the list is the list's (nothing to scroll), not the chat's.
         s.wheel(1.0, false, Some((65, 210)));
         assert_eq!(s.input(Instant::now()).scroll, 0);
@@ -1486,7 +1493,7 @@ mod tests {
         let clip = Clip::default();
         let mut w = Suggest::new();
         let mut s = ChatScreen::new("", &h);
-        s.suggest_frame(None, None, &mut w.ctx());
+        s.suggest_init(&mut w.ctx());
         s.type_text("hi st", Some(&mut w.ctx()));
         assert!(listed(&s).is_empty());
         s.key(SCANCODE_TAB, false, false, &h, &clip, Some(&mut w.ctx()));

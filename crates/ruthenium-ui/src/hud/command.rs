@@ -684,7 +684,7 @@ pub fn suggest_draw(
     if let Some(l) = suggest.list() {
         return SuggestDraw {
             list: Some(SuggestListDraw {
-                texts: l.list.iter().map(|s| s.text.clone()).collect(),
+                texts: l.texts.clone(),
                 offset: l.offset,
                 current: l.current,
                 range_start: byte_at(value, l.range_start),

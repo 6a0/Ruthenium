@@ -1,7 +1,10 @@
 #version 460
 // Ruthenium: the menu background: a vertical gradient, a soft procedural nebula, and a
-// tiled starfield texture (baked at start-up) added on top, one texel per pixel. The
-// menus draw it once into their backdrop image, so the nebula's cost is not per frame.
+// tiled starfield texture (baked at start-up) added on top, one texel per pixel. It is
+// drawn once into the backdrop image, so the nebula's cost is not per frame; and as the
+// nebula is thirty octaves of noise a pixel (45 ms of a UHD 770 at 2560x1600), it is made
+// at a quarter of the size first (mode 1) and scaled up into the image (mode 2). Mode 0
+// draws all of it at once.
 
 #include "push.glsl"
 #include "textures.glsl"
@@ -13,6 +16,8 @@ layout(push_constant) uniform Push {
     vec4 top;
     vec4 bottom;
     uint stars;
+    uint nebula; // mode 2: the texture mode 1 drew
+    uint mode;
 } pc;
 
 // An integer hash of a lattice point, 0..1 (exact for any coordinates, unlike float
@@ -48,8 +53,7 @@ float fbm(vec2 p) {
     return v;
 }
 
-void main() {
-    vec4 sky = mix(pc.top, pc.bottom, v_uv.y);
+vec3 nebula() {
     // Resolution-independent coordinates: the height is 1.
     float aspect = abs(dFdy(v_uv.y)) / max(abs(dFdx(v_uv.x)), 1e-6);
     vec2 p = vec2(v_uv.x * aspect, v_uv.y) * 2.2;
@@ -67,7 +71,18 @@ void main() {
     vec3 neb = mix(blue, violet, smoothstep(0.3, 0.7, warp.x)) * body;
     neb += rose * smoothstep(0.55, 0.9, dust) * glow * 0.6;
     // Dark lanes cut through the cloud.
-    neb *= 0.55 + 0.45 * smoothstep(0.25, 0.6, dust);
+    return neb * (0.55 + 0.45 * smoothstep(0.25, 0.6, dust));
+}
+
+void main() {
+    if (pc.mode == 1u) {
+        o_color = vec4(nebula(), 1.0);
+        return;
+    }
+    vec4 sky = mix(pc.top, pc.bottom, v_uv.y);
+    vec3 neb = pc.mode == 2u
+        ? textureLod(sampler2D(u_textures[pc.nebula], u_samplers[SAMPLER_LINEAR_CLAMP]), v_uv, 0.0).rgb
+        : nebula();
 
     vec2 uv = gl_FragCoord.xy / vec2(texture_size_uniform(pc.stars));
     // Stars are stored premultiplied by their brightness: add them.

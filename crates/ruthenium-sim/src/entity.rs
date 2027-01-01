@@ -2430,6 +2430,9 @@ pub struct Entities {
     dragons: Vec<i32>,
     /// What lightning bolts sounded and flashed in their ticks, for the level to take.
     bolt_events: Vec<lightning::BoltEvent>,
+    /// The other players' ids, once an experience orb of this tick has looked for them
+    /// (none comes or goes while the entities tick).
+    orb_players: Option<Vec<i32>>,
 }
 
 /// One thing `Level.getEntities` finds: an entity, or one of an ender dragon's parts.
@@ -3727,6 +3730,7 @@ impl Entities {
         // The list as it was when the iteration began (`EntityTickList` copies it if
         // it changes meanwhile).
         let order = self.ticking.clone();
+        self.orb_players = None;
         self.game_time = cx.game_time;
         self.local_holding = player.holding();
         let speed = if cx.tick_rate > 20.0 {
@@ -4470,12 +4474,12 @@ impl Entities {
                         eye_height: player.dimensions().eye_height,
                     });
                 }
-                for other in self.entities.values() {
-                    if other.info.player
-                        && !other.removed
-                        && other.health > 0.0
-                        && !other.is_spectator(cx.players)
-                    {
+                let ids = self.orb_players.get_or_insert_with(|| {
+                    let players = self.entities.values().filter(|e| e.info.player);
+                    players.map(|e| e.id).collect()
+                });
+                for other in ids.iter().filter_map(|id| self.entities.get(id)) {
+                    if !other.removed && other.health > 0.0 && !other.is_spectator(cx.players) {
                         out.push(crate::vehicle::OrbTarget {
                             id: other.id,
                             position: other.position,

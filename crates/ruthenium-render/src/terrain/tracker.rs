@@ -33,10 +33,10 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
+use ruthenium_sim::hash::GridMap;
 use ruthenium_sim::scene::{Around, Neighbourhood, Scene, SectionKey, Stamp, WHOLE_COLUMN, dirty};
 use ruthenium_sim::world::{BlockPlane, Column};
 
@@ -44,33 +44,8 @@ use super::camera::View;
 use super::table::BlockTable;
 use super::visibility::{Connectivity, Delta, Event};
 
-/// Fast non-cryptographic hasher for integer section keys (replaces SipHash on hot
-/// per-section lookups during `sync`, `reach`, and `next_job`).
-#[derive(Default)]
-struct SectionHasher(u64);
-
-impl Hasher for SectionHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.rotate_left(5) ^ u64::from(b);
-            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-
-    #[inline]
-    fn write_i32(&mut self, i: i32) {
-        self.0 = self.0.rotate_left(5) ^ (i as u32 as u64);
-        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-type SectionMap<V> = HashMap<SectionKey, V, BuildHasherDefault<SectionHasher>>;
+/// By section: looked up for each of them in `sync`, `reach` and `next_job`.
+type SectionMap<V> = GridMap<SectionKey, V>;
 
 /// A section the tracker knows. Kept small: every pass over the sections reads these.
 #[derive(Debug, Default)]
@@ -2197,6 +2172,7 @@ mod tests {
                 biome_blend: 2,
                 cutout_leaves: true,
                 greedy_merge: false,
+                group_diagonals: false,
             };
             let mut done = Vec::new();
             while let Some(job) = self.t.next_job(&world.scene, self.camera) {
@@ -2341,6 +2317,7 @@ mod tests {
                 biome_blend: 2,
                 cutout_leaves: true,
                 greedy_merge: false,
+                group_diagonals: false,
             },
             &BiomeTints::default(),
         );
@@ -2396,6 +2373,7 @@ mod tests {
                     biome_blend: 2,
                     cutout_leaves: true,
                     greedy_merge: false,
+                    group_diagonals: false,
                 },
                 &BiomeTints::default(),
             )

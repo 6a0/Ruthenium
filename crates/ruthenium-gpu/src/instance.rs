@@ -41,7 +41,7 @@ pub struct InstanceDesc<'a> {
 /// A Vulkan instance with the surface extension loaded.
 pub struct Instance {
     /// Holds the loader's function table that `raw` was created through.
-    _entry: ash::Entry,
+    entry: ash::Entry,
     pub(crate) raw: ash::Instance,
     pub(crate) surface_fn: ash::khr::surface::Instance,
     pub(crate) surface_caps2_fn: Option<ash::khr::get_surface_capabilities2::Instance>,
@@ -64,6 +64,14 @@ impl std::fmt::Debug for Instance {
 }
 
 impl Instance {
+    /// Whether `pd`, which has `VK_KHR_calibrated_timestamps`, lets its own clock be read.
+    pub(crate) fn device_clock_readable(&self, pd: vk::PhysicalDevice) -> bool {
+        let f = ash::khr::calibrated_timestamps::Instance::load(&self.entry, &self.raw);
+        // SAFETY: `pd` comes from this instance and supports the extension.
+        unsafe { f.get_physical_device_calibrateable_time_domains(pd) }
+            .is_ok_and(|domains| domains.contains(&vk::TimeDomainKHR::DEVICE))
+    }
+
     pub fn new(desc: &InstanceDesc<'_>) -> Result<Instance, Error> {
         // SAFETY: the function pointer comes from a loaded Vulkan loader (InstanceDesc contract).
         let entry = unsafe {
@@ -231,7 +239,7 @@ impl Instance {
         let surface_caps2_fn = surface_caps2
             .then(|| ash::khr::get_surface_capabilities2::Instance::load(&entry, &raw));
         Ok(Instance {
-            _entry: entry,
+            entry,
             raw,
             surface_fn,
             surface_caps2_fn,

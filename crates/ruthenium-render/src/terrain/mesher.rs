@@ -75,6 +75,10 @@ pub struct MeshOptions {
     /// Greedily merge coplanar uniform-light axis-aligned solid faces and flat still-water
     /// surfaces into larger `W × H` rectangles drawn by `TERRAIN_MERGED` pipelines.
     pub greedy_merge: bool,
+    /// Cutout quads that face a diagonal (crossed plants) are grouped by it, so that those
+    /// the camera is behind can be left out: worth the draws where a frame waits for the
+    /// GPU's vertices.
+    pub group_diagonals: bool,
 }
 
 /// One section's mesh.
@@ -847,6 +851,16 @@ impl Mesher {
             &mut planes,
         );
         out.facings.planes = facing::planes_in_blocks(&planes);
+        if options.group_diagonals {
+            const QUAD: usize = 4 * crate::terrain_vertex::VERTEX_BYTES;
+            let [up, east, south, slanted, ..] = out.facings.cutout.map(|n| n as usize * QUAD);
+            let from = up + east + south;
+            (out.facings.diagonals, out.facings.diagonal_planes) = facing::group_diagonals(
+                &mut cutout[from..from + slanted],
+                &mut self.grouping,
+                &mut self.grouping_slots,
+            );
+        }
         out.translucent_quads = out.centres.len() as u32;
         out.vertices.extend_from_slice(&cutout);
         out.vertices.extend_from_slice(&translucent);
@@ -879,6 +893,7 @@ mod tests {
         biome_blend: 2,
         cutout_leaves: true,
         greedy_merge: false,
+        group_diagonals: false,
     };
 
     fn mesh(world: &mut World, section: [i32; 3]) -> SectionMesh {
@@ -1854,6 +1869,86 @@ mod tests {
             ..OPTIONS
         };
         assert_ne!(mesher.mesh(&n, &nether, &BiomeTints::default()), first);
+    }
+
+    #[test]
+    fn a_field_of_grass_is_drawn_without_the_quads_seen_from_behind() {
+        const QUAD: usize = 4 * VERTEX_BYTES;
+        let mut world = World::new(&[(0, 0)]);
+        for z in 0..16 {
+            for x in 0..16 {
+                world.set(x, 0, z, testing::grass());
+            }
+        }
+        let n = world.pin([0, 0, 0]);
+        let mut mesher = Mesher::new(testing::table());
+        let grouped = MeshOptions {
+            group_diagonals: true,
+            ..OPTIONS
+        };
+        let plain = mesher.mesh(&n, &OPTIONS, &BiomeTints::default());
+        let m = mesher.mesh(&n, &grouped, &BiomeTints::default());
+        assert_eq!(plain.facings.diagonals, [0; 4]);
+        assert_eq!(m.facings.diagonals, [256; 4]);
+        assert_eq!(m.facings.cutout, plain.facings.cutout);
+        // The same quads in another order.
+        let sorted = |m: &SectionMesh| {
+            let mut all = m.vertices.as_chunks::<QUAD>().0.to_vec();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(sorted(&m), sorted(&plain));
+
+        // Sections like it all round a camera at a player's height.
+        let runs = |m: &SectionMesh, eye: [f32; 3]| {
+            let f = &m.facings;
+            facing::runs_with_diagonals(
+                &f.cutout,
+                &f.diagonals,
+                facing::shown(&f.planes, eye),
+                facing::diagonals_shown(&f.diagonal_planes, eye),
+                facing::DRAWN_THROUGH_IGPU,
+            )
+        };
+        let ([mut all, mut quads], mut sections, mut draws) = ([0, 0], 0, 0);
+        for z in -8..=8 {
+            for x in -8..=8 {
+                let eye = [8.3 - (x * 16) as f32, 1.62, 4.7 - (z * 16) as f32];
+                assert_eq!(runs(&plain, eye).collect::<Vec<_>>(), [(0, 1024)]);
+                sections += 1;
+                draws += runs(&m, eye).len();
+                all += 1024;
+                quads += runs(&m, eye).map(|run| run.1).sum::<u32>();
+            }
+        }
+        assert!(quads * 100 < all * 60, "{quads} of {all} quads drawn");
+        assert!(draws * 2 < sections * 3, "{draws} draws for {sections}");
+    }
+
+    #[test]
+    fn grouping_plants_by_diagonal_moves_no_other_cutout_quad() {
+        const QUAD: usize = 4 * VERTEX_BYTES;
+        let mut world = World::new(&[(0, 0)]);
+        world.set(2, 3, 4, testing::glass());
+        world.set(5, 3, 9, testing::grass());
+        world.set(12, 3, 6, testing::grass());
+        let n = world.pin([0, 0, 0]);
+        let mut mesher = Mesher::new(testing::table());
+        let grouped = MeshOptions {
+            group_diagonals: true,
+            ..OPTIONS
+        };
+        let plain = mesher.mesh(&n, &OPTIONS, &BiomeTints::default());
+        let m = mesher.mesh(&n, &grouped, &BiomeTints::default());
+        assert_eq!(m.facings.cutout, [1, 1, 1, 8, 1, 1, 1]);
+        assert_eq!(m.facings.diagonals, [2; 4]);
+        let (plain, m) = (
+            plain.vertices.as_chunks::<QUAD>().0,
+            m.vertices.as_chunks::<QUAD>().0,
+        );
+        // The glass's faces before the plants, and those after.
+        assert_eq!(m[..3], plain[..3]);
+        assert_eq!(m[11..], plain[11..]);
     }
 
     #[test]

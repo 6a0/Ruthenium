@@ -1585,6 +1585,37 @@ mod tests {
         assert_ne!(s.revision(), rev);
     }
 
+    /// What is kept with a skin in it (the player list's faces) wants the skin no more: up
+    /// to the cap it stays all the same, and past it the revision says that it went.
+    #[test]
+    fn a_settled_skin_goes_only_past_the_cap_and_says_so() {
+        let mut s = skins();
+        let mut t = Slots::new(8);
+        find(&mut s, 1, picture(64, 64), None);
+        assert!(!s.look_by(&source(1), |_| true).unwrap().1, "on its way");
+        for _ in 0..2 {
+            frame(&mut s, &mut t, &[1]);
+        }
+        let (look, settled) = s.look_by(&source(1), |_| true).unwrap();
+        assert!(settled && look.body != TextureId::MISSING);
+        let rev = s.revision();
+        s.begin();
+        for id in 2..=KEPT as u128 {
+            s.look_by(&source(id), |_| true);
+        }
+        for _ in 0..2 * UNWANTED {
+            frame(&mut s, &mut t, &[]);
+        }
+        assert!(s.is_under_cap());
+        assert_eq!(s.revision(), rev);
+        // One more than there may be: what is kept has to want its skins again.
+        s.look_by(&source(KEPT as u128 + 1), |_| true);
+        assert!(!s.is_under_cap());
+        frame(&mut s, &mut t, &[]);
+        assert!(!s.entries.contains_key(&Wanted(source(1))));
+        assert_ne!(s.revision(), rev);
+    }
+
     /// A skin with a cape for which there is one cell: the skin takes it and stays, and
     /// the cape follows once there is room.
     #[test]

@@ -2505,6 +2505,8 @@ dependencies = [
  "ash",
  "profiling",
  "tracy-client",
+ "windows",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

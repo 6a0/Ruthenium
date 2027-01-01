@@ -203,20 +203,25 @@ pub struct MapData {
     pub colours: Box<[u8]>,
     /// In the order the server listed them (`"icon-" + i` in a linked map).
     pub decorations: Vec<Decoration>,
-    /// Which change of colours this is: a picture of the map made from another number is
-    /// out of date (`MapTextureManager`'s `requiresUpload`). Unique in the process.
+    /// Which change of the map this is, of its colours or its decorations. Unique in the
+    /// process.
     pub version: u64,
+    /// The `version` its colours are from: a picture of the map made from another number is
+    /// out of date (`MapTextureManager`'s `requiresUpload`).
+    pub colours_version: u64,
 }
 
 impl MapData {
     /// `MapItemSavedData.createForClient`: no colours (all 0), no decorations.
     pub fn for_client(scale: i8, locked: bool) -> MapData {
+        let version = VERSIONS.fetch_add(1, Ordering::Relaxed);
         MapData {
             scale,
             locked,
             colours: vec![0; MAP_SIZE * MAP_SIZE].into_boxed_slice(),
             decorations: Vec::new(),
-            version: VERSIONS.fetch_add(1, Ordering::Relaxed),
+            version,
+            colours_version: version,
         }
     }
 
@@ -254,7 +259,11 @@ impl MapData {
                 })
                 .collect();
         }
+        self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
         if let Some(patch) = &p.patch {
+            // (`MapTextureManager.update` uploads the picture again for every packet; it is
+            // the same one until its colours change.)
+            self.colours_version = self.version;
             let (sx, sy) = (usize::from(patch.start_x), usize::from(patch.start_y));
             let w = usize::from(patch.width);
             for y in 0..usize::from(patch.height) {
@@ -263,23 +272,23 @@ impl MapData {
                 }
             }
         }
-        // (`MapTextureManager.update`: every packet uploads the picture again.)
-        self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     /// The map's picture, 128 by 128, as bytes of red, green, blue and alpha, rows first
     /// (`MapInstance.updateTextureIfNeeded`).
     pub fn rgba(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.colours.len() * 4);
-        for &c in self.colours.iter() {
-            let argb = colour(c);
-            out.extend_from_slice(&[
-                (argb >> 16) as u8,
-                (argb >> 8) as u8,
-                argb as u8,
-                (argb >> 24) as u8,
-            ]);
+        // Every packed colour's bytes: a wall of maps is some hundred thousand pixels.
+        static BYTES: std::sync::LazyLock<[[u8; 4]; 256]> = std::sync::LazyLock::new(|| {
+            std::array::from_fn(|c| {
+                let [a, r, g, b] = colour(c as u8).to_be_bytes();
+                [r, g, b, a]
+            })
+        });
+        let bytes = &*BYTES;
+        let mut out = vec![0; self.colours.len() * 4];
+        for (pixel, &c) in out.as_chunks_mut::<4>().0.iter_mut().zip(&self.colours) {
+            *pixel = bytes[usize::from(c)];
         }
         out
     }
@@ -833,5 +842,46 @@ mod tests {
         let rgba = data.rgba();
         assert_eq!(rgba.len(), 128 * 128 * 4);
         assert_eq!(&rgba[0..8], &[0, 0, 0, 0, 0x40, 0x40, 0xFF, 0xFF]);
+        for c in 0..=255 {
+            data.colours[usize::from(c)] = c;
+        }
+        for (pixel, argb) in data.rgba().chunks(4).zip(VANILLA) {
+            let [a, r, g, b] = argb.to_be_bytes();
+            assert_eq!(pixel, [r, g, b, a]);
+        }
+    }
+
+    /// A packet that only moves a mark leaves the map's picture as it is; one with colours
+    /// makes it another.
+    #[test]
+    fn only_a_patch_changes_the_colours_version() {
+        let mut maps = Maps::default();
+        maps.handle(&packet(1, 0, false)).unwrap();
+        let made = maps.get(1).unwrap().clone();
+        maps.handle(&MapItemData {
+            decorations: Some(Vec::new()),
+            ..packet(1, 0, false)
+        })
+        .unwrap();
+        let marked = maps.get(1).unwrap().clone();
+        assert_ne!(marked.version, made.version);
+        assert_eq!(marked.colours_version, made.colours_version);
+        maps.handle(&MapItemData {
+            patch: Some(MapPatch {
+                start_x: 5,
+                start_y: 6,
+                width: 1,
+                height: 1,
+                colours: vec![7],
+            }),
+            ..packet(1, 0, false)
+        })
+        .unwrap();
+        let painted = maps.get(1).unwrap();
+        assert_ne!(painted.version, marked.version);
+        assert_ne!(painted.colours_version, marked.colours_version);
+        // Another map's never has the same number.
+        let other = MapData::for_client(0, false);
+        assert_ne!(other.colours_version, painted.colours_version);
     }
 }

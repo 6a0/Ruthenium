@@ -84,7 +84,7 @@ const NEVER: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
 /// The memory types in `type_bits` that suit `usage`, best first: types with every
 /// preferred flag before others, then fewer unwanted flags, then the driver's order.
 /// Returns the indices and how many there are.
-fn ranked_types(
+pub(crate) fn ranked_types(
     props: &vk::PhysicalDeviceMemoryProperties,
     type_bits: u32,
     usage: MemoryUse,

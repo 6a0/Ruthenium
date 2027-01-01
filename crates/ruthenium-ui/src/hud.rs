@@ -66,7 +66,9 @@ pub use self::parts::{
 };
 pub use self::saturation::{SaturationRim, SaturationStyle, saturation_flashes};
 use self::text::Words;
-pub use self::text::{HudFace, HudMemory, HudText, TextLine, overlay_holds, title_holds};
+pub use self::text::{
+    HudFace, HudMemory, HudText, TextLine, boss_width, overlay_holds, title_holds,
+};
 use crate::draw::{DrawList, SpriteInfo, Sprites};
 
 const WHITE: u32 = 0xFFFF_FFFF;
@@ -708,7 +710,7 @@ pub struct SuggestDraw {
 /// tooltip at the pointer when the pointer is over a line.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SuggestListDraw {
-    pub texts: Vec<String>,
+    pub texts: Arc<[String]>,
     pub offset: usize,
     pub current: usize,
     pub range_start: usize,

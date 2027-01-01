@@ -61,8 +61,25 @@ fn statm_resident(statm: &str) -> Option<u64> {
 /// details call it), through kernel32's `K32GetProcessMemoryInfo`.
 #[cfg(windows)]
 fn resident() -> Option<u64> {
-    /// `PROCESS_MEMORY_COUNTERS`: `cb` and `PageFaultCount`, then eight sizes, the
-    /// second of them `WorkingSetSize`.
+    counters().map(|c| c.working_set)
+}
+
+/// What Windows counts of a process's memory, in bytes.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub struct WindowsMemory {
+    pub working_set: u64,
+    pub peak_working_set: u64,
+    /// What the process asked for and the system has to have room for, in RAM or not:
+    /// without the shared pages (the game's jar, libraries) that the working set counts.
+    pub committed: u64,
+}
+
+/// `resident_bytes` with the peak and the commit charge, for the benchmarks.
+#[cfg(windows)]
+pub fn counters() -> Option<WindowsMemory> {
+    /// `PROCESS_MEMORY_COUNTERS`: `cb` and `PageFaultCount`, then eight sizes, first
+    /// `PeakWorkingSetSize` and `WorkingSetSize`, seventh `PagefileUsage`.
     #[repr(C)]
     struct Counters {
         head: [u32; 2],
@@ -84,7 +101,11 @@ fn resident() -> Option<u64> {
     };
     // SAFETY: the pseudo handle of this process; the counters are as large as `cb` says.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
-    (ok != 0 && counters.head[0] == size).then(|| counters.sizes[1] as u64)
+    (ok != 0 && counters.head[0] == size).then(|| WindowsMemory {
+        working_set: counters.sizes[1] as u64,
+        peak_working_set: counters.sizes[0] as u64,
+        committed: counters.sizes[6] as u64,
+    })
 }
 
 /// `mach_task_basic_info.resident_size` (`task_info` with `MACH_TASK_BASIC_INFO`).

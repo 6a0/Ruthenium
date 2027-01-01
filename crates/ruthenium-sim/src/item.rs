@@ -1405,16 +1405,17 @@ impl ItemTags {
         self.all.insert(tag.to_owned(), by_item);
     }
 
-    /// The tags an item is in (`Holder.tags`, in no particular order).
-    pub fn tags_of(&self, item: i32) -> Vec<&str> {
-        let Ok(i) = usize::try_from(item) else {
-            return Vec::new();
-        };
-        self.all
-            .iter()
-            .filter(|(_, by)| by.get(i).copied().unwrap_or(false))
-            .map(|(t, _)| t.as_str())
-            .collect()
+    /// The tags each item is in (`Holder.tags`, in no particular order), by item
+    /// registry id, up to the last item that is in one.
+    pub fn by_item(&self) -> Vec<Vec<&str>> {
+        let mut tags: Vec<Vec<&str>> = Vec::new();
+        for (tag, by_item) in &self.all {
+            tags.resize(tags.len().max(by_item.len()), Vec::new());
+            for (tags, _) in tags.iter_mut().zip(by_item).filter(|(_, is)| **is) {
+                tags.push(tag);
+            }
+        }
+        tags
     }
 
     /// Whether the server sent the tag `tag` (even with nothing in it).
@@ -2184,6 +2185,24 @@ pub(crate) fn full_identifier(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_items_tags_are_those_it_is_in() {
+        let mut t = ItemTags::new();
+        t.set("minecraft:b", ["minecraft:bow", "minecraft:shield"]);
+        t.set("minecraft:a", ["minecraft:shield"]);
+        t.set("minecraft:none", []);
+        let mut by_item = t.by_item();
+        let mut of = |i: Item| {
+            let mut tags = std::mem::take(&mut by_item[i as usize]);
+            tags.sort();
+            tags
+        };
+        assert_eq!(of(Item::Bow), ["minecraft:b"]);
+        assert_eq!(of(Item::Shield), ["minecraft:a", "minecraft:b"]);
+        assert!(by_item.iter().all(Vec::is_empty));
+        assert!(ItemTags::new().by_item().is_empty());
+    }
 
     fn items() -> Items {
         let class = |name: &str, classes: &[&str], flags: u8| ItemClassData {

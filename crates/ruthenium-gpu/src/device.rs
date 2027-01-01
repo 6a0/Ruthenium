@@ -352,9 +352,19 @@ pub struct DeviceCaps {
     /// The one the device was created with.
     pub swapchain_maintenance: SwapchainMaintenance,
     pub memory_budget: bool,
+    /// `VK_KHR_calibrated_timestamps`, for the device's own clock.
     pub calibrated_timestamps: bool,
     pub low_latency2: bool,
     pub anti_lag: bool,
+    /// Windows adapter LUID (`VkPhysicalDeviceIDProperties::deviceLUID`), used to match
+    /// the Vulkan device to the same DXGI adapter for Windows flip-model presentation.
+    pub device_luid: Option<[u8; vk::LUID_SIZE]>,
+    pub external_memory_win32: bool,
+    pub external_semaphore_win32: bool,
+    /// True on Windows when the device exposes a valid LUID, Win32 external memory and
+    /// semaphore extensions, importable `B8G8R8A8_UNORM` D3D11 textures, and importable
+    /// D3D12/D3D11 shared timeline fences.
+    pub win32_d3d11_interop: bool,
     /// Features beyond the baseline that the device was created with.
     pub optional: OptionalFeatures,
     /// `maxSamplerAnisotropy` (meaningful with [`OptionalFeatures::sampler_anisotropy`]).
@@ -374,10 +384,19 @@ pub struct Gpu {
     /// Loaded when `VK_EXT_present_timing` (and its `present_id2` + `calibrated_timestamps`
     /// dependencies) is enabled on the device.
     pub(crate) present_timing_fn: Option<ash::ext::present_timing::Device>,
+    /// Loaded when `VK_KHR_calibrated_timestamps` is enabled on the device: its own clock
+    /// can be read ([`crate::pace::GpuClock`]).
+    pub(crate) calibrated_fn: Option<ash::khr::calibrated_timestamps::Device>,
     /// Loaded when `VK_NV_low_latency2` is enabled on the device.
     pub(crate) low_latency2_fn: Option<ash::nv::low_latency2::Device>,
     /// Loaded when `VK_AMD_anti_lag` is enabled on the device.
     pub(crate) anti_lag_fn: Option<ash::amd::anti_lag::Device>,
+    /// Loaded on Windows when `VK_KHR_external_memory_win32` is enabled for D3D11 interop.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) external_memory_win32_fn: Option<ash::khr::external_memory_win32::Device>,
+    /// Loaded on Windows when `VK_KHR_external_semaphore_win32` is enabled for D3D11 interop.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) external_semaphore_win32_fn: Option<ash::khr::external_semaphore_win32::Device>,
     /// Present when the device is Vulkan 1.2; on 1.3 the core entry points are used.
     sync2_fn: Option<ash::khr::synchronization2::Device>,
     dynamic_rendering_fn: Option<ash::khr::dynamic_rendering::Device>,
@@ -792,10 +811,12 @@ impl Gpu {
         if chosen.caps.present_wait2 {
             chosen.extensions.push(ash::khr::present_wait2::NAME);
         }
-        if chosen.caps.present_timing {
+        if chosen.caps.calibrated_timestamps || chosen.caps.present_timing {
             chosen
                 .extensions
                 .push(ash::khr::calibrated_timestamps::NAME);
+        }
+        if chosen.caps.present_timing {
             chosen.extensions.push(ash::ext::present_timing::NAME);
         }
         if chosen.caps.low_latency2 {
@@ -803,6 +824,14 @@ impl Gpu {
         }
         if chosen.caps.anti_lag {
             chosen.extensions.push(ash::amd::anti_lag::NAME);
+        }
+        if chosen.caps.win32_d3d11_interop {
+            chosen
+                .extensions
+                .push(ash::khr::external_memory_win32::NAME);
+            chosen
+                .extensions
+                .push(ash::khr::external_semaphore_win32::NAME);
         }
         if let Some(p) = prefer
             && !chosen.caps.name.to_lowercase().contains(&p.to_lowercase())
@@ -841,6 +870,10 @@ impl Gpu {
             .caps
             .present_timing
             .then(|| ash::ext::present_timing::Device::load(&instance.raw, &device));
+        let calibrated_fn = c
+            .caps
+            .calibrated_timestamps
+            .then(|| ash::khr::calibrated_timestamps::Device::load(&instance.raw, &device));
         let low_latency2_fn = c
             .caps
             .low_latency2
@@ -849,6 +882,14 @@ impl Gpu {
             .caps
             .anti_lag
             .then(|| ash::amd::anti_lag::Device::load(&instance.raw, &device));
+        let external_memory_win32_fn = c
+            .caps
+            .win32_d3d11_interop
+            .then(|| ash::khr::external_memory_win32::Device::load(&instance.raw, &device));
+        let external_semaphore_win32_fn = c
+            .caps
+            .win32_d3d11_interop
+            .then(|| ash::khr::external_semaphore_win32::Device::load(&instance.raw, &device));
         let (sync2_fn, dynamic_rendering_fn) = if c.core13 {
             (None, None)
         } else {
@@ -869,8 +910,11 @@ impl Gpu {
             present_wait_fn,
             present_wait2_fn,
             present_timing_fn,
+            calibrated_fn,
             low_latency2_fn,
             anti_lag_fn,
+            external_memory_win32_fn,
+            external_semaphore_win32_fn,
             sync2_fn,
             dynamic_rendering_fn,
             physical: c.physical,
@@ -1145,12 +1189,15 @@ fn evaluate(
     let raw = &instance.raw;
     let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
     let mut indexing = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+    let mut id_props = vk::PhysicalDeviceIDProperties::default();
     let mut props2 = vk::PhysicalDeviceProperties2::default()
         .push(&mut driver_props)
-        .push(&mut indexing);
+        .push(&mut indexing)
+        .push(&mut id_props);
     // SAFETY: the instance is at least 1.2 (checked at creation); the chain is valid.
     unsafe { raw.get_physical_device_properties2(pd, &mut props2) };
     let props = props2.properties;
+    let device_luid = (id_props.device_luid_valid == vk::TRUE).then_some(id_props.device_luid);
     let name = props
         .device_name_as_c_str()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1329,6 +1376,13 @@ fn evaluate(
         unsafe { raw.get_physical_device_features2(pd, &mut f2) };
         al.anti_lag == vk::TRUE
     };
+    let external_memory_win32 = has(ash::khr::external_memory_win32::NAME);
+    let external_semaphore_win32 = has(ash::khr::external_semaphore_win32::NAME);
+    let win32_d3d11_interop = cfg!(windows)
+        && device_luid.is_some()
+        && external_memory_win32
+        && external_semaphore_win32
+        && supports_win32_d3d11_interop(raw, pd);
 
     let transfer_family = transfer_family(&families);
     // SAFETY: plain query.
@@ -1385,9 +1439,13 @@ fn evaluate(
         swapchain_maintenance: SwapchainMaintenance::None,
         memory_budget: has(ash::ext::memory_budget::NAME),
         calibrated_timestamps: has(ash::khr::calibrated_timestamps::NAME)
-            || has(ash::ext::calibrated_timestamps::NAME),
+            && instance.device_clock_readable(pd),
         low_latency2,
         anti_lag,
+        device_luid,
+        external_memory_win32,
+        external_semaphore_win32,
+        win32_d3d11_interop,
         optional: OptionalFeatures::of(&features),
         max_sampler_anisotropy: props.limits.max_sampler_anisotropy,
     };
@@ -1408,6 +1466,47 @@ fn evaluate(
 /// at Vulkan 1.2 there and shares its driver id with the one for newer GPUs).
 fn is_old_intel_mesa(driver: vk::DriverId, api_version: u32) -> bool {
     driver == vk::DriverId::INTEL_OPEN_SOURCE_MESA && api_version < vk::API_VERSION_1_3
+}
+
+/// Checks whether `pd` can import shared `ID3D11Texture2D` NT handles as optimal
+/// `B8G8R8A8_UNORM` colour attachments and shared `ID3D11Fence`/`ID3D12Fence` NT handles
+/// as timeline semaphores.
+fn supports_win32_d3d11_interop(raw: &ash::Instance, pd: vk::PhysicalDevice) -> bool {
+    let mut ext_img_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE);
+    let img_info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(vk::Format::B8G8R8A8_UNORM)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .push(&mut ext_img_info);
+    let mut ext_img_props = vk::ExternalImageFormatProperties::default();
+    let mut img_props = vk::ImageFormatProperties2::default().push(&mut ext_img_props);
+    // SAFETY: Vulkan 1.2 core query on a live physical device with valid chained structs.
+    let img_ok =
+        unsafe { raw.get_physical_device_image_format_properties2(pd, &img_info, &mut img_props) }
+            .is_ok()
+            && ext_img_props
+                .external_memory_properties
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE);
+    if !img_ok {
+        return false;
+    }
+
+    let mut sem_type =
+        vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+    let sem_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE)
+        .push(&mut sem_type);
+    let mut sem_props = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: Vulkan 1.2 core query on a live physical device with valid chained structs.
+    unsafe {
+        raw.get_physical_device_external_semaphore_properties(pd, &sem_info, &mut sem_props);
+    }
+    sem_props
+        .external_semaphore_features
+        .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
 }
 
 /// Whether the GPU shares system memory with the CPU: every memory heap is device-local

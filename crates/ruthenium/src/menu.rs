@@ -637,6 +637,8 @@ pub struct Menu {
     perspective: ruthenium_sim::perspective::CameraType,
     /// The route played once the session is in the world (`--route`).
     route: Option<RoutePlayer>,
+    /// Whether a screen was opened for the route ([`Self::dev_chat`]) and does not end it.
+    dev_screen: bool,
     /// The key bindings' rows and what the keyboard holds.
     keys: keys::KeysState,
     /// The messages sent, for the chat screen's Up and Down.
@@ -986,6 +988,7 @@ impl Menu {
             tooltip_details: true,
             perspective: ruthenium_sim::perspective::CameraType::FirstPerson,
             route: None,
+            dev_screen: false,
             keys,
             chat_history: ChatHistory::default(),
             chat_drafts: Drafts::default(),
@@ -1167,31 +1170,51 @@ impl Menu {
     /// The frame's part of the command suggestions: the server's answers matched with
     /// the question waiting (whatever screen is open), the chat screen's list where the
     /// HUD drew it and the pointer over it.
-    fn chat_suggest_frame(&mut self, list: Option<[i32; 4]>) {
+    fn chat_suggest_frame(&mut self) {
         let answers = self.suggest_answers();
         let pointer = self
             .gui_pointer()
             .map(|p| (p.x.floor() as i32, p.y.floor() as i32));
+        let Screen::Chat(chat) = &self.screen else {
+            return;
+        };
+        let list = chat.list_rect;
         if std::env::var_os("RUTHENIUM_SUGGEST_LOG").is_some() && list.is_some() {
             eprintln!(
                 "[suggest] list at {list:?}, pointer {pointer:?} ({:?})",
                 self.mouse
             );
         }
-        self.chat_suggest(|chat, ctx, _| {
-            let Some(ctx) = ctx else { return };
-            for a in answers {
-                let (start, length) = (a.start.max(0) as usize, a.length.max(0) as usize);
-                chat.suggest_answered(start, length, a.entries, ctx);
-            }
-            chat.suggest_frame(list, pointer, ctx);
-        });
+        // (Only then: what they read comes with a copy of every name listed.)
+        if !chat.suggest_is_ready() || !answers.is_empty() {
+            self.chat_suggest(|chat, ctx, _| {
+                let Some(ctx) = ctx else { return };
+                chat.suggest_init(ctx);
+                for a in answers {
+                    let (start, length) = (a.start.max(0) as usize, a.length.max(0) as usize);
+                    chat.suggest_answered(start, length, a.entries, ctx);
+                }
+            });
+        }
+        if let Screen::Chat(chat) = &mut self.screen {
+            chat.suggest_frame(pointer);
+        }
     }
 
-    /// Development (`--chat`): the chat opened and `text` typed into it, as typing does.
+    /// Development (`--chat`, `--route-screen`): the chat opened and `text` typed into it, as
+    /// typing does.
     pub fn dev_chat(&mut self, text: &str) {
+        self.dev_screen = true;
         self.open_chat(ChatMethod::Message);
         self.chat_suggest(|chat, ctx, _| chat.type_text(text, ctx));
+    }
+
+    /// Development (`--route-screen inventory`): the inventory's key, pressed in the world.
+    pub fn dev_inventory(&mut self) {
+        self.dev_screen = true;
+        if let Some(s) = &self.session {
+            s.inventory_key();
+        }
     }
 
     /// A key on the chat screen (down or repeated).
@@ -2078,7 +2101,7 @@ impl Menu {
         };
         if let Some(s) = &self.session {
             if let Some(r) = &mut self.route {
-                if r.running() && !in_world {
+                if r.running() && !in_world && !self.dev_screen {
                     r.fail("a screen opened over the world while the route played".into());
                 }
                 r.step(s, cached_view.as_deref(), terrain);
@@ -2562,6 +2585,7 @@ impl Menu {
     pub fn save_at_exit(&mut self) {
         self.mods_pickers_quit();
         self.save_settings();
+        self.playtime_finish();
     }
 
     /// Saves the settings and the HUD profile if they changed.
@@ -4503,11 +4527,12 @@ impl Menu {
         let now_playing = self.now_playing_frame(now);
         // The chat screen, as the HUD draws it: skip cloning/querying when chat is closed.
         if matches!(self.screen, Screen::Chat(_)) {
-            let shown = renderer.chat_shown();
-            self.chat_suggest_frame(shown.as_ref().and_then(|s| s.suggest_list));
-            if let (Screen::Chat(chat), Some(shown)) = (&mut self.screen, shown) {
+            if let (Screen::Chat(chat), Some(shown)) =
+                (&mut self.screen, renderer.take_chat_shown())
+            {
                 chat.shown(shown);
             }
+            self.chat_suggest_frame();
             self.chat_click_frame();
             if let Screen::Chat(chat) = &self.screen {
                 renderer.set_chat_input(Some(chat.input(now)));

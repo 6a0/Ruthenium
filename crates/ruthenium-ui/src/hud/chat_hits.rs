@@ -140,6 +140,18 @@ impl HitLine {
     /// The styles under the pointer, in the order `findElementUnderCursor` hands them out,
     /// drawn at `opacity`.
     fn under(&self, (px, py): (i32, i32), opacity: f32, mut found: impl FnMut(Style)) {
+        // Most lines have nothing level with the pointer, and end here. (Glyph by glyph:
+        // a pack's may be far taller than the line. The unit more is for what bold and
+        // the shadow add.)
+        let (lx, ly) = self.pose.local((px, py));
+        let level = |g: &Glyph| {
+            let (top, bottom) = g.picture.map_or((0.0, 9.0), |p| (p.top, p.bottom));
+            let y = ly - self.y as f32;
+            y >= top - 1.0 && y < bottom + g.shadow_offset.abs() + 1.0
+        };
+        if !self.chars.iter().any(|(g, _)| level(g)) {
+            return;
+        }
         let alpha = mth_floor(opacity * 255.0) as u32 & 0xFF;
         let text_alpha = alpha as f32 / 255.0;
         let has_shadow = |s: &Style| match s.shadow {
@@ -217,7 +229,6 @@ impl HitLine {
         if !(px >= bx && px < bx + bw && py >= by && py < by + bh) {
             return;
         }
-        let (lx, ly) = self.pose.local((px, py));
         for (r, style) in glyphs.iter().chain(&empty) {
             if lx >= r[0] && lx < r[2] && ly >= r[1] && ly < r[3] {
                 found(*style);

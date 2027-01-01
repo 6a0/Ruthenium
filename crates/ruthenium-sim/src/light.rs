@@ -24,11 +24,12 @@
 //! [\`LightPlane\`]s the level copies into its chunks, and the sections whose geometry
 //! has to be made again.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ruthenium_protocol::packets::play::{LIGHT_BYTES, LightData};
 
+use crate::hash::{GridMap, GridSet};
 use crate::shape::Shape;
 use crate::world::LightPlane;
 
@@ -385,6 +386,12 @@ impl Stack {
             && self.held.iter().all(|p| matches!(p, LightPlane::Absent))
             && self.waiting.iter().all(|p| matches!(p, LightPlane::Absent))
     }
+
+    /// Whether data waits for a section that holds light.
+    fn can_take(&self) -> bool {
+        let there = |p: &LightPlane| !matches!(p, LightPlane::Absent);
+        (self.held.iter().zip(&self.waiting)).any(|(h, w)| there(h) && there(w))
+    }
 }
 
 fn section_of(p: [i32; 3]) -> [i32; 3] {
@@ -400,7 +407,7 @@ fn step(p: [i32; 3], direction: usize) -> [i32; 3] {
 struct Scope<'a, B: BlockSource> {
     blocks: &'a B,
     table: &'a LightTable,
-    sources: &'a HashMap<(i32, i32), Box<SkySources>>,
+    sources: &'a GridMap<(i32, i32), Box<SkySources>>,
 }
 
 impl<B: BlockSource> Scope<'_, B> {
@@ -423,21 +430,25 @@ struct Layer {
     /// The section y of a stack's first light section, and how many it has.
     bottom: i32,
     count: usize,
-    stacks: HashMap<(i32, i32), Stack>,
+    stacks: GridMap<(i32, i32), Stack>,
     /// Sky light: the lowest section y that ever held light (it never rises).
     floor: i32,
     checks: Vec<[i32; 3]>,
-    queued: HashSet<[i32; 3]>,
+    queued: GridSet<[i32; 3]>,
     decreases: VecDeque<([i32; 3], Wave)>,
     increases: VecDeque<([i32; 3], Wave)>,
     /// Sections whose status fell to zero: they lose their layer when the run ends.
-    doomed: HashSet<[i32; 3]>,
+    doomed: GridSet<[i32; 3]>,
     /// Sections whose layer is another than at the end of the last run.
-    changed: HashSet<[i32; 3]>,
+    changed: GridSet<[i32; 3]>,
     /// Sections whose geometry has to be made again.
-    touched: HashSet<[i32; 3]>,
+    touched: GridSet<[i32; 3]>,
     /// Sections came or went, or data waits: there is something to settle.
     unsettled: bool,
+    /// The chunks where that may be: all whose sections, waiting data or light switch
+    /// changed since the last settling. No other can have data to put in place or a
+    /// stack to drop.
+    stirred: GridSet<(i32, i32)>,
 }
 
 impl Layer {
@@ -446,16 +457,17 @@ impl Layer {
             sky,
             bottom,
             count,
-            stacks: HashMap::new(),
+            stacks: GridMap::default(),
             floor: i32::MAX,
             checks: Vec::new(),
-            queued: HashSet::new(),
+            queued: GridSet::default(),
             decreases: VecDeque::new(),
             increases: VecDeque::new(),
-            doomed: HashSet::new(),
-            changed: HashSet::new(),
-            touched: HashSet::new(),
+            doomed: GridSet::default(),
+            changed: GridSet::default(),
+            touched: GridSet::default(),
             unsettled: false,
+            stirred: GridSet::default(),
         }
     }
 
@@ -465,7 +477,9 @@ impl Layer {
             .filter(|i| *i < self.count)
     }
 
+    /// A chunk's stack, to change what it holds or what waits for it.
     fn stack_mut(&mut self, x: i32, z: i32) -> &mut Stack {
+        self.stirred.insert((x, z));
         let count = self.count;
         self.stacks
             .entry((x, z))
@@ -487,11 +501,15 @@ impl Layer {
         self.stacks.get(&(x, z)).is_some_and(|s| s.lit)
     }
 
+    /// The stored level of a block, `None` where no light is held.
+    fn level(&self, p: [i32; 3]) -> Option<u8> {
+        self.plane(section_of(p))?
+            .get(p[0] & 15, p[1] & 15, p[2] & 15)
+    }
+
     /// The stored level of a block; 0 where no light is held.
     fn get(&self, p: [i32; 3]) -> u8 {
-        self.plane(section_of(p))
-            .and_then(|l| l.get(p[0] & 15, p[1] & 15, p[2] & 15))
-            .unwrap_or(0)
+        self.level(p).unwrap_or(0)
     }
 
     /// Stores a level, and notes the sections within one block for meshing.
@@ -638,6 +656,7 @@ impl Layer {
             None => {
                 if let Some(stack) = self.stacks.get_mut(&(s[0], s[2])) {
                     stack.waiting[i] = LightPlane::Absent;
+                    self.stirred.insert((s[0], s[2]));
                 }
             }
         }
@@ -651,6 +670,7 @@ impl Layer {
         if !on {
             if let Some(stack) = self.stacks.get_mut(&(x, z)) {
                 stack.lit = false;
+                self.stirred.insert((x, z));
             }
             return;
         }
@@ -874,10 +894,9 @@ impl Layer {
                 continue;
             }
             let to = step(from, direction);
-            if !self.holds(section_of(to)) {
+            let Some(has) = self.level(to).map(i32::from) else {
                 continue;
-            }
-            let has = i32::from(self.get(to));
+            };
             if level - 1 <= has {
                 continue;
             }
@@ -923,9 +942,6 @@ impl Layer {
                 continue;
             }
             let to = step(from, direction);
-            if !self.holds(section_of(to)) {
-                continue;
-            }
             let has = self.get(to);
             if has == 0 {
                 continue;
@@ -1041,7 +1057,10 @@ impl Layer {
             self.changed.insert(*s);
         }
         let bottom = self.bottom;
-        for (&(x, z), stack) in &mut self.stacks {
+        for (x, z) in self.stirred.drain() {
+            let Some(stack) = self.stacks.get_mut(&(x, z)) else {
+                continue;
+            };
             for i in 0..stack.held.len() {
                 if matches!(stack.waiting[i], LightPlane::Absent)
                     || matches!(stack.held[i], LightPlane::Absent)
@@ -1054,8 +1073,14 @@ impl Layer {
                     self.changed.insert([x, bottom + i as i32, z]);
                 }
             }
+            if stack.idle() {
+                self.stacks.remove(&(x, z));
+            }
         }
-        self.stacks.retain(|_, s| !s.idle());
+        debug_assert!(
+            self.stacks.values().all(|s| !s.idle() && !s.can_take()),
+            "a chunk that isn't in `stirred` had something to settle"
+        );
     }
 
     /// A chunk's highest layer went: the next one down is the highest now
@@ -1094,7 +1119,7 @@ pub struct LightEngine {
     block: Layer,
     sky: Option<Layer>,
     /// The loaded chunks' sky sources, where something has computed them.
-    sources: HashMap<(i32, i32), Box<SkySources>>,
+    sources: GridMap<(i32, i32), Box<SkySources>>,
 }
 
 impl LightEngine {
@@ -1107,7 +1132,7 @@ impl LightEngine {
             count,
             block: Layer::new(false, bottom, count),
             sky: has_skylight.then(|| Layer::new(true, bottom, count)),
-            sources: HashMap::new(),
+            sources: GridMap::default(),
         }
     }
 
@@ -1132,7 +1157,13 @@ impl LightEngine {
                         let Some(a) = arrays.next() else {
                             return;
                         };
-                        LightPlane::Dense(a.clone())
+                        // (Full light, which open sky has, needs no array. Zeros keep
+                        // theirs: [`Layer::set_lit`] fills a layer that is `Dark`.)
+                        if **a == [0xFF; LIGHT_BYTES] {
+                            LightPlane::Full
+                        } else {
+                            LightPlane::Dense(a.clone())
+                        }
                     } else if LightData::bit(empty, i) {
                         LightPlane::Dark
                     } else {
@@ -1559,12 +1590,14 @@ mod tests {
             .unwrap();
         level.run_light_updates();
         let c = level.column(0, 0).unwrap().clone();
-        // The very arrays the packet had.
+        // The very arrays the packet had, but for one of full light. One of zeros is not
+        // taken for a dark layer, which turning the light on would fill.
         assert!(
             c.light()[2]
-                .sky
-                .shares(&LightPlane::Dense(sent.sky[0].clone()))
+                .block
+                .shares(&LightPlane::Dense(sent.block[0].clone()))
         );
+        assert!(matches!(c.light()[2].sky, LightPlane::Full));
         assert!(matches!(c.light()[1].sky, LightPlane::Dark));
         assert_eq!(level.sky_light(8, 0, 8), 15);
         level.set_block(8, 0, 8, TORCH);
@@ -1579,6 +1612,121 @@ mod tests {
         level.update_light(0, 0, &light(&[], &[(2, Some(3))]));
         level.run_light_updates();
         assert_eq!(level.block_light(9, 0, 8), 3);
+    }
+
+    #[test]
+    fn a_forgotten_chunk_leaves_nothing_behind() {
+        struct Unloaded;
+        impl BlockSource for Unloaded {
+            fn state(&self, _: i32, _: i32, _: i32) -> Option<u32> {
+                None
+            }
+        }
+        let sent = crate::world::testing::light(&[(2, Some(9))], &[(2, Some(5))]);
+        let mut engine = LightEngine::new(-1, 4, true);
+        engine.queue(3, 3, &sent);
+        engine.set_lit(3, 3, true);
+        engine.run(&Unloaded, None);
+        let stacks = |engine: &LightEngine| -> Vec<Vec<(i32, i32)>> {
+            let layers = [Some(&engine.block), engine.sky.as_ref()];
+            let of = |l: &Layer| l.stacks.keys().copied().collect();
+            layers.into_iter().flatten().map(of).collect()
+        };
+        assert_eq!(stacks(&engine), [[(3, 3)], [(3, 3)]]);
+        // With no blocks near it there is nothing to settle when it goes: the next
+        // settling, for another chunk, finds it.
+        engine.forget(3, 3);
+        assert!(!engine.has_work());
+        engine.queue(5, 5, &sent);
+        engine.run(&Unloaded, None);
+        assert_eq!(stacks(&engine), [[(5, 5)], [(5, 5)]]);
+    }
+
+    /// Chunks that come and go, the server's light and block edits, all at random: a
+    /// digest of every chunk's light and of the sections noted for drawing, run by run.
+    fn random_changes(seed: u64, runs: u32) -> u64 {
+        use crate::world::ChunkPacket;
+        use crate::world::testing::{chunk_data, light};
+        let mut state = seed;
+        // splitmix64, below `n`.
+        let mut next = |n: u64| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % n) as i32
+        };
+        let mut digest = seed;
+        let mut note = |v: u64| digest = (digest.rotate_left(5) ^ v).wrapping_mul(0x100_0000_01b3);
+        // Six sections, so eight light sections.
+        let mut level = Level::new(-32, 96);
+        level.set_light_table(Arc::new(table()));
+        level.track_changes(1 << 16);
+        for run in 0..runs {
+            for _ in 0..if run == 0 { 24 } else { next(3) } {
+                let (x, z) = (next(4) - 2, next(4) - 2);
+                let mut some = || -> Vec<(usize, Option<u8>)> {
+                    let sections = (0..8).filter(|_| next(3) > 0).collect::<Vec<_>>();
+                    let level = |i| (i, Some(next(20) as u8).filter(|l| *l <= MAX_LEVEL));
+                    sections.into_iter().map(level).collect()
+                };
+                let sent = light(&some(), &some());
+                match next(6) {
+                    0 => level.forget_chunk(x, z),
+                    1 => level.add_empty_chunk(x, z),
+                    2 | 3 => {
+                        // Half of the sections are air.
+                        let fill = [(); 6].map(|_| (next(10) - 4).max(0) as u16);
+                        let packet = ChunkPacket {
+                            heightmaps: &[],
+                            sections: chunk_data(6, |i| fill[i]).into(),
+                            block_entities: &[],
+                            light: &sent,
+                        };
+                        level.load_chunk_packet(x, z, packet, 6).unwrap();
+                    }
+                    _ => level.update_light(x, z, &sent),
+                }
+            }
+            for _ in 0..next(12) {
+                let mut p = [next(64) - 32, next(96) - 32, next(64) - 32];
+                // A few in a row: a roof, a wall or a shaft.
+                let (block, along) = (next(6) as u32, next(3) as usize);
+                for _ in 0..=next(8) {
+                    level.set_block(p[0], p[1], p[2], block);
+                    p[along] += 1;
+                }
+            }
+            level.take_changes();
+            level.run_light_updates();
+            for (x, z) in (-2..2).flat_map(|x| (-2..2).map(move |z| (x, z))) {
+                let planes = level.column(x, z).into_iter().flat_map(|c| c.light());
+                for plane in planes.flat_map(|l| [&l.sky, &l.block]) {
+                    // The levels, however the plane keeps them; or that it has none.
+                    let Some(bytes) = plane.bytes() else {
+                        note(1);
+                        continue;
+                    };
+                    for b in bytes.as_chunks().0 {
+                        note(u64::from_le_bytes(*b));
+                    }
+                }
+            }
+            let mut dirty: Vec<_> = level.take_changes().unwrap().dirty().collect();
+            dirty.sort_unstable();
+            for ([x, y, z], flags) in dirty {
+                note((x + 100 * y + 10_000 * z) as u64);
+                note(u64::from(flags));
+            }
+        }
+        digest
+    }
+
+    /// The digest is that of maps with the standard hasher and of a settling that looked
+    /// at every loaded chunk. Only another rule for light, or for which sections it has
+    /// drawn again, may change it.
+    #[test]
+    fn random_changes_give_the_light_they_always_gave() {
+        assert_eq!(random_changes(0, 60), 0x0d04_54bd_0730_be14);
     }
 
     #[test]

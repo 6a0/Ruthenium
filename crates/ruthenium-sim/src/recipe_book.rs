@@ -104,14 +104,16 @@ impl<V> JavaIntMap<V> {
         // `putVal`: appending to a bucket that held 8 or more treeifies it, which a
         // table under 64 does by growing.
         let bucket = Self::bucket(key, self.capacity);
-        let in_bucket = self
-            .entries
-            .keys()
-            .filter(|&&k| Self::bucket(k, self.capacity) == bucket)
-            .count();
+        let crowded = self.capacity < 64
+            && self
+                .entries
+                .keys()
+                .filter(|&&k| Self::bucket(k, self.capacity) == bucket)
+                .count()
+                >= 8;
         self.entries.insert(key, (self.next, value));
         self.next += 1;
-        if in_bucket >= 8 && self.capacity < 64 {
+        if crowded {
             self.capacity *= 2;
         }
         if self.entries.len() > self.capacity * 3 / 4 {
