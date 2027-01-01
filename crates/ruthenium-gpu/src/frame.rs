@@ -181,10 +181,11 @@ impl Handover {
 /// Under [`PresentBackendChoice::Auto`]:
 /// - **Fullscreen** uses native Vulkan WSI (`Hardware: Legacy Flip` / `Independent Flip`,
 ///   zero copy, tearing, 43 µs handover gap, 1,775 FPS / 1.02 ms on Intel N100).
-/// - **Windowed / maximised** on non-NVIDIA Windows (Intel/AMD, where Vulkan WSI falls back
-///   to 60 Hz DWM `Composed: Copy with GPU GDI`) uses `WinDxgi` (`Hardware Composed:
+/// - **Windowed / maximised** on Intel's Windows driver (where Vulkan WSI falls back to
+///   60 Hz DWM `Composed: Copy with GPU GDI`) uses `WinDxgi` (`Hardware Composed:
 ///   Independent Flip` with `ALLOW_TEARING`). NVIDIA's Windows driver already layers
-///   windowed Vulkan onto zero-copy DXGI flip model natively.
+///   windowed Vulkan onto zero-copy DXGI flip model natively. AMD's and every other driver
+///   keep Vulkan WSI until DXGI has been tried on them.
 /// - Explicit `--present-backend dxgi | comp | vulkan` always overrides `Auto`.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn use_windows_presenter(
@@ -197,7 +198,9 @@ fn use_windows_presenter(
         PresentBackendChoice::Vulkan => false,
         PresentBackendChoice::Composition | PresentBackendChoice::Dxgi => true,
         PresentBackendChoice::Auto => {
-            !fullscreen && !vulkan_only_overrides && driver != vk::DriverId::NVIDIA_PROPRIETARY
+            !fullscreen
+                && !vulkan_only_overrides
+                && driver == vk::DriverId::INTEL_PROPRIETARY_WINDOWS
         }
     }
 }
@@ -990,7 +993,7 @@ impl FrameLoop {
 
     /// Creates a frame loop targeting a window with an optional native Win32 `HWND`,
     /// requested presentation backend (`Auto` uses native Vulkan WSI in fullscreen and DXGI
-    /// flip-discard in windowed/maximised mode on non-NVIDIA Windows), and initial
+    /// flip-discard in windowed/maximised mode on Intel's Windows driver), and initial
     /// fullscreen state.
     pub fn new_with_window(
         gpu: Arc<Gpu>,
@@ -1475,10 +1478,10 @@ impl FrameLoop {
         }
     }
 
-    /// Updates whether the window is fullscreen. Under Windows `PresentBackendChoice::Auto`,
-    /// toggling between windowed/maximised (`WinDxgi` Independent Flip) and fullscreen
-    /// (zero-copy `Vulkan` WSI `Hardware: Legacy Flip`) marks the presenter stale so the next
-    /// [`Self::prepare`] switches cleanly.
+    /// Updates whether the window is fullscreen. Under `PresentBackendChoice::Auto` on
+    /// Intel's Windows driver, toggling between windowed/maximised (`WinDxgi` Independent
+    /// Flip) and fullscreen (zero-copy `Vulkan` WSI `Hardware: Legacy Flip`) marks the
+    /// presenter stale so the next [`Self::prepare`] switches cleanly.
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
         if fullscreen == self.fullscreen {
             return;
@@ -3869,7 +3872,7 @@ mod tests {
 
     #[test]
     fn windows_auto_presenter_uses_dxgi_windowed_and_vulkan_fullscreen() {
-        // Intel/AMD windowed -> DXGI Independent Flip; fullscreen -> zero-copy Vulkan WSI.
+        // Intel windowed -> DXGI Independent Flip; fullscreen -> zero-copy Vulkan WSI.
         assert!(use_windows_presenter(
             PresentBackendChoice::Auto,
             vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
@@ -3882,8 +3885,15 @@ mod tests {
             true,
             false,
         ));
-        assert!(use_windows_presenter(
+        // DXGI is untried on AMD, whose driver keeps Vulkan WSI unless asked.
+        assert!(!use_windows_presenter(
             PresentBackendChoice::Auto,
+            vk::DriverId::AMD_PROPRIETARY,
+            false,
+            false,
+        ));
+        assert!(use_windows_presenter(
+            PresentBackendChoice::Dxgi,
             vk::DriverId::AMD_PROPRIETARY,
             false,
             false,

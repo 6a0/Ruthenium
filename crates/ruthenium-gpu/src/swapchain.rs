@@ -8,9 +8,10 @@ use crate::{Error, VkContext};
 /// Which presentation backend the user asked for (`--present-backend`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PresentBackendChoice {
-    /// Best available for this platform: on Windows 11 with D3D11/Vulkan interop,
-    /// zero-copy Composition presentation (`IPresentationManager`); else DXGI
-    /// flip-discard (`IDXGISwapChain3`); else Vulkan WSI. Always Vulkan WSI elsewhere.
+    /// What suits the driver: windowed and maximised on Intel's Windows driver, DXGI
+    /// flip-discard (`IDXGISwapChain3`), else Windows 11 Composition presentation
+    /// (`IPresentationManager`), else Vulkan WSI. Always Vulkan WSI in fullscreen, on other
+    /// drivers and on other platforms.
     #[default]
     Auto,
     /// Windows 11 zero-copy Composition presentation (`IPresentationManager`).

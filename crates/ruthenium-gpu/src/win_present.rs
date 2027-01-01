@@ -1,6 +1,6 @@
 //! Windows flip-model presentation backends for Vulkan rendering:
 //!
-//! 1. **DXGI Flip-Discard (`IDXGISwapChain3`, Windows 10 & 11, default):** flip-model
+//! 1. **DXGI Flip-Discard (`IDXGISwapChain3`, Windows 10 & 11, `auto` on Intel):** flip-model
 //!    swapchain with `DXGI_SWAP_EFFECT_FLIP_DISCARD`,
 //!    `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, and
 //!    `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, using a ring of Vulkan-writable shared
