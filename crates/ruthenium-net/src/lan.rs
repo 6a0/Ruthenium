@@ -4,8 +4,9 @@
 //! A game open to LAN sends `[MOTD]<message>[/MOTD][AD]<port>[/AD]` (UTF-8) to the
 //! multicast group 224.0.2.60, port 4445, every 1.5 seconds. The detector listens there
 //! on a thread while the server list shows. Each new address (the sender's IP, a colon,
-//! and what the `AD` part says) is a server, kept with the first message it came with
-//! until the list closes, as vanilla does.
+//! and the port the `AD` part says) is a server, kept with the first message it came with
+//! until the list closes, as vanilla does. An `AD` part that is no port is passed over:
+//! vanilla lists it, but nothing could join it.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,9 @@ pub const PORT: u16 = 4445;
 pub const INTERVAL: Duration = Duration::from_millis(1500);
 /// How long the detector waits for a packet before it looks whether it should stop.
 const POLL: Duration = Duration::from_millis(250);
+/// The most games listed. Vanilla lists any number; this is far more than a network has,
+/// and keeps whoever sends made-up announcements from growing the list for ever.
+const MOST: usize = 128;
 
 /// A game found on the local network.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,11 +77,14 @@ struct Found {
 impl Found {
     /// Takes in an announcement from `from` (`LanServerList.addServer`).
     fn add(&mut self, ping: &str, from: Ipv4Addr) {
-        let Some(port) = parse_address(ping) else {
+        let Some(port) = parse_address(ping).and_then(|p| p.parse::<u16>().ok()) else {
             return;
         };
+        if port == 0 {
+            return;
+        }
         let address = format!("{from}:{port}");
-        if self.servers.iter().all(|s| s.address != address) {
+        if self.servers.len() < MOST && self.servers.iter().all(|s| s.address != address) {
             self.servers.push(LanServer {
                 motd: parse_motd(ping),
                 address,
@@ -206,6 +213,48 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// What isn't a port is no server, and a port written another way is the same one.
+    #[test]
+    fn only_ports_are_servers() {
+        let mut f = Found::default();
+        let ip = Ipv4Addr::new(192, 168, 1, 5);
+        for port in [
+            "",
+            "0",
+            "-1",
+            "65536",
+            "x",
+            "25565x",
+            " 25565",
+            "1.2.3.4:25565",
+        ] {
+            f.add(&ping_string("A", port), ip);
+            assert!(f.servers.is_empty() && !f.changed, "{port:?}");
+        }
+        f.add(&ping_string("A", "65535"), ip);
+        f.add(&ping_string("A", "065535"), ip);
+        let addresses: Vec<&str> = f.servers.iter().map(|s| s.address.as_str()).collect();
+        assert_eq!(addresses, ["192.168.1.5:65535"]);
+    }
+
+    /// A flood of announcements stops at the limit, and those listed by then are still
+    /// known.
+    #[test]
+    fn the_list_has_an_end() {
+        let mut f = Found::default();
+        let ip = Ipv4Addr::new(192, 168, 1, 5);
+        for port in 1..=10_000 {
+            f.add(&ping_string("A", &port.to_string()), ip);
+        }
+        assert_eq!(f.servers.len(), MOST);
+        let full = f.servers.clone();
+        f.changed = false;
+        f.add(&ping_string("A", "1"), ip);
+        f.add(&ping_string("A", "20000"), ip);
+        assert!(!f.changed);
+        assert_eq!(f.servers, full);
     }
 
     /// Two detectors share the port, and both hear an announcement sent to the group
