@@ -23,6 +23,11 @@
 //! old protocol, then both directions use the new one and decoding resumes with the bytes
 //! already received.
 //!
+//! What waits for the game thread is bounded ([`queue`]): when it is very far behind,
+//! nothing more is read until it has caught up by half, while packets still go out and
+//! [`Connection::close`] still closes. Keep-alives wait in the socket meanwhile, so the
+//! bound is far above what play has waiting even when no frame runs for some minutes.
+//!
 //! A transfer (`ClientboundTransferPacket`) is the game thread's to follow: it opens a
 //! new connection with [`ConnectOptions::transfer`], whose handshake says TRANSFER and
 //! whose login answers cookie requests from the cookies the last server stored
@@ -32,7 +37,6 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -51,6 +55,11 @@ use crate::address::ServerAddress;
 use crate::crypt;
 use crate::resolve::Resolver;
 use crate::transport::Transport;
+
+mod queue;
+
+pub use queue::{Budget, Events};
+use queue::{EventSender, Limits};
 
 /// Netty's default connect timeout and vanilla's read timeout (`Connection.java`).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -286,7 +295,7 @@ pub struct Traffic {
 pub struct Connection {
     traffic: Arc<Traffic>,
     commands: mpsc::UnboundedSender<Command>,
-    events: std_mpsc::Receiver<Event>,
+    events: Events,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -298,8 +307,12 @@ impl std::fmt::Debug for Connection {
 
 impl Connection {
     pub fn open(options: ConnectOptions) -> std::io::Result<Connection> {
+        Connection::open_with(options, Limits::default())
+    }
+
+    fn open_with(options: ConnectOptions, limits: Limits) -> std::io::Result<Connection> {
         let (commands, rx) = mpsc::unbounded_channel();
-        let (tx, events) = std_mpsc::channel();
+        let (tx, events) = queue::channel(limits);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -311,11 +324,13 @@ impl Connection {
                 runtime.block_on(async move {
                     let mut rx = rx;
                     let mut during_login = true;
-                    let reason = run(options, counted, &mut rx, &tx, &mut during_login).await;
-                    let _ = tx.send(Event::Closed(Closed {
+                    let reason =
+                        run(options, limits, counted, &mut rx, &tx, &mut during_login).await;
+                    let closed = Closed {
                         during_login,
                         reason,
-                    }));
+                    };
+                    tx.send(Event::Closed(closed), 0);
                 });
                 runtime.shutdown_background();
             })?;
@@ -332,7 +347,7 @@ impl Connection {
     /// told to send can be read back there. For driving a session without a server.
     pub fn detached() -> (Connection, Remote) {
         let (commands, rx) = mpsc::unbounded_channel();
-        let (tx, events) = std_mpsc::channel();
+        let (tx, events) = queue::channel(Limits::default());
         (
             Connection {
                 traffic: Arc::default(),
@@ -378,14 +393,14 @@ impl Connection {
     }
 
     /// What happened, in order; the last is [`Event::Closed`].
-    pub fn events(&self) -> &std_mpsc::Receiver<Event> {
+    pub fn events(&self) -> &Events {
         &self.events
     }
 }
 
 /// The far end of a [`Connection::detached`].
 pub struct Remote {
-    events: std_mpsc::Sender<Event>,
+    events: EventSender,
     commands: mpsc::UnboundedReceiver<Command>,
 }
 
@@ -414,7 +429,12 @@ pub enum Sent {
 impl Remote {
     /// Makes the connection report `event`.
     pub fn event(&self, event: Event) {
-        let _ = self.events.send(event);
+        self.event_of(event, 0);
+    }
+
+    /// [`Remote::event`], of packets that were `bytes` bytes.
+    pub fn event_of(&self, event: Event, bytes: usize) {
+        self.events.send(event, bytes);
     }
 
     /// What the connection was told to send or do since the last call, in order.
@@ -463,17 +483,30 @@ struct Net<'a> {
     state: State,
     /// After a terminal packet, until the game thread switches the protocol.
     paused: bool,
-    events: &'a std_mpsc::Sender<Event>,
+    events: &'a EventSender,
+    /// The bytes of the packet being handled, or of the packets of the bundle being
+    /// handed on, for the weight of the events made of them.
+    handled: usize,
     /// The login has seen the server's hello.
     hello_seen: bool,
     chunk_batches: ChunkBatchSize,
     /// The server's address.
     peer: Option<IpAddr>,
     /// The packets of the bundle being read, once its opening delimiter has arrived.
-    bundle: Option<Vec<play::Clientbound>>,
+    bundle: Option<Gathered>,
+    /// The most a bundle may weigh ([`Limits::bundle`]).
+    bundle_limit: usize,
     /// The biome palette width chunk sections are read at, once the game thread has
     /// said ([`Connection::read_sections`]).
     biome_bits: Option<u32>,
+}
+
+/// A bundle being read.
+#[derive(Default)]
+struct Gathered {
+    packets: Vec<play::Clientbound>,
+    /// What they weigh, as they would one by one.
+    weight: usize,
 }
 
 /// How many chunks a tick the client asks for (`ChunkBatchSizeCalculator`): the time
@@ -540,12 +573,13 @@ impl Net<'_> {
     }
 
     fn event(&self, e: Event) {
-        let _ = self.events.send(e);
+        self.events.send(e, self.handled);
     }
 
     /// Handles one received packet.
     async fn packet(&mut self, options: &Opened, packet: &[u8]) -> Result<(), Reason> {
         self.traffic.received.fetch_add(1, Ordering::Relaxed);
+        self.handled = packet.len();
         let protocol = |e: WireError| Reason::Local(Local::Protocol(e.to_string()));
         let mut r = Reader::new(packet);
         let id = r.varint().map_err(protocol)? as u32;
@@ -579,17 +613,21 @@ impl Net<'_> {
                         return bundle_error("Terminal message received in bundle");
                     }
                     if p != play::Clientbound::BundleDelimiter {
-                        if bundle.len() >= BUNDLE_SIZE_LIMIT {
+                        if bundle.packets.len() >= BUNDLE_SIZE_LIMIT {
                             return bundle_error("Too many packets in a bundle");
                         }
-                        bundle.push(p);
+                        bundle.weight += queue::PACKET + packet.len();
+                        if bundle.weight > self.bundle_limit {
+                            return bundle_error("Too much data in a bundle");
+                        }
+                        bundle.packets.push(p);
                         return Ok(());
                     }
                     let bundle = self.bundle.take().unwrap_or_default();
                     return self.bundle_end(bundle).await;
                 }
                 if p == play::Clientbound::BundleDelimiter {
-                    self.bundle = Some(Vec::new());
+                    self.bundle = Some(Gathered::default());
                     return Ok(());
                 }
                 self.play(p).await
@@ -599,9 +637,10 @@ impl Net<'_> {
 
     /// A bundle's closing delimiter: what this thread handles itself is handled now, in
     /// order, and the rest goes to the game thread as one event.
-    async fn bundle_end(&mut self, bundle: Vec<play::Clientbound>) -> Result<(), Reason> {
-        let mut rest = Vec::with_capacity(bundle.len());
-        for p in bundle {
+    async fn bundle_end(&mut self, bundle: Gathered) -> Result<(), Reason> {
+        self.handled = bundle.weight;
+        let mut rest = Vec::with_capacity(bundle.packets.len());
+        for p in bundle.packets {
             if let Some(p) = self.net_play(p).await? {
                 rest.push(p);
             }
@@ -723,9 +762,10 @@ struct Opened {
 
 async fn run(
     options: ConnectOptions,
+    limits: Limits,
     traffic: Arc<Traffic>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
-    events: &std_mpsc::Sender<Event>,
+    events: &EventSender,
     during_login: &mut bool,
 ) -> Reason {
     let ConnectOptions {
@@ -749,11 +789,12 @@ async fn run(
         },
         cookies: transfer.map(|t| t.cookies).unwrap_or_default(),
     };
-    let _ = events.send(Event::Stage(if transferring {
+    let first = if transferring {
         Stage::Transferring
     } else {
         Stage::Connecting
-    }));
+    };
+    events.send(Event::Stage(first), 0);
     let resolver = Resolver::new();
     let connect = async {
         let Some((host, socket)) = resolver.resolve_named(&address).await else {
@@ -792,10 +833,12 @@ async fn run(
         state: State::Login,
         paused: false,
         events,
+        handled: 0,
         hello_seen: false,
         chunk_batches: ChunkBatchSize::default(),
         peer: Some(socket.ip()),
         bundle: None,
+        bundle_limit: limits.bundle,
         biome_bits: None,
     };
     let mut host = host;
@@ -858,19 +901,26 @@ async fn drive(
 ) -> Reason {
     let mut buf = vec![0u8; 64 * 1024];
     let mut deadline = Instant::now() + READ_TIMEOUT;
+    // The game thread is far behind: what has come waits, and nothing more is read.
+    let mut held = false;
     loop {
-        while !net.paused {
+        if std::mem::replace(&mut held, net.events.held()) && !held {
+            // The server couldn't send while it was held back.
+            deadline = Instant::now() + READ_TIMEOUT;
+        }
+        while !net.paused && !held {
             match net.transport.next_packet() {
                 Ok(Some(p)) => {
                     if let Err(r) = net.packet(opened, &p).await {
                         return r;
                     }
+                    held = net.events.held();
                 }
                 Ok(None) => break,
                 Err(e) => return Reason::Local(Local::Protocol(e.to_string())),
             }
         }
-        let paused = net.paused;
+        let reading = !net.paused && !held;
         tokio::select! {
             biased;
             command = commands.recv() => match command {
@@ -893,7 +943,9 @@ async fn drive(
                 Some(Command::ReadSections { biome_bits }) => net.biome_bits = Some(biome_bits),
                 Some(Command::Close) | None => return Reason::Local(Local::Closed),
             },
-            n = net.read.read(&mut buf), if !paused => match n {
+            // (Looked at again when there is room, or at any command before.)
+            () = net.events.room(), if held => {}
+            n = net.read.read(&mut buf), if reading => match n {
                 Ok(0) => return Reason::Local(Local::EndOfStream),
                 Ok(n) => {
                     net.traffic.bytes.fetch_add(n as u32, Ordering::Relaxed);
@@ -902,7 +954,7 @@ async fn drive(
                 }
                 Err(e) => return Reason::Local(Local::Io(e.to_string())),
             },
-            _ = tokio::time::sleep_until(deadline), if !paused => {
+            _ = tokio::time::sleep_until(deadline), if reading => {
                 return Reason::Local(Local::TimedOut);
             }
         }

@@ -44,7 +44,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ruthenium_net::connection::{
-    Closed, ConnectOptions, Connection, Event, Local, Protocol, Reason, Stage,
+    Budget, Closed, ConnectOptions, Connection, Event, Local, Protocol, Reason, Stage,
 };
 use ruthenium_protocol::commands::CommandTree;
 use ruthenium_protocol::nbt::{Compound, Tag};
@@ -2670,8 +2670,11 @@ impl Game {
                 return true;
             }
         }
+        // Only a long stall or a flood leaves more than the budget. The rest stays for the
+        // next frame, as if it had come later.
+        let mut budget = Budget::frame();
         loop {
-            match self.connection.events().try_recv() {
+            match self.connection.events().take(&mut budget) {
                 Ok(e) => {
                     had_events = true;
                     if !self.handle(e) {
@@ -7168,6 +7171,50 @@ mod tests {
         assert!(r.game.frame(FrameInput::default()));
         r.remote.sent();
         r
+    }
+
+    /// A frame takes what has arrived, tens of thousands of packets too. Past its budget
+    /// it goes on to its ticks, and the next takes the rest in order: bundles stay whole,
+    /// and the end comes last.
+    #[test]
+    fn a_flood_of_packets_leaves_every_frame_its_end() {
+        let ping = |id| play::Clientbound::Common(Common::Ping { id });
+        let pongs = |ids: std::ops::Range<i32>| -> Vec<Sent> {
+            ids.map(|id| Sent::Packet(play::pong(id))).collect()
+        };
+        let tick_end = || Sent::Packet(play::client_tick_end());
+        let mut r = start(None);
+        for id in 0..20_000 {
+            r.packet(ping(id));
+        }
+        r.frame(10);
+        assert!(r.remote.sent() == pongs(0..20_000));
+
+        let most = Budget::FRAME;
+        r.remote.event_of(Event::Play(ping(0)), most / 2);
+        let bundle = (1..4).map(ping).collect();
+        r.remote.event_of(Event::Bundle(bundle), most);
+        r.remote.event_of(Event::Play(ping(4)), most);
+        r.packet(ping(5));
+        r.remote.event(Event::Closed(Closed {
+            during_login: false,
+            reason: Reason::Local(Local::EndOfStream),
+        }));
+        // A tick each: what the budget left comes after its end.
+        for ids in [0..4, 4..5] {
+            r.frame(50);
+            let sent = r.remote.sent();
+            let n = ids.len();
+            assert_eq!(sent[..n], pongs(ids));
+            assert_eq!(sent.last(), Some(&tick_end()));
+            let more = pongs(0..6);
+            assert!(!sent[n..].iter().any(|s| more.contains(s)), "{sent:?}");
+        }
+        r.game.manual_ms = Some(r.ms + 50);
+        assert!(!r.game.frame(FrameInput::default()));
+        assert_eq!(r.remote.sent(), pongs(5..6));
+        let closed = |e: &SessionEvent| matches!(e, SessionEvent::Closed(_));
+        assert_eq!(r.events.try_iter().filter(closed).count(), 1);
     }
 
     /// A player who logs in dead gets no chunks until it respawns (the server took it

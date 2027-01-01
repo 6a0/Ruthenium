@@ -152,6 +152,18 @@ fn session_with<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    session_within(Limits::default(), make, server)
+}
+
+/// [`session_with`] with limits of the test's own.
+fn session_within<F>(
+    limits: Limits,
+    make: impl FnOnce(u16) -> ConnectOptions,
+    server: impl FnOnce(TcpListener, u16) -> F,
+) -> Vec<Event>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -160,7 +172,7 @@ where
     let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let port = listener.local_addr().unwrap().port();
     let done = rt.spawn(server(listener, port));
-    let c = Connection::open(make(port)).unwrap();
+    let c = Connection::open_with(make(port), limits).unwrap();
     let mut got = Vec::new();
     loop {
         let e = c
@@ -634,7 +646,7 @@ impl SessionJoin for RecordJoin {
 #[test]
 fn online_logins_join_the_session_with_the_servers_hash() {
     let join = std::sync::Arc::new(RecordJoin(Default::default()));
-    let (tx, rx) = std_mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     let events = session(Auth::Online(join.clone()), move |l, port| async move {
         tx.send(encrypting_server(l, port, true).await).unwrap();
     });
@@ -846,5 +858,297 @@ fn transfers_reach_this_network_only_from_a_server_on_it() {
             transfer_allowed(Some(ip(from)), ip("1.1.1.1")),
             "from {from}"
         );
+    }
+}
+
+/// Limits a few thousand small packets go far beyond.
+const SMALL: Limits = Limits {
+    waiting: 300 * queue::PACKET,
+    bundle: 20 * queue::PACKET,
+};
+/// The most of them that may wait: what is being handled when the limit is reached still
+/// goes in, here at most a bundle of four pings.
+const SMALL_MOST: usize = SMALL.waiting + 5 * (queue::PACKET + 5);
+/// Pings that are far more bytes than the connection reads at a time.
+const FLOOD: i32 = 80_000;
+/// Pings far beyond the limits that it can read all at once.
+const SHORT_FLOOD: i32 = 4000;
+
+fn ping(id: i32) -> play::Clientbound {
+    play::Clientbound::Common(Common::Ping { id })
+}
+
+/// So many pings numbered from 0, by turns four alone and four in a bundle.
+fn flood(s: &mut Server, pings: i32) -> Vec<u8> {
+    let mut all = Vec::new();
+    for id in 0..pings {
+        if id % 8 == 4 || (id % 8 == 0 && id > 0) {
+            all.extend(play_packet(s, pl::Clientbound::BundleDelimiter, |_| {}));
+        }
+        all.extend(play_packet(s, pl::Clientbound::Ping, |o| {
+            wire::write_i32(o, id)
+        }));
+    }
+    all.extend(play_packet(s, pl::Clientbound::BundleDelimiter, |_| {}));
+    all
+}
+
+/// A second handle on the server's socket, to write with while the first reads.
+fn writer(s: Server) -> (Server, TcpStream) {
+    let stream = s.stream.into_std().unwrap();
+    let second = TcpStream::from_std(stream.try_clone().unwrap()).unwrap();
+    let stream = TcpStream::from_std(stream).unwrap();
+    (Server { stream, ..s }, second)
+}
+
+/// What the game thread gets of [`flood`], in order.
+fn flood_events(pings: i32) -> impl Iterator<Item = Event> {
+    (0..pings).step_by(8).flat_map(|i| {
+        let alone = (i..i + 4).map(|id| Event::Play(ping(id)));
+        alone.chain([Event::Bundle((i + 4..i + 8).map(ping).collect())])
+    })
+}
+
+/// Connects to `server` with the limits [`SMALL`], goes into play, and takes nothing
+/// more until the connection has stopped reading.
+fn held_back<F>(
+    server: impl FnOnce(TcpListener, u16) -> F,
+) -> (
+    Connection,
+    tokio::runtime::Runtime,
+    tokio::task::JoinHandle<()>,
+)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let done = rt.spawn(server(listener, port));
+    let c = Connection::open_with(options(port, Auth::Offline), SMALL).unwrap();
+    let finish = Event::Configuration(cfg::Clientbound::Finish);
+    while c.events().recv_timeout(Duration::from_secs(20)).unwrap() != finish {}
+    c.switch(Protocol::Play, cfg::finish_configuration());
+    let start = std::time::Instant::now();
+    while !c.events().waiting().1 {
+        assert!(start.elapsed() < Duration::from_secs(20), "never held back");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    (c, rt, done)
+}
+
+/// A server that sends more than the game thread takes is held back at the limit. What
+/// the client sends still goes out, and once the game thread goes on, everything comes, in
+/// order, the bundles whole and the server's reason last.
+#[test]
+fn a_flood_is_held_back_and_then_goes_on() {
+    let (heard, hears) = std::sync::mpsc::channel();
+    let (sends, sent) = std::sync::mpsc::channel();
+    let (c, rt, done) = held_back(|l, port| async move {
+        let mut s = into_play(&l, port).await;
+        let mut all = flood(&mut s, FLOOD);
+        all.extend(play_packet(&mut s, pl::Clientbound::Disconnect, |o| {
+            ruthenium_protocol::nbt::write_network(o, &Tag::String("Bye".into())).unwrap()
+        }));
+        sends.send(all.len()).unwrap();
+        let (mut s, mut w) = writer(s);
+        let flood = tokio::spawn(async move { w.write_all(&all).await.unwrap() });
+        for _ in 0..2 {
+            heard.send(s.recv().await).unwrap();
+        }
+        flood.await.unwrap();
+        assert_eq!(s.try_recv().await, None);
+    });
+    let (weight, _) = c.events().waiting();
+    assert!(
+        (SMALL.waiting..=SMALL_MOST).contains(&weight),
+        "{weight} of {SMALL_MOST}"
+    );
+    // Each reaches the server, and the connection has read nothing between them.
+    let bytes = || c.traffic().bytes.load(Ordering::Relaxed);
+    let read = bytes();
+    assert!((read as usize) < sent.recv().unwrap());
+    for id in [1, 2] {
+        c.send(play::pong(id));
+        let got = hears.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(wire::packet(got.0, |o| o.extend(&got.1)), play::pong(id));
+        assert_eq!(c.events().waiting(), (weight, true));
+        assert_eq!(bytes(), read);
+    }
+    let mut got = Vec::new();
+    while !matches!(got.last(), Some(Event::Closed(_))) {
+        got.push(c.events().recv_timeout(Duration::from_secs(20)).unwrap());
+        let (weight, _) = c.events().waiting();
+        assert!(weight <= SMALL_MOST, "{weight} of {SMALL_MOST}");
+    }
+    let reason = Reason::Text(Tag::String("Bye".into()));
+    assert_eq!(closed(&got).reason, reason);
+    got.pop();
+    assert!(got.into_iter().eq(flood_events(FLOOD)));
+    rt.block_on(done).unwrap();
+}
+
+/// Closing, or dropping the connection, ends it at once while the server is held back;
+/// what had come before is still there, and the end after it.
+#[test]
+fn a_held_back_connection_closes_at_once() {
+    for drops in [false, true] {
+        let (c, rt, done) = held_back(|l, port| async move {
+            let mut s = into_play(&l, port).await;
+            let all = flood(&mut s, FLOOD);
+            // (Cut off by the close.)
+            let _ = s.stream.write_all(&all).await;
+            assert_eq!(s.try_recv().await, None);
+        });
+        // The server sees the end though nothing more is taken.
+        let end = async { tokio::time::timeout(Duration::from_secs(20), done).await };
+        if drops {
+            drop(c);
+            rt.block_on(end).expect("the server sees the end").unwrap();
+            continue;
+        }
+        c.close();
+        rt.block_on(end).expect("the server sees the end").unwrap();
+        let mut got: Vec<Event> = c.events().iter().collect();
+        assert_eq!(closed(&got).reason, Reason::Local(Local::Closed));
+        got.pop();
+        assert!(got.len() < flood_events(FLOOD).count());
+        // Each packet counted, those in bundles too.
+        let packets = |e: &Event| match e {
+            Event::Bundle(b) => b.len(),
+            _ => 1,
+        };
+        let waited: usize = got.iter().map(packets).sum();
+        assert!(waited * queue::PACKET <= SMALL_MOST, "{waited} packets");
+        let n = got.len();
+        assert!(got.into_iter().eq(flood_events(FLOOD).take(n)));
+    }
+}
+
+/// However long the game thread stands still, the server doesn't count as silent: it was
+/// this end that didn't read.
+#[test]
+fn holding_back_is_no_time_out() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (go_on, goes_on) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut s = into_play(&listener, port).await;
+            let all = flood(&mut s, SHORT_FLOOD);
+            s.stream.write_all(&all).await.unwrap();
+            goes_on.await.unwrap();
+            // All of the flood is read by now, and nothing more for a moment.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            s.send(pl::Clientbound::Disconnect.id(), |o| {
+                ruthenium_protocol::nbt::write_network(o, &Tag::String("Bye".into())).unwrap()
+            })
+            .await;
+            s.try_recv().await;
+        });
+        let (commands, mut rx) = mpsc::unbounded_channel();
+        let (tx, events) = queue::channel(SMALL);
+        let game = async {
+            let start = std::time::Instant::now();
+            let moment = || {
+                assert!(start.elapsed() < Duration::from_secs(60), "nothing comes");
+                tokio::time::sleep(Duration::from_millis(1))
+            };
+            let next = async || loop {
+                match events.take(&mut Budget::frame()) {
+                    Ok(e) => return e,
+                    Err(_) => moment().await,
+                }
+            };
+            while next().await != Event::Configuration(cfg::Clientbound::Finish) {}
+            let _ = commands.send(Command::Switch {
+                to: Protocol::Play,
+                ack: cfg::finish_configuration(),
+            });
+            while !events.waiting().1 {
+                moment().await;
+            }
+            // Ten minutes, gone at once as nothing else happens.
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            tokio::time::resume();
+            for want in flood_events(SHORT_FLOOD) {
+                assert_eq!(next().await, want);
+            }
+            go_on.send(()).unwrap();
+            std::future::pending::<()>().await;
+        };
+        let mut during_login = true;
+        let traffic = Arc::default();
+        let options = options(port, Auth::Offline);
+        let reason = tokio::select! {
+            r = run(options, SMALL, traffic, &mut rx, &tx, &mut during_login) => r,
+            () = game => unreachable!(),
+        };
+        assert_eq!(reason, Reason::Text(Tag::String("Bye".into())));
+        server.abort();
+    });
+}
+
+/// A bundle has to be whole before the game thread can take it, so one that weighs too
+/// much ends the connection.
+#[test]
+fn a_bundle_may_not_weigh_too_much() {
+    let bundles = |last: usize| {
+        session_within(
+            SMALL,
+            |port| options(port, Auth::Offline),
+            |l, port| async move {
+                let mut s = into_play(&l, port).await;
+                let mut all = Vec::new();
+                for n in [10, last] {
+                    all.extend(play_packet(
+                        &mut s,
+                        pl::Clientbound::BundleDelimiter,
+                        |_| {},
+                    ));
+                    for _ in 0..n {
+                        all.extend(play_packet(&mut s, pl::Clientbound::Ping, |o| {
+                            wire::write_i32(o, 1)
+                        }));
+                    }
+                    all.extend(play_packet(
+                        &mut s,
+                        pl::Clientbound::BundleDelimiter,
+                        |_| {},
+                    ));
+                }
+                s.stream.write_all(&all).await.unwrap();
+                s.stream.shutdown().await.unwrap();
+                while s.try_recv().await.is_some() {}
+            },
+        )
+    };
+    for (last, held, reason) in [
+        (19, vec![10, 19], Local::EndOfStream),
+        (
+            20,
+            vec![10],
+            Local::Protocol("Too much data in a bundle".into()),
+        ),
+    ] {
+        let events = bundles(last);
+        assert_eq!(closed(&events).reason, Reason::Local(reason));
+        let got: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Bundle(b) => Some(b.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, held);
     }
 }
