@@ -24,7 +24,7 @@ jobs:
     name: Known vulnerabilities (cargo audit)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Get cargo-audit
@@ -45,7 +45,7 @@ jobs:
     name: Workflows run the actions that are locked
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Get gh actions-lock
